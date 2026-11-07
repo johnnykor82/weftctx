@@ -106,6 +106,18 @@ context:
 
 The shipped reranker defaults are `reranker_enabled: true`, `reranker_endpoint: http://127.0.0.1:4000/v1/rerank`, and `reranker_model: rerank`. Set the endpoint and credentials for your deployment or disable reranking explicitly. Tool search retains fused semantic/BM25 order if reranking is disabled or fails. `router_top_k: 0` is the automatic router's unlimited candidate setting, not the default `context_search` result count (`k=5`). See [retrieval behavior](memory-retrieval.md) for candidate pools, RRF, reranking and search scope.
 
+Both reranker paths send only `model`, `query`, and `documents`. They omit
+`top_k` and `top_n`, including when the model is a LiteLLM alias such as
+`rerank`. This supports NVIDIA NIM models whose request schema rejects
+`top_k`. `reranker_top_k` limits automatic-router results locally after scoring;
+it is never sent to the endpoint. Tool search keeps its bounded pool fully
+scored and applies the requested search result count separately.
+
+If NVIDIA reports `extra_forbidden` for `top_k`, inspect the proxy deployment
+and the calling client. LiteLLM can translate another client's `top_n` into
+`top_k`. Hindsight uses a separate reranking client, so changing Mneme cannot
+remove a parameter from Hindsight's requests.
+
 `llm_enrichment_enabled` is enabled by default and can make auxiliary LLM requests. Empty `enricher_endpoint`, `enricher_model` and `enricher_api_key` use the model configuration supplied by Hermes. Set it to `false` to disable this enrichment.
 
 The shipped `drift_threshold` is **0.35**. It applies directly to normalized `(1-cosine_similarity)/2` when only embeddings are available. Tune it for your embedding model and workload; a locally calibrated value is not a universal default. `segmentation_enabled: false` disables both hard and soft topic switches.
