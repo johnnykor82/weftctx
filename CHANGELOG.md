@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased — rework v0.6, Ф0 (observability)
+
+Поведение сборки контекста не изменилось (legacy v0.5.3), все 248 исходных тестов зелёные без правок.
+
+- trace.jsonl: запись `kind=usage` на каждый вызов модели — сколько токенов провайдер отдал из кеша (Hermes canonical, Anthropic, OpenRouter, DeepSeek); строка `cache: … hit=…%` в agent.log.
+- trace.jsonl: `final_composition` — фактическая раскладка отправленного промпта по зонам (system с разбивкой по блокам, memory, tail, current) и хеши зон; запись `kind=call` для вызовов без сборки. `budget.protected_tail` и `budget.retrieved` теперь считаются по отправленному, исходные пулы — в `budget_pool` (#12, #16, #17).
+- Оценка токенов у событий tool_call считается по самому вызову, а не по пустому тексту ассистента (#18). `datetime.utcnow()` заменён (#14).
+- Новые ключи конфига: `log_cache_metrics`, `log_final_composition` (по умолчанию включены, на сборку не влияют).
+- Скрипты: `replay_session.py` (офлайн-проигрыш реальной сессии на копии БД), `cache_sim.py` (симулятор префиксного кеша), `prompt_divergence.py` (где расходятся два промпта), `scenario_harness.py` (есть ли нужные факты в промпте), `cache_smoke_real_api.py` (короткий платный замер кеша провайдера — только с разрешения владельца).
+- docs: `rework/SPEC-v0.6-rework.md`, `rework-notes.md`, `rework-validation.md` (baseline legacy).
+
 ## 0.5.3 — 2026-10-13
 
 - Combine semantic and BM25 lexical candidates using reciprocal rank fusion and bounded reranking for distant memory.

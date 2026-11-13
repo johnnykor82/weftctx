@@ -25,6 +25,7 @@ real request — it is the same on every call, as it is in Hermes.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.util
 import json
 import logging
@@ -142,7 +143,8 @@ def replay(state_db: str, plugin_db: str, session_id: str, calls: int, context_w
     try:
         db = clone_db(plugin_db, workdir)
         cfg = PluginConfig(config_overrides or {})
-        engine = CustomRouterContextEngine(db_path=db, config=cfg)
+        with contextlib.redirect_stdout(sys.stderr):  # store prints 'Database initialized'
+            engine = CustomRouterContextEngine(db_path=db, config=cfg)
         engine.observability = Observability(trace_path=os.path.join(workdir, "trace.jsonl"))
         engine.update_model("replay", context_window)
         engine.on_session_start(session_id)
