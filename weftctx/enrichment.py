@@ -21,7 +21,7 @@ import re
 import requests
 from .config import DEFAULT_CONFIG, cfg_value
 from dataclasses import dataclass, field
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Callable
 
 logger = logging.getLogger(__name__)
 
@@ -61,9 +61,13 @@ class EnrichmentResult:
 class LLMEnricher:
     """Calls a chat-completion endpoint to extract enrichment signals."""
 
-    def __init__(self, config, hermes_llm: Optional[Dict[str, str]] = None):
+    def __init__(self, config, hermes_llm: Optional[Dict[str, str]] = None,
+                 host_llm_resolver: Optional[Callable[[], Optional[Callable[..., Any]]]] = None):
         self.config = config
         self.hermes_llm = hermes_llm or {}
+        # Returns the host's own LLM client (e.g. Hermes auxiliary_client.call_llm
+        # bound to task="enrichment"), or None when the host has none.
+        self.host_llm_resolver = host_llm_resolver or (lambda: None)
 
     def _cfg(self, key, default=None):
         """Registry keys fall back to DEFAULT_CONFIG; `default` is for other keys."""
@@ -85,12 +89,9 @@ class LLMEnricher:
         cfg = self._resolve_endpoint()
         if cfg["endpoint"] and cfg["model"]:
             return True
-        # auxiliary_client is the preferred path — same as hermes-lcm/extraction.py
-        try:
-            from agent.auxiliary_client import call_llm  # noqa: F401
+        # the host's own LLM client is the preferred path (Hermes: auxiliary_client)
+        if self.host_llm_resolver() is not None:
             return True
-        except Exception:
-            pass
         # last resort: direct call using Hermes' captured main-provider params
         return bool(self.hermes_llm.get("base_url") and self.hermes_llm.get("model"))
 
@@ -198,15 +199,13 @@ class LLMEnricher:
         """Use Hermes auxiliary_client.call_llm — picks up provider/model from
         config.yaml (auxiliary.enrichment.*) or auto-fallback chain. This is
         the same path hermes-lcm uses for extraction."""
-        try:
-            from agent.auxiliary_client import call_llm
-        except Exception as e:
-            logger.debug(f"Enricher: auxiliary_client unavailable: {e}")
+        call_llm = self.host_llm_resolver()
+        if call_llm is None:
+            logger.debug("Enricher: host LLM client unavailable")
             return None
         max_tokens = int(self._cfg("enricher_max_tokens") or DEFAULT_CONFIG["enricher_max_tokens"])
         try:
             response = call_llm(
-                task="enrichment",
                 messages=messages,
                 temperature=0.0,
                 max_tokens=max_tokens,

@@ -11,7 +11,7 @@ import sys
 import textwrap
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.join(ROOT, "weftctx"))
 
 import config  # noqa: E402
 import config_docs  # noqa: E402

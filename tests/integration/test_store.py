@@ -2,11 +2,8 @@ import pytest
 import os
 import sys
 
-# Ensure plugin path is in sys.path
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '../..')))
-
-from store import ContextStore
-from index import EmbeddingIndex
+from hermes_mneme.store import ContextStore  # import path only (0.6: modules live in weftctx/)
+from hermes_mneme.index import EmbeddingIndex
 
 @pytest.fixture
 def store():

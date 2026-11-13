@@ -196,6 +196,11 @@ DEFAULT_CONFIG = {
     "memory_access_hint_enabled": True,      # инжектить [MEMORY ACCESS] в system msg
     "goal_trail_size": 3,                    # сколько последних уникальных целей в [GOAL TRAIL]
     "checkpoint_after_n_memory_calls": 5,    # 0 = выкл; иначе подмешивать [CHECKPOINT]
+    # RU: Что умеет хост: "memory" — запись, поиск, инструменты памяти;
+    #   "assembly" — ядро подменяет сообщения запроса собранным контекстом.
+    #   Без "assembly" (режим «только память») select_context лишь записывает
+    #   ход и возвращает None — хост отправляет свои сообщения как есть.
+    "adapter_capabilities": ["memory", "assembly"],
     "memory_tool_names": [
         "context_search", "fetch_event", "expand_context",
         "list_segments", "get_goal_history",
@@ -274,6 +279,7 @@ KEY_PATHS: Dict[str, str] = {
     "goal_trail_size": "tools.goal_trail_size",
     "checkpoint_after_n_memory_calls": "tools.checkpoint_after_n_memory_calls",
     "memory_tool_names": "tools.memory_tool_names",
+    "adapter_capabilities": "adapter.capabilities",
 }
 PATH_KEYS: Dict[str, str] = {path: key for key, path in KEY_PATHS.items()}
 # Flat names accepted in config.yaml for backward compatibility (removal: v0.7).
@@ -294,7 +300,10 @@ def cfg_value(config: Any, key: str) -> Any:
     return getattr(config, key, default)
 
 
-PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
+# Data/config home: where config.yaml, db/ and trace.jsonl live. For the Hermes
+# plugin this is the installed plugin directory (parent of this package), so
+# existing installs keep their database and trace. Other hosts set WEFTCTX_HOME.
+PLUGIN_DIR = os.environ.get("WEFTCTX_HOME") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _log = logging.getLogger(__name__)
 
 
@@ -383,6 +392,9 @@ class PluginConfig:
                             raise ValueError("invalid weights")
                 elif not isinstance(value, str):
                     raise ValueError("expected string")
+                if key == "adapter_capabilities" and (not set(value) <= {"memory", "assembly"}
+                                                      or "memory" not in value):
+                    raise ValueError("invalid capabilities")
                 if key == "reranker_request_limit_param" and value not in ("", "top_n", "top_k"):
                     raise ValueError("invalid choice")
                 self._config[key] = value

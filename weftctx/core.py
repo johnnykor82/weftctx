@@ -59,8 +59,6 @@ MEMORY_ACCESS_HINT = """[MEMORY ACCESS]
 действия. Если 3 поиска не дали ответа — остановись и сформулируй
 пользователю, что именно ищешь, вместо ещё одного слепого поиска."""
 
-from agent.context_engine import ContextEngine
-
 from . import parser
 from . import index
 from . import router
@@ -79,7 +77,7 @@ from concurrent.futures import ThreadPoolExecutor as _ThreadPoolExecutor
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
+PLUGIN_DIR = config_module.PLUGIN_DIR
 DEFAULT_DB_PATH = os.path.join(PLUGIN_DIR, "db", "plugin.db")
 
 # Per-session write locks (spec: Component 3 — per-session mutex).
@@ -108,7 +106,28 @@ def _serialize_engine(method):
     return wrapped
 
 
-class CustomRouterContextEngine(ContextEngine):
+class WeftCore:
+    """Host-agnostic WeftCtx engine: ingest, memory, retrieval, context assembly.
+
+    Hosts connect through an adapter (see adapters/). The adapter overrides the
+    host hooks below (`_host_session_id`, `_host_agent_session_id`,
+    `_native_request_hook_name`, `_native_hooks_available`) and translates host
+    events into the public API: select_context, on_turn_complete,
+    update_from_response, on_session_start/end/reset, get_tool_schemas,
+    handle_tool_call, update_model, get_status.
+    """
+
+    # Defaults hosts read as plain attributes (mirrors Hermes ContextEngine).
+    last_prompt_tokens: int = 0
+    last_completion_tokens: int = 0
+    last_total_tokens: int = 0
+    threshold_tokens: int = 0
+    context_length: int = 0
+    compression_count: int = 0
+    threshold_percent: float = 0.75
+    protect_first_n: int = 3
+    protect_last_n: int = 6
+
     def __init__(self, db_path: str = DEFAULT_DB_PATH, config: config_module.PluginConfig = None):
         super().__init__()
         self._lifecycle_lock = threading.RLock()
@@ -201,7 +220,8 @@ class CustomRouterContextEngine(ContextEngine):
         self._budget_tokens = self._calculate_budget()
         # Hermes LLM params, populated by update_model() — used as enricher fallback.
         self._hermes_llm: Dict[str, str] = {}
-        self.enricher = enrichment.LLMEnricher(self.config, hermes_llm=self._hermes_llm)
+        self.enricher = enrichment.LLMEnricher(self.config, hermes_llm=self._hermes_llm,
+                                               host_llm_resolver=self._host_llm_call)
         # Memory-tool consecutive-call counter — drives [CHECKPOINT] injection.
         # Reset to 0 by any "useful" tool call (Edit/Write/Bash with side effects)
         # or by an assistant text response longer than ~200 tokens.
@@ -221,7 +241,7 @@ class CustomRouterContextEngine(ContextEngine):
         self._enrichment_future: Optional[Any] = None
         self._enrichment_pending_turn: int = -1
         self._enrichment_pending_session_id: Optional[str] = None
-        logger.info(f"CustomRouterContextEngine initialized. DB: {db_path}")
+        logger.info(f"{type(self).__name__} initialized. DB: {db_path}")
 
         # One-shot phantom-session cleanup (A0): drop legacy `sessions` rows
         # that have no events, no parent, and were last touched >24h ago.
@@ -584,7 +604,7 @@ class CustomRouterContextEngine(ContextEngine):
 
     @property
     def name(self) -> str:
-        return "hermes-mneme"
+        return "weftctx"
 
     def _maybe_enrich(self, segment_changed: bool) -> None:
         """Hybrid trigger: every N turns OR on segment boundary.
@@ -918,12 +938,24 @@ class CustomRouterContextEngine(ContextEngine):
         except Exception as e:
             logger.error(f"Cache metrics logging failed: {e}")
 
+    # --- host hooks (adapters override) -------------------------------------
+
     def _native_request_hook_name(self) -> Optional[str]:
-        """Return the native request hook supported by this Hermes host."""
-        if callable(getattr(ContextEngine, "select_context", None)):
-            return "select_context"
-        if callable(getattr(ContextEngine, "prepare_request_messages", None)):
-            return "prepare_request_messages"
+        """Name of the per-request hook the host calls; a core-only host calls select_context."""
+        return "select_context"
+
+    def _host_session_id(self) -> Optional[str]:
+        """Session id the host says is current right now (thread/turn context), if any."""
+        return None
+
+    def _host_agent_session_id(self) -> Optional[str]:
+        """Last-resort session id from the host's agent object, if the host has one."""
+        return None
+
+    def _host_llm_call(self):
+        """Host LLM client for enrichment: callable(messages=, temperature=, max_tokens=,
+        timeout=) returning an OpenAI-style response, or None (then enrichment uses its
+        own endpoint config or the model params the host passed to update_model)."""
         return None
 
     def _clear_active_turn(self) -> None:
@@ -993,15 +1025,8 @@ class CustomRouterContextEngine(ContextEngine):
         return sorted(found)
 
     def _native_hooks_available(self) -> bool:
-        """True when the host Hermes supports native observe + request hooks."""
-        return (
-            callable(getattr(ContextEngine, "on_turn_complete", None))
-            and self._native_request_hook_name() is not None
-        )
-
-    def should_compress(self, prompt_tokens: int = None) -> bool:
-        """Legacy fallback for Hermes versions without native Mneme hooks."""
-        return not self._native_hooks_available()
+        """True when the host calls select_context per request and on_turn_complete per turn."""
+        return self._native_request_hook_name() is not None
 
     @_serialize_engine
     def on_turn_complete(
@@ -1025,6 +1050,10 @@ class CustomRouterContextEngine(ContextEngine):
             self._clear_active_turn()
         return None
 
+    def ingest_turn(self, messages: List[Dict[str, Any]], usage: Optional[Dict[str, Any]] = None) -> None:
+        """Record a finished turn (host-neutral name for on_turn_complete)."""
+        self.on_turn_complete(messages, usage=usage)
+
     def select_context(
         self,
         request_messages: List[Dict[str, Any]],
@@ -1043,24 +1072,6 @@ class CustomRouterContextEngine(ContextEngine):
             caller="select_context",
         )
 
-    def prepare_request_messages(
-        self,
-        request_messages: List[Dict[str, Any]],
-        *,
-        conversation_messages: Optional[List[Dict[str, Any]]] = None,
-        incoming_message: Optional[Dict[str, Any]] = None,
-        budget_tokens: int = 0,
-        **kwargs: Any,
-    ) -> Optional[List[Dict[str, Any]]]:
-        """Compatibility hook for the pre-merge Hermes prototype."""
-        return self._prepare_native_request_context(
-            request_messages,
-            conversation_messages=conversation_messages,
-            incoming_message=incoming_message,
-            budget_tokens=budget_tokens,
-            caller="prepare_request_messages",
-        )
-
     @_serialize_engine
     def _prepare_native_request_context(
         self,
@@ -1077,19 +1088,21 @@ class CustomRouterContextEngine(ContextEngine):
             return None
         # Mirror ingestion's host-session precedence before a cache hit can
         # bypass drift detection. Keep only the most recent request snapshot.
-        try:
-            from hermes_logging import _session_context
-            host_session_id = getattr(_session_context, "session_id", None)
-        except Exception:
-            host_session_id = None
         host_session_id = (
-            host_session_id
+            self._host_session_id()
             or self._pending_session_id
-            or getattr(getattr(self, "agent", None), "session_id", None)
+            or self._host_agent_session_id()
             or self.session_id
         )
         source_messages = conversation_messages if conversation_messages is not None else request_messages
         self._bind_native_turn(source_messages or [], incoming_message)
+        if "assembly" not in (self.config.get("adapter_capabilities") or []):
+            # Memory-only host: record the turn, never rewrite the request.
+            if source_messages:
+                self._process_context_messages(source_messages, current_tokens=None, assemble=False,
+                                               caller=f"{caller}_memory_only")
+            self._native_request_cache = None
+            return None
         cache_key = [
             self.session_id, host_session_id, self._budget_tokens, budget_tokens,
             request_messages, conversation_messages, incoming_message,
@@ -1155,17 +1168,6 @@ class CustomRouterContextEngine(ContextEngine):
         self._native_request_cache = (cache_key, copy.deepcopy(prepared))
         return prepared
 
-    def compress(self, messages: List[Dict[str, Any]], current_tokens: int = None,
-                 focus_topic: str = None, force: bool = False, **kwargs) -> List[Dict[str, Any]]:
-        """Legacy Hermes entry point for hosts without native hooks."""
-        return self._process_context_messages(
-            messages,
-            current_tokens=current_tokens,
-            focus_topic=focus_topic,
-            assemble=True,
-            caller="legacy_compress",
-        )
-
     @_serialize_engine
     def _process_context_messages(
         self,
@@ -1206,17 +1208,11 @@ class CustomRouterContextEngine(ContextEngine):
         #   3. agent.session_id attribute (last-resort introspection)
         # Without a fallback, drift detection silently does nothing if Hermes
         # forgot to set the thread-local — and we lose state.
-        hermes_sid = None
-        try:
-            from hermes_logging import _session_context as _sctx
-            hermes_sid = getattr(_sctx, "session_id", None)
-        except Exception:
-            hermes_sid = None
+        hermes_sid = self._host_session_id()
         if not hermes_sid:
             hermes_sid = getattr(self, "_pending_session_id", None)
         if not hermes_sid:
-            agent = getattr(self, "agent", None)
-            hermes_sid = getattr(agent, "session_id", None) if agent else None
+            hermes_sid = self._host_agent_session_id()
         if hermes_sid and hermes_sid != self.session_id:
             previous = self.session_id
             # Distinguish RESUME (existing session_id, e.g. after gateway
@@ -2298,7 +2294,12 @@ class CustomRouterContextEngine(ContextEngine):
         self._native_request_cache = None
         self._resume_replay_pending = False
         self._event_id_nonce = None
-        super().on_session_reset()
+        base_reset = getattr(super(), "on_session_reset", None)
+        if callable(base_reset):
+            base_reset()  # host base class (e.g. Hermes ContextEngine) resets its counters
+        else:
+            self.last_prompt_tokens = self.last_completion_tokens = self.last_total_tokens = 0
+            self.compression_count = 0
         previous = self.session_id
         self._clear_active_turn()
         self._last_native_turn_uid = None
@@ -2333,7 +2334,18 @@ class CustomRouterContextEngine(ContextEngine):
                 logger.warning(f"on_session_reset: failed to close previous session {previous}: {e}")
 
     def get_status(self) -> Dict[str, Any]:
-        status = super().get_status()
+        base_status = getattr(super(), "get_status", None)
+        if callable(base_status):
+            status = base_status()
+        else:
+            last_prompt = max(self.last_prompt_tokens, 0)
+            status = {
+                "last_prompt_tokens": last_prompt,
+                "threshold_tokens": self.threshold_tokens,
+                "context_length": self.context_length,
+                "usage_percent": min(100, last_prompt / self.context_length * 100) if self.context_length else 0,
+                "compression_count": self.compression_count,
+            }
         status["engine_name"] = self.name
         status["db_path"] = self.store.db_path
         status["budget_overflow"] = getattr(self, "_last_budget_overflow", None)

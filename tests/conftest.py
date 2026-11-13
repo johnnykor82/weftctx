@@ -78,6 +78,10 @@ _ensure_hermes_test_stubs()
 plugin_path = str(_PLUGIN_DIR)
 if plugin_path not in sys.path:
     sys.path.insert(0, plugin_path)
+# 0.6: core modules moved to weftctx/; keep `import parser`-style legacy imports working.
+_core_path = os.path.join(plugin_path, "weftctx")
+if _core_path not in sys.path:
+    sys.path.insert(0, _core_path)
 
 if _PKG_NAME not in sys.modules:
     spec = importlib.util.spec_from_file_location(

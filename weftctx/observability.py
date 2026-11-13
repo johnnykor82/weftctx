@@ -9,7 +9,7 @@ from .config import DEFAULT_CONFIG
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
+from .config import PLUGIN_DIR  # noqa: E402  (data home, see config.py)
 TRACE_LOG_PATH = os.path.join(PLUGIN_DIR, "trace.jsonl")
 MAX_TRACE_MB = DEFAULT_CONFIG["trace_log_max_mb"]
 MAX_ROTATIONS = DEFAULT_CONFIG["trace_log_max_rotations"]
