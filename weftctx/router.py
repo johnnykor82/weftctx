@@ -84,6 +84,8 @@ class ContextRouter:
         self.graph = graph.ExecutionGraph(store.db_path)
         self.config = config
         self.segmenter = segmenter
+        # Optional fixed "now" for recency scoring (datetime, tz-aware); None = wall clock.
+        self.reference_time = None
         logger.info("ContextRouter initialized")
 
     def _cfg(self, key: str, default=None):
@@ -341,7 +343,8 @@ class ContextRouter:
                 logger.warning(f"Failed to fetch details for {event_id}: {e}")
 
         # Sort by score
-        scored_list.sort(key=lambda x: x.score, reverse=True)
+        # Ties broken by event_id so equal scores never reorder between runs.
+        scored_list.sort(key=lambda x: (-x.score, x.event_id))
         return scored_list
 
     def _get_retrieval_mode(self, inp: RouterInput) -> str:
@@ -383,7 +386,9 @@ class ContextRouter:
         try:
             import datetime
             event_time = datetime.datetime.fromisoformat(timestamp)
-            now = datetime.datetime.now(datetime.timezone.utc)
+            # A pinned reference time (sawtooth rebuild snapshot) makes scores
+            # reproducible; legacy assembly keeps using the wall clock.
+            now = getattr(self, "reference_time", None) or datetime.datetime.now(datetime.timezone.utc)
             minutes_since = (now - event_time).total_seconds() / 60
             lambda_val = 0.01  # Decay rate
             return math.exp(-lambda_val * minutes_since)
@@ -588,7 +593,7 @@ class ContextRouter:
             for c, ns in zip(candidates, new_scores):
                 if ns is not None:
                     c.score = ns
-            candidates.sort(key=lambda x: x.score, reverse=True)
+            candidates.sort(key=lambda x: (-x.score, x.event_id))
 
             cap = self._cfg("reranker_top_k")
             try:

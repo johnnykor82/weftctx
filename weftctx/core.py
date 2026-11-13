@@ -1681,6 +1681,166 @@ class WeftCore:
                     current_user_message = stripped
                     break
 
+        router_result, deduped_candidates, protected_ids = self._gather_retrieval(current_user_message)
+
+        # Protected tail: never include messages from BEFORE this session was
+        # bound. Hermes does not truncate `messages` on /new — its history may
+        # still hold pre-/new turns, which would leak into the prompt as
+        # "current session content". We use _processed_msg_count as the proxy
+        # for how many messages belong to this session: anything past the
+        # cursor (or freshly ingested in this call) is ours; older content was
+        # already in `messages` when we (re)bound and is foreign.
+        protected_tail_turns = self.config.get("protected_tail_turns")
+        # `_processed_msg_count` was just incremented by the loop above to the
+        # current `len(messages)`; the FIRST message of the current binding
+        # is at index `len(messages) - len(new_messages)` from this call OR
+        # earlier ingestions accumulated under the same binding. Track the
+        # binding origin separately so re-binds reset it.
+        if not hasattr(self, "_binding_origin_idx"):
+            self._binding_origin_idx = 0
+        # If this call started with cursor=0 (fresh / drift / reset), origin
+        # is "everything we just saw is ours" — but actually Hermes may have
+        # delivered pre-existing messages too. Conservative: origin = first
+        # index of the first user_message we ingested in THIS binding.
+        own_messages = messages[self._binding_origin_idx:]
+        # Pass ALL own messages — prompt_builder uses `protected_tail_turns`
+        # as a FLOOR and will extend backwards into older turns to fill any
+        # unused headroom. Slicing here would hide the older turns from it.
+        recent_messages_for_prompt = own_messages
+
+        # Measure the system prompt once (Hermes always passes it as the first
+        # message). Without this, effective_budget == total_budget and the
+        # collision check fires too late: the real prompt sent to the LLM is
+        # `system + tools + content` (~37k tokens of overhead in observed runs).
+        if self.prompt_builder.system_prompt_tokens == 0:
+            system_prompt_text = system_prompt_override
+            if system_prompt_text is None:
+                sys_msgs = [m for m in messages if (m or {}).get("role") == "system"]
+                if sys_msgs:
+                    system_prompt_text = str(sys_msgs[0].get("content", ""))
+            if system_prompt_text:
+                sp_tokens = self.prompt_builder.tokenizer(system_prompt_text)
+                # If Hermes also reports current_tokens, use the bigger of the
+                # two — the gap between content_tokens and current_tokens is
+                # the real overhead (system prompt + tool schemas + reasoning).
+                if current_tokens and content_tokens:
+                    overhead = max(0, int(current_tokens) - int(content_tokens))
+                    sp_tokens = max(sp_tokens, overhead)
+                if sp_tokens > 0:
+                    self.prompt_builder.set_system_prompt_tokens(sp_tokens)
+                    logger.info(f"system_prompt_tokens measured: {sp_tokens}")
+
+        # B5: cross-session candidates from the bootstrap probe — rendered
+        # once and then cleared so they don't repeat every turn.
+        cross_session_payload = self._cross_session_candidates or None
+        if cross_session_payload:
+            self._cross_session_candidates = []
+        latest_request_role = next(
+            (
+                (m or {}).get("role")
+                for m in reversed(messages)
+                if (m or {}).get("role") != "system"
+            ),
+            None,
+        )
+        append_current_user_message = latest_request_role == "user"
+        if not append_current_user_message and current_user_message:
+            logger.info(
+                "Tool-continuation assembly: preserving request tail without "
+                "re-appending the current user message."
+            )
+        build_kwargs = dict(
+            execution_state=self._current_state,
+            retrieved_candidates=deduped_candidates,
+            recent_messages=recent_messages_for_prompt,
+            current_user_message=current_user_message,
+            append_current_user_message=append_current_user_message,
+            request_prefix=request_prefix,
+            goal_trail=self._build_goal_trail(),
+            memory_access_hint=self._build_memory_access_hint(),
+            checkpoint_block=self._consume_pending_checkpoint(),
+            cross_session_candidates=cross_session_payload,
+            system_prompt_override=system_prompt_override,
+        )
+        final_messages = self.prompt_builder.build(**build_kwargs)
+
+        # #11: dedup dropped candidates "because they are in the protected
+        # tail", but the builder may have trimmed that tail afterwards. Any
+        # such event that is no longer in the tail goes back to the retrieved
+        # pool (one rebuild); whatever still does not fit is reported below.
+        tail_dropped = [c for c in router_result.candidates_selected if c.event_id in protected_ids]
+        tail_keys = self._tail_event_keys(final_messages) if tail_dropped else set()
+        restored = [c for c in tail_dropped if (c.type, c.content or "") not in tail_keys]
+        if restored:
+            logger.info(f"Dedup recheck: {len(restored)} candidate(s) left the trimmed tail — restoring to retrieved")
+            build_kwargs["retrieved_candidates"] = sorted(
+                list(deduped_candidates) + restored, key=lambda x: (-x.score, x.event_id))
+            final_messages = self.prompt_builder.build(**build_kwargs)
+        loss_probe = self._loss_probe(
+            pool=list(deduped_candidates) + tail_dropped, final_messages=final_messages,
+            tail_dropped_ids={c.event_id for c in tail_dropped},
+        )
+
+        # Observability logging
+        try:
+            # Budget fields come from the messages actually returned (#12/#17);
+            # the pre-dedup/pre-trim pools are kept separately under budget_pool.
+            final_composition = self._compose(final_messages)
+            zones = final_composition["zones"]
+            budget_info = {
+                "total": self._budget_tokens,
+                "system_prompt": zones["system"],
+                "execution_state": final_composition["system_blocks"].get("execution_state", 0),
+                "protected_tail": zones["tail"] + zones["current"],
+                "retrieved": zones["memory"],
+            }
+            budget_pool = {
+                "own_messages": sum(self.prompt_builder.tokenizer(str(m.get("content", ""))) for m in recent_messages_for_prompt),
+                "retrieved_candidates": sum(self.prompt_builder.tokenizer(str(c.content)) for c in router_result.candidates_selected),
+            }
+            self._last_call_mode = "assembled"
+            self.observability.log_turn(
+                session_id=self.session_id,
+                segment_id=self.current_segment_id,
+                intent=router_result.intent,
+                signals=router_result.signals,
+                query=router_result.query,
+                candidates_retrieved=router_result.candidates_retrieved,
+                candidates_selected=len(deduped_candidates),
+                budget=budget_info,
+                top_chunks=[{
+                    "event_id": c.event_id,
+                    "type": c.type,
+                    "score": c.score,
+                    "score_breakdown": {
+                        "dependency": getattr(c, "dependency_bonus", 0.0),
+                    },
+                } for c in deduped_candidates[:5]],
+                mode=getattr(router_result, "mode", "general"),
+                extra={
+                    "loss_probe": loss_probe,
+                    "call_mode": "assembled",
+                    "final_composition": final_composition,
+                    "budget_pool": budget_pool,
+                },
+            )
+        except Exception as e:
+            logger.error(f"Observability logging failed: {e}")
+
+        # H: assembly path completed — clear the resume context-fill flag
+        # so subsequent turns can pass-through normally if the buffer is
+        # small. Done after assembly succeeded; if we crashed earlier the
+        # flag stays True and the next compress() will retry assembly.
+        self._resume_context_fill_pending = False
+
+        logger.info(f"Context assembled. Output messages: {len(final_messages)}")
+        return final_messages
+
+    def _gather_retrieval(self, current_user_message: str):
+        """Retrieval stage shared by legacy assembly and sawtooth rebuilds: bootstrap
+        cross-session probe, router, dedup against the recent tail, fallbacks.
+
+        Returns (router_result, deduped_candidates, protected_ids)."""
         # B5: bootstrap cross-session probe. On the first ingest of a new
         # session, run a global semantic search using the first user message.
         # Results surface via [CROSS-SESSION CANDIDATES] so the LLM sees
@@ -1783,7 +1943,7 @@ class WeftCore:
                          if c.event_id not in seen_ids]
                 if added:
                     deduped_candidates = list(deduped_candidates) + added
-                    deduped_candidates.sort(key=lambda x: x.score, reverse=True)
+                    deduped_candidates.sort(key=lambda x: (-x.score, x.event_id))
                     logger.info(
                         f"Dedup-fallback: +{len(added)} cross-segment candidates "
                         f"(total {len(deduped_candidates)})"
@@ -1850,7 +2010,7 @@ class WeftCore:
                     ))
                 if added:
                     deduped_candidates = list(deduped_candidates) + added
-                    deduped_candidates.sort(key=lambda x: x.score, reverse=True)
+                    deduped_candidates.sort(key=lambda x: (-x.score, x.event_id))
                     logger.info(
                         f"Clean-query fallback: +{len(added)} candidates "
                         f"(total {len(deduped_candidates)})"
@@ -1858,158 +2018,7 @@ class WeftCore:
             except Exception as e:
                 logger.warning(f"Clean-query fallback failed: {e}")
 
-        # Protected tail: never include messages from BEFORE this session was
-        # bound. Hermes does not truncate `messages` on /new — its history may
-        # still hold pre-/new turns, which would leak into the prompt as
-        # "current session content". We use _processed_msg_count as the proxy
-        # for how many messages belong to this session: anything past the
-        # cursor (or freshly ingested in this call) is ours; older content was
-        # already in `messages` when we (re)bound and is foreign.
-        protected_tail_turns = self.config.get("protected_tail_turns")
-        # `_processed_msg_count` was just incremented by the loop above to the
-        # current `len(messages)`; the FIRST message of the current binding
-        # is at index `len(messages) - len(new_messages)` from this call OR
-        # earlier ingestions accumulated under the same binding. Track the
-        # binding origin separately so re-binds reset it.
-        if not hasattr(self, "_binding_origin_idx"):
-            self._binding_origin_idx = 0
-        # If this call started with cursor=0 (fresh / drift / reset), origin
-        # is "everything we just saw is ours" — but actually Hermes may have
-        # delivered pre-existing messages too. Conservative: origin = first
-        # index of the first user_message we ingested in THIS binding.
-        own_messages = messages[self._binding_origin_idx:]
-        # Pass ALL own messages — prompt_builder uses `protected_tail_turns`
-        # as a FLOOR and will extend backwards into older turns to fill any
-        # unused headroom. Slicing here would hide the older turns from it.
-        recent_messages_for_prompt = own_messages
-
-        # Measure the system prompt once (Hermes always passes it as the first
-        # message). Without this, effective_budget == total_budget and the
-        # collision check fires too late: the real prompt sent to the LLM is
-        # `system + tools + content` (~37k tokens of overhead in observed runs).
-        if self.prompt_builder.system_prompt_tokens == 0:
-            system_prompt_text = system_prompt_override
-            if system_prompt_text is None:
-                sys_msgs = [m for m in messages if (m or {}).get("role") == "system"]
-                if sys_msgs:
-                    system_prompt_text = str(sys_msgs[0].get("content", ""))
-            if system_prompt_text:
-                sp_tokens = self.prompt_builder.tokenizer(system_prompt_text)
-                # If Hermes also reports current_tokens, use the bigger of the
-                # two — the gap between content_tokens and current_tokens is
-                # the real overhead (system prompt + tool schemas + reasoning).
-                if current_tokens and content_tokens:
-                    overhead = max(0, int(current_tokens) - int(content_tokens))
-                    sp_tokens = max(sp_tokens, overhead)
-                if sp_tokens > 0:
-                    self.prompt_builder.set_system_prompt_tokens(sp_tokens)
-                    logger.info(f"system_prompt_tokens measured: {sp_tokens}")
-
-        # B5: cross-session candidates from the bootstrap probe — rendered
-        # once and then cleared so they don't repeat every turn.
-        cross_session_payload = self._cross_session_candidates or None
-        if cross_session_payload:
-            self._cross_session_candidates = []
-        latest_request_role = next(
-            (
-                (m or {}).get("role")
-                for m in reversed(messages)
-                if (m or {}).get("role") != "system"
-            ),
-            None,
-        )
-        append_current_user_message = latest_request_role == "user"
-        if not append_current_user_message and current_user_message:
-            logger.info(
-                "Tool-continuation assembly: preserving request tail without "
-                "re-appending the current user message."
-            )
-        build_kwargs = dict(
-            execution_state=self._current_state,
-            retrieved_candidates=deduped_candidates,
-            recent_messages=recent_messages_for_prompt,
-            current_user_message=current_user_message,
-            append_current_user_message=append_current_user_message,
-            request_prefix=request_prefix,
-            goal_trail=self._build_goal_trail(),
-            memory_access_hint=self._build_memory_access_hint(),
-            checkpoint_block=self._consume_pending_checkpoint(),
-            cross_session_candidates=cross_session_payload,
-            system_prompt_override=system_prompt_override,
-        )
-        final_messages = self.prompt_builder.build(**build_kwargs)
-
-        # #11: dedup dropped candidates "because they are in the protected
-        # tail", but the builder may have trimmed that tail afterwards. Any
-        # such event that is no longer in the tail goes back to the retrieved
-        # pool (one rebuild); whatever still does not fit is reported below.
-        tail_dropped = [c for c in router_result.candidates_selected if c.event_id in protected_ids]
-        tail_keys = self._tail_event_keys(final_messages) if tail_dropped else set()
-        restored = [c for c in tail_dropped if (c.type, c.content or "") not in tail_keys]
-        if restored:
-            logger.info(f"Dedup recheck: {len(restored)} candidate(s) left the trimmed tail — restoring to retrieved")
-            build_kwargs["retrieved_candidates"] = sorted(
-                list(deduped_candidates) + restored, key=lambda x: x.score, reverse=True)
-            final_messages = self.prompt_builder.build(**build_kwargs)
-        loss_probe = self._loss_probe(
-            pool=list(deduped_candidates) + tail_dropped, final_messages=final_messages,
-            tail_dropped_ids={c.event_id for c in tail_dropped},
-        )
-
-        # Observability logging
-        try:
-            # Budget fields come from the messages actually returned (#12/#17);
-            # the pre-dedup/pre-trim pools are kept separately under budget_pool.
-            final_composition = self._compose(final_messages)
-            zones = final_composition["zones"]
-            budget_info = {
-                "total": self._budget_tokens,
-                "system_prompt": zones["system"],
-                "execution_state": final_composition["system_blocks"].get("execution_state", 0),
-                "protected_tail": zones["tail"] + zones["current"],
-                "retrieved": zones["memory"],
-            }
-            budget_pool = {
-                "own_messages": sum(self.prompt_builder.tokenizer(str(m.get("content", ""))) for m in recent_messages_for_prompt),
-                "retrieved_candidates": sum(self.prompt_builder.tokenizer(str(c.content)) for c in router_result.candidates_selected),
-            }
-            self._last_call_mode = "assembled"
-            self.observability.log_turn(
-                session_id=self.session_id,
-                segment_id=self.current_segment_id,
-                intent=router_result.intent,
-                signals=router_result.signals,
-                query=router_result.query,
-                candidates_retrieved=router_result.candidates_retrieved,
-                candidates_selected=len(deduped_candidates),
-                budget=budget_info,
-                top_chunks=[{
-                    "event_id": c.event_id,
-                    "type": c.type,
-                    "score": c.score,
-                    "score_breakdown": {
-                        "dependency": getattr(c, "dependency_bonus", 0.0),
-                    },
-                } for c in deduped_candidates[:5]],
-                mode=getattr(router_result, "mode", "general"),
-                extra={
-                    "loss_probe": loss_probe,
-                    "call_mode": "assembled",
-                    "final_composition": final_composition,
-                    "budget_pool": budget_pool,
-                },
-            )
-        except Exception as e:
-            logger.error(f"Observability logging failed: {e}")
-
-        # H: assembly path completed — clear the resume context-fill flag
-        # so subsequent turns can pass-through normally if the buffer is
-        # small. Done after assembly succeeded; if we crashed earlier the
-        # flag stays True and the next compress() will retry assembly.
-        self._resume_context_fill_pending = False
-
-        logger.info(f"Context assembled. Output messages: {len(final_messages)}")
-        return final_messages
+        return router_result, deduped_candidates, protected_ids
 
     def _record_graph_edges(self, ev: Dict, event_id: str):
         """Match parallel calls by provider ID; legacy calls use FIFO."""
