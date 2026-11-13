@@ -44,6 +44,7 @@ DEFAULT_CONFIG = {
     "embedding_endpoint": "http://127.0.0.1:8000",
     "embedding_api_key": "1234",
     "embedding_dim": 1024,
+    "embedding_batch_size": 16,              # сколько текстов за один запрос к эмбеддинг-серверу
 
     # Segmentation
     # RU: Сегментация сессии — детектит смену темы и режет сессию на сегменты.
@@ -129,6 +130,10 @@ DEFAULT_CONFIG = {
     #   нашёл меньше N кандидатов (или dedup-против protected_tail оставил
     #   меньше N), плагин делает второй проход по всей сессии. 0 = выкл.
     "router_min_candidates": 12,
+    # RU: Одноразовая проба прошлых сессий на старте новой сессии
+    #   ([CROSS-SESSION CANDIDATES]); k — сколько сессий-кандидатов брать.
+    "bootstrap_probe_enabled": True,
+    "bootstrap_probe_k": 3,
     # Reranker (optional, off by default).
     #   When enabled, scored candidates are passed through reranker_endpoint
     #   for second-stage ranking. Endpoint must accept POST {query, documents:[...]}
@@ -176,7 +181,98 @@ DEFAULT_CONFIG = {
     ],
 }
 
+# User-facing name of every registry key: config.yaml is written in groups
+# (`segmentation: {drift_threshold: 0.35}`) and these dotted paths are the
+# documented names. Code keeps using the flat registry keys internally.
+# A flat key in config.yaml is still accepted (deprecated, warning) until v0.7.
+KEY_PATHS: Dict[str, str] = {
+    "active_window_tokens": "budget.absolute_tokens",
+    "context_window_usage_percent": "budget.context_window_usage_percent",
+    "pass_through_overhead_initial": "budget.pass_through_overhead_initial",
+    "state_budget_ratio": "budget.state_ratio",
+    "retrieved_budget_ratio": "budget.retrieved_ratio",
+    "protected_tail_turns": "protected_tail.floor_turns",
+    "protected_tail_ratio": "protected_tail.ratio",
+    "token_counter": "tokenizer.counter",
+    "tokenizer_model": "tokenizer.model",
+    "embedding_provider": "retrieval.embedding.provider",
+    "embedding_model": "retrieval.embedding.model",
+    "embedding_endpoint": "retrieval.embedding.endpoint",
+    "embedding_api_key": "retrieval.embedding.api_key",
+    "embedding_dim": "retrieval.embedding.dim",
+    "embedding_batch_size": "retrieval.embedding.batch_size",
+    "reindex_on_model_change": "retrieval.embedding.reindex_on_model_change",
+    "router_top_k": "retrieval.router_top_k",
+    "router_min_candidates": "retrieval.min_candidates",
+    "bootstrap_probe_enabled": "retrieval.cross_session_bootstrap.enabled",
+    "bootstrap_probe_k": "retrieval.cross_session_bootstrap.k",
+    "reranker_enabled": "retrieval.reranker.enabled",
+    "reranker_endpoint": "retrieval.reranker.endpoint",
+    "reranker_model": "retrieval.reranker.model",
+    "reranker_api_key": "retrieval.reranker.api_key",
+    "reranker_top_k": "retrieval.reranker.top_k",
+    "dependency_max_depth": "retrieval.dependency.max_depth",
+    "dependency_decay": "retrieval.dependency.decay",
+    "segmentation_enabled": "segmentation.enabled",
+    "drift_threshold": "segmentation.drift_threshold",
+    "drift_weights": "segmentation.weights",
+    "centroid_cache_size": "segmentation.centroid_cache_size",
+    "centroid_window": "segmentation.centroid_window",
+    "llm_enrichment_enabled": "enrichment.enabled",
+    "delta_extraction_enabled": "enrichment.delta_extraction",
+    "enricher_endpoint": "enrichment.endpoint",
+    "enricher_model": "enrichment.model",
+    "enricher_api_key": "enrichment.api_key",
+    "enricher_every_n_turns": "enrichment.every_n_turns",
+    "enricher_on_segment_boundary": "enrichment.on_segment_boundary",
+    "enricher_max_history_turns": "enrichment.max_history_turns",
+    "enricher_timeout_seconds": "enrichment.timeout_seconds",
+    "enricher_max_tokens": "enrichment.max_tokens",
+    "tool_output_compress_threshold_tokens": "compression.tool_output_threshold_tokens",
+    "tool_output_summary_tokens": "compression.tool_output_summary_tokens",
+    "debug_mode": "observability.debug_mode",
+    "trace_log_max_mb": "observability.trace_max_mb",
+    "trace_log_max_rotations": "observability.trace_rotations",
+    "log_cache_metrics": "observability.log_cache_metrics",
+    "log_final_composition": "observability.log_final_composition",
+    "memory_access_hint_enabled": "tools.memory_access_hint_enabled",
+    "goal_trail_size": "tools.goal_trail_size",
+    "checkpoint_after_n_memory_calls": "tools.checkpoint_after_n_memory_calls",
+    "memory_tool_names": "tools.memory_tool_names",
+}
+PATH_KEYS: Dict[str, str] = {path: key for key, path in KEY_PATHS.items()}
+# Flat names accepted in config.yaml for backward compatibility (removal: v0.7).
+LEGACY_KEY_MAP: Dict[str, str] = dict(KEY_PATHS)
+
 PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
+_log = logging.getLogger(__name__)
+
+
+def flatten_yaml(values: Dict[str, Any]) -> Dict[str, Any]:
+    """Turn grouped config.yaml into flat registry keys.
+
+    Accepts grouped paths (documented), flat legacy names (warning) and
+    unknown keys (warning, value kept so experimental keys still reach code).
+    """
+    flat: Dict[str, Any] = {}
+
+    def walk(node: Dict[str, Any], prefix: str) -> None:
+        for name, value in node.items():
+            path = f"{prefix}.{name}" if prefix else str(name)
+            if path in PATH_KEYS:
+                flat[PATH_KEYS[path]] = value
+            elif isinstance(value, dict) and any(p.startswith(path + ".") for p in PATH_KEYS):
+                walk(value, path)
+            elif not prefix and path in LEGACY_KEY_MAP:
+                _log.warning("config.yaml: '%s' is deprecated, use '%s' (supported until v0.7)",
+                             path, LEGACY_KEY_MAP[path])
+                flat[path] = value
+            else:
+                _log.warning("config.yaml: unknown key '%s' (kept, but nothing documents it)", path)
+                flat[path] = value
+
+    walk(values, "")
+    return flat
 
 class PluginConfig:
     """Configuration manager for the context engine plugin."""
@@ -253,11 +349,20 @@ class PluginConfig:
         if os.path.exists(yaml_path):
             try:
                 with open(yaml_path, "r") as f:
-                    self._apply(yaml.safe_load(f) or {}, "YAML")
+                    loaded = yaml.safe_load(f) or {}
+                if not isinstance(loaded, dict):
+                    _log.warning("Ignoring non-mapping YAML configuration")
+                    return
+                self._apply(flatten_yaml(loaded), "YAML")
             except Exception:
                 logging.getLogger(__name__).warning("Failed to load YAML configuration")
 
     def get(self, key: str, default: Any = None) -> Any:
+        """Value from the registry-backed config.
+
+        Registry keys always resolve (DEFAULT_CONFIG is the single source of
+        defaults, #13); `default` only applies to keys outside the registry.
+        """
         return self._config.get(key, default)
 
     def __getattr__(self, name: str) -> Any:

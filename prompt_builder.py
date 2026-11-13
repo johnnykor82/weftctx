@@ -358,6 +358,18 @@ class PromptBuilder:
             self.tokenizer(system_prompt_override) if system_prompt_override else 0
         ))
         final_total = reserved_tokens + sum(self.count_message_tokens(m) for m in final_messages)
+        tail_index = 1 + len(request_prefix or []) + (1 if retrieved_chunks_text else 0)
+        # #11: older turns pulled in only to fill headroom (tail extension) are
+        # the cheapest content — shed them before the retrieved block, which
+        # may hold events that dedup removed "because they are in the tail".
+        extension_left = added_back
+        while final_total > self.total_budget and extension_left > 0 and len(tail_messages) > 2:
+            removed = self._drop_oldest_tail_group(tail_messages, protected_user)
+            if not removed:
+                break
+            del final_messages[tail_index:tail_index + len(removed)]
+            final_total -= sum(self.count_message_tokens(m) for m in removed)
+            extension_left -= len(removed)
         if final_total > self.total_budget and retrieved_chunks_text:
             index = 1 + len(request_prefix or [])
             removed = final_messages.pop(index)

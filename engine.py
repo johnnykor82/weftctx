@@ -788,6 +788,41 @@ class CustomRouterContextEngine(ContextEngine):
             protected_tail_ratio=self.config.get("protected_tail_ratio", None),
         )
 
+    @staticmethod
+    def _tail_event_keys(messages: List[Dict[str, Any]]) -> set:
+        """(type, content) of every event the non-synthetic messages would ingest as."""
+        keys = set()
+        for msg in messages:
+            if msg.get("role") == "system":
+                continue
+            content = msg.get("content")
+            if msg.get("role") == "user" and isinstance(content, str) and content.startswith("[RETRIEVED CONTEXT]"):
+                continue
+            for ev in parser.parse_message_to_event(msg, "", ""):
+                keys.add((ev["type"], ev["content"] if isinstance(ev["content"], str) else str(ev["content"])))
+        return keys
+
+    def _loss_probe(self, pool, final_messages, tail_dropped_ids) -> Dict[str, Any]:
+        """INV-3: every candidate of the assembly pool is in the prompt or listed with a reason."""
+        tail_keys = self._tail_event_keys(final_messages)
+        retrieved_text = "".join(m["content"] for m in final_messages
+                                 if isinstance(m.get("content"), str)
+                                 and m["content"].startswith("[RETRIEVED CONTEXT]"))
+        lost, seen = [], set()
+        for cand in pool:
+            if cand.event_id in seen:
+                continue
+            seen.add(cand.event_id)
+            if f"id={cand.event_id}]" in retrieved_text or (cand.type, cand.content or "") in tail_keys:
+                continue
+            lost.append({"event_id": cand.event_id,
+                         "reason": "tail_trimmed_after_dedup" if cand.event_id in tail_dropped_ids
+                         else "retrieved_budget"})
+        if any(item["reason"] == "tail_trimmed_after_dedup" for item in lost):
+            logger.warning("Loss probe: %d candidate(s) dropped from both tail and retrieved",
+                           sum(item["reason"] == "tail_trimmed_after_dedup" for item in lost))
+        return {"pool": len(seen), "lost": len(lost), "items": lost[:50]}
+
     def _compose(self, messages: List[Dict[str, Any]], *, exact: bool = True) -> Dict[str, Any]:
         """Per-zone composition of an outgoing request; exact=False uses chars/4 (hot path)."""
         if exact:
@@ -1098,6 +1133,18 @@ class CustomRouterContextEngine(ContextEngine):
             self._last_budget_overflow = {"actual_tokens": exc.actual_tokens,
                                           "budget_tokens": exc.budget_tokens}
             logger.error("Context cannot fit mandatory content: %s", exc)
+            # #15 contract: the exception means "mandatory content (system +
+            # current request + minimal tail) does not fit the budget". It is
+            # raised to the host adapter, which must fall back to the host's
+            # own messages (Hermes does: select_context is fail-open) — nothing
+            # is dropped silently. The trace records it so it is visible.
+            try:
+                self.observability.log_record("overflow", {
+                    "session_id": self.session_id, **self._last_budget_overflow,
+                    "action": "raised_to_host_fallback_to_original_messages",
+                })
+            except Exception:
+                pass
             raise
         finally:
             self._budget_tokens = previous_budget
@@ -1879,7 +1926,7 @@ class CustomRouterContextEngine(ContextEngine):
                 "Tool-continuation assembly: preserving request tail without "
                 "re-appending the current user message."
             )
-        final_messages = self.prompt_builder.build(
+        build_kwargs = dict(
             execution_state=self._current_state,
             retrieved_candidates=deduped_candidates,
             recent_messages=recent_messages_for_prompt,
@@ -1891,6 +1938,24 @@ class CustomRouterContextEngine(ContextEngine):
             checkpoint_block=self._consume_pending_checkpoint(),
             cross_session_candidates=cross_session_payload,
             system_prompt_override=system_prompt_override,
+        )
+        final_messages = self.prompt_builder.build(**build_kwargs)
+
+        # #11: dedup dropped candidates "because they are in the protected
+        # tail", but the builder may have trimmed that tail afterwards. Any
+        # such event that is no longer in the tail goes back to the retrieved
+        # pool (one rebuild); whatever still does not fit is reported below.
+        tail_dropped = [c for c in router_result.candidates_selected if c.event_id in protected_ids]
+        tail_keys = self._tail_event_keys(final_messages) if tail_dropped else set()
+        restored = [c for c in tail_dropped if (c.type, c.content or "") not in tail_keys]
+        if restored:
+            logger.info(f"Dedup recheck: {len(restored)} candidate(s) left the trimmed tail — restoring to retrieved")
+            build_kwargs["retrieved_candidates"] = sorted(
+                list(deduped_candidates) + restored, key=lambda x: x.score, reverse=True)
+            final_messages = self.prompt_builder.build(**build_kwargs)
+        loss_probe = self._loss_probe(
+            pool=list(deduped_candidates) + tail_dropped, final_messages=final_messages,
+            tail_dropped_ids={c.event_id for c in tail_dropped},
         )
 
         # Observability logging
@@ -1930,6 +1995,7 @@ class CustomRouterContextEngine(ContextEngine):
                 } for c in deduped_candidates[:5]],
                 mode=getattr(router_result, "mode", "general"),
                 extra={
+                    "loss_probe": loss_probe,
                     "call_mode": "assembled",
                     "final_composition": final_composition,
                     "budget_pool": budget_pool,
