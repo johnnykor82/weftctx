@@ -1,131 +1,103 @@
-# WeftCtx (formerly Hermes-Mneme)
-
-> **Renaming in progress (v0.6).** The engine core is now the host-agnostic `weftctx` package; Hermes connects through `adapters/hermes`, other agents through their own adapters ([contract](docs/WEFTCTX_HOST_ADAPTER_CONTRACT.md)). In weaving, the *warp* threads are fixed on the loom and the *weft* is woven through them row by row — WeftCtx keeps the start of the prompt fixed and weaves new turns and recalled memory into it. The Hermes plugin directory and engine name stay `hermes-mneme` for compatibility. The separate `mneme-universal-context-service` project is archived; this repository is the canonical implementation.
+# WeftCtx
 
 > 🇷🇺 Читать на русском: [README.ru.md](README.ru.md)
 
-> Retrieval-based context engine for [Hermes Agent](https://github.com/NousResearch/hermes-agent), with persistent event memory and execution-graph-aware retrieval.
+**Long-term memory and cache-first context assembly for LLM agents.**
+Your agent keeps every message of every session searchable, sees the right slice of it on each call — and the provider still serves ~96% of the prompt from its prefix cache.
 
-**Mneme** (Μνήμη — the Greek muse of memory) is a context-engine plugin for Hermes. It stores ingested conversation events in SQLite, indexes them for semantic and lexical retrieval, tracks tool-call relationships, and selects context for model requests within a configured token budget. It can help recover older details, while retrieved evidence still needs to be checked against its source.
+*Formerly Hermes-Mneme. Ships with an adapter for [Hermes Agent](https://github.com/NousResearch/hermes-agent); other agents connect through the [adapter contract](docs/WEFTCTX_HOST_ADAPTER_CONTRACT.md).*
 
-Mneme pairs with [Mnemosyne](https://github.com/johnnykor82/mnemosyne), a separate Hermes plugin for cross-session memory.
+---
+
+## Why
+
+Long agent sessions outgrow any context window. The usual fixes break something:
+
+- **Summarise / compact** — details are gone for good.
+- **Retrieve a fresh context on every call** — relevant, but every call has a different prefix, so the provider's prompt cache never hits. On a real 2 000-message session this meant **0.8%** of tokens read from cache: every call was billed in full.
+
+WeftCtx does both memory and cost right:
+
+| Real session (VPN bot, 2 000 messages, 1M window, DeepSeek) | Per-call reassembly (v0.5) | **WeftCtx sawtooth (v0.6)** |
+|---|---|---|
+| Prompt tokens served from cache (simulated, 200 calls) | 0.8% | **96%** |
+| Context preparation per call | 6–16 s | **~0.2 s** |
+| Questions whose facts are in the prompt (offline harness) | 71.9% | **71.9%** |
+
+Numbers, method and caveats: [docs/rework-validation.md](docs/rework-validation.md).
+
+## How it works
+
+In weaving, the *warp* threads are fixed on the loom and the *weft* is woven through them row by row. WeftCtx keeps the start of the prompt fixed and weaves new turns and recalled memory in at the end:
+
+```
+tokens
+  H ┤        ╱│        ╱│        ╱│      H = 70% of the window (1M → 700k)
+    │      ╱  │      ╱  │      ╱  │      L = 80% of H        (1M → 560k)
+  L ┤    ╱    │    ╱    │    ╱    │
+    │  ╱      ╰──╱      ╰──╱      ╰──    one rebuild per cycle, append-only in between
+    └──────────────────────────────────► turns
+```
+
+- **Append-only between rebuilds.** Each call re-sends the previous prompt byte-for-byte plus the new messages, so the provider reads it from cache. A rebuild happens only when the prompt reaches H, after a cache-cold pause, or when the host itself rewrites history.
+- **Rebuild = memory, not truncation.** The rebuilt prompt is: system prompt → memory block (relevant past events, task state, goals) → the current turn → as much recent history verbatim as fits L.
+- **Topic-aware.** If the conversation moved on (fishing → microcontrollers) and the new topic is established, the old topic's long tail is not carried; if it comes back, its earlier turns return through memory.
+- **Fresh recall without breaking the cache.** Every new user message gets a one-time header with turn info and memory recalled for that message; it is written once and never changes.
+- **Nothing is lost.** Every event is stored in SQLite and searchable by the agent through memory tools across all sessions.
 
 ## Features
 
-- **SQLite event store** with deterministic event IDs and idempotent replay handling across session resumes and compactions.
-- **Embedding index** using [sqlite-vec](https://github.com/asg017/sqlite-vec), with a Python fallback and configurable OpenAI-compatible embedding providers.
-- **Topic segmentation** based on embedding drift, with optional classifier signals.
-- **Intent classification** for continuation, topic switch, new task, and clarification signals; this path is deterministic and does not call an LLM.
-- **Execution graph** linking tool calls, outputs, and decisions for evidence navigation.
-- **Optional reranking and LLM state enrichment**, when configured.
-- **Memory tools:** `context_search`, `fetch_event`, `expand_context`, `get_execution_state`, `list_segments`, `get_goal_history`, and `recall_recent`.
-- **Observability** through per-turn JSONL traces and in-memory metrics.
+- SQLite event store with deterministic IDs; hybrid retrieval (embeddings via [sqlite-vec](https://github.com/asg017/sqlite-vec) + BM25, reciprocal-rank fusion, optional reranker); execution graph of tool calls and results.
+- Memory tools for the agent: `context_search`, `fetch_event`, `expand_context`, `get_execution_state`, `list_segments`, `get_goal_history`, `recall_recent`.
+- Two integration levels: **full** (memory + context assembly) and **memory-only** for agents that cannot hand over their prompt.
+- Everything configurable from `config.yaml` with plain-language descriptions of every key ([config.yaml.example](config.yaml.example)); no setting requires code changes.
+- Observability: per-call provider cache usage, prompt composition by zone with hashes, rebuild reasons, loss probe (every dropped candidate is logged with a reason).
+- Offline tools: replay a real session through the engine, simulate a provider prefix cache, find where two prompts diverge, measure recall on scenario sessions — no LLM calls.
 
-## Install
-
-This README describes release **v0.5.3**. The command below checks out that release tag; the `main` branch may contain later unreleased changes.
+## Install (Hermes)
 
 ```bash
-git clone --branch v0.5.3 --depth 1 https://github.com/johnnykor82/hermes-mneme.git \
-  ~/.hermes/plugins/hermes-mneme
-cd ~/.hermes/plugins/hermes-mneme
-./install.sh
+git clone https://github.com/johnnykor82/weftctx.git ~/.hermes/plugins/weftctx
+cd ~/.hermes/plugins/weftctx && ./install.sh
 ```
 
-If Hermes is not already configured to use Mneme as its context engine, set the engine name in `~/.hermes/config.yaml`:
+In `~/.hermes/config.yaml`:
 
 ```yaml
 context:
-  engine: hermes-mneme
+  engine: weftctx
 ```
 
-After installation and configuration, restart the Gateway:
+Then `hermes gateway restart` and check `~/.hermes/logs/agent.log` for `WeftCtx context engine loaded`.
 
-```bash
-hermes gateway restart
-```
-
-The installer detects the Hermes virtual environment (default `~/.hermes/hermes-agent/venv`), installs dependencies from `requirements.txt`, and checks the installation. Set `HERMES_VENV` to use a different environment. Python 3.10+ is supported on macOS and Linux.
-
-To check activation:
-
-```bash
-tail -f ~/.hermes/logs/agent.log | grep -i mneme
-```
+**Upgrading from Hermes-Mneme:** keep your existing directory (`~/.hermes/plugins/hermes-mneme`) and `context.engine: hermes-mneme` — the engine takes its name from its directory. Back up `db/plugin.db` (SQLite `.backup`), check out the new version, restart. Database changes are additive only; the old version keeps working with the upgraded database.
 
 ## Configuration
 
-Settings are applied in this order: shipped defaults → `config.yaml` → `HERMES_CTX_<KEY>` environment variables → explicit constructor values. Invalid values are ignored with a diagnostic. See the [configuration reference](docs/configuration.md) and [`config.py`](config.py) for the full schema.
+Copy only the keys you change from [config.yaml.example](config.yaml.example) into `config.yaml` next to the plugin. The cache-first mode:
 
-Common settings include:
-
-- `active_window_tokens` and `context_window_usage_percent` for the context budget
-- `protected_tail_turns`, `state_budget_ratio`, and `retrieved_budget_ratio` for prompt assembly
-- `dependency_max_depth` and `dependency_decay` for graph traversal
-- `reranker_enabled` and `reranker_endpoint` for optional second-stage ranking
-- `llm_enrichment_enabled` for optional state enrichment
-- `segmentation_enabled` and `drift_threshold` for topic-boundary detection
-- `embedding_endpoint`, `embedding_model`, and `embedding_dim` for the embedding service; the model and dimension must match
-
-The shipped drift threshold is `0.35`. It is a configurable operating value, not a universal accuracy claim or a threshold calibrated on a labeled Russian/English dataset. With embedding-only drift, the comparison uses normalized drift `(1 - cosine_similarity) / 2`; optional classifier signals can contribute when available.
-
-## Retrieval and evidence
-
-Release v0.5.3 builds on the 0.5.x fixes for session, segment, and state lifecycle; correctly scoped retrieval; and replay handling across resumes and compactions. It adds hybrid memory search, source-aware excerpts, current-turn exclusion, and safer segment expansion.
-
-`context_search` searches the active topic and session by default. Set `segment='all'` to search all topics in the current session; use `segment='all', session='all'` for an explicit cross-session search.
-
-Memory-tool search combines semantic and BM25 lexical candidates with reciprocal rank fusion, then reranks a bounded candidate pool when a reranker is configured. This hybrid ranking applies to the memory search tool; it does not replace the automatic prompt router's retrieval policy. Search results contain bounded, query-relevant excerpts with source role, session, segment, and truncation metadata. Use `fetch_event` to inspect the original event when needed. A ranked result is evidence to verify, not proof that a statement was accepted or completed.
-
-Native Hermes `select_context()` and `on_turn_complete()` hooks are used when both are available. Context selection changes the outgoing model request; completed turns are ingested separately, without writing selected context into the saved transcript. Gateway Hygiene remains an independent Hermes host feature and can still shorten saved history at its configured threshold (85% by default); Mneme does not disable or control it. Older hosts use the legacy `compress()` fallback. Native turn exclusions follow the original logical turn across synthetic continuations.
-
-`expand_context(mode='segment')` returns a bounded segment skeleton and reports when it is incomplete; it does not establish that an absent fact never appeared. A shared legacy segment ID may need a seed event to identify its source session. For evidence work, continue with broader or alternative searches, inspect neighboring events, and fetch originals as useful. There is no fixed search-attempt cap or rule that absence from one top-k result proves absence from memory. See [retrieval behavior](docs/memory-retrieval.md).
-
-The lexical FTS index is derived data built atomically on first use. Its initial build adds latency and disk use but does not rewrite historical events or automatically migrate old segment IDs. Before first use on a large existing database, follow the safe update procedure in the [retrieval guide](docs/memory-retrieval.md): stop database writers, make a SQLite backup through the backup API that includes WAL state, initialize the index, and verify integrity before restarting. The separate [legacy segment migration guide](docs/audit-migration.md) describes its explicit backed-up migration process.
-
-Prompt-budget overflow raises `PromptBudgetExceeded` with the estimated `actual_tokens` and configured `budget_tokens`. These estimates use the configured tokenizer. The current Hermes host catches hook errors and can fall back to its original request, so Mneme does not guarantee strict provider-side budget enforcement.
-
-When checking historical evidence, distinguish what the user said from what was requested or completed: a user message is evidence of their words, an assistant message may be a proposal, and a tool call records an attempted action. Verify outcomes from the corresponding tool output or original event before describing them as completed.
-
-## Architecture
-
-See [`docs/`](docs/) for component details:
-
-- `store.py` — SQLite event store and session lineage
-- `index.py` — semantic and lexical indexes
-- `segmenter.py` — drift-based topic segmentation
-- `classifier.py` — deterministic intent signals
-- `router.py` — automatic prompt retrieval and scoring
-- `prompt_builder.py` — token-budgeted prompt assembly
-- `engine.py` — lifecycle, native hooks, and legacy compression fallback
-- `graph.py` — execution graph and dependency traversal
-- `tools.py` — agent memory tools
-
-## Tests
-
-Run the unit suite from the Hermes Python environment:
-
-```bash
-~/.hermes/hermes-agent/venv/bin/pytest tests/unit -q
+```yaml
+assembly:
+  mode: sawtooth              # legacy = v0.5 behaviour
+  cache_cold_after_seconds: 86400   # DeepSeek keeps its cache for long; Anthropic: 290
 ```
 
-## Updating
+Environment variables `WEFTCTX_<KEY>` override the file. Pre-0.6 flat key names still work with a warning until v0.7.
 
-For a release update, first drain Gateway turns and stop Gateway and other database writers. Back up the Mneme database and Hermes `state.db` through SQLite's backup API, including WAL state, and preserve your Hermes and plugin configuration files. Then fetch tags and check out the desired release tag (this leaves Git in detached-HEAD state), run the installer, and restart Gateway:
+## Other agents
+
+The core (`weftctx/`) does not import any host code. An adapter maps host events to a small API (`select_context` before each model call, `on_turn_complete` after a turn, `update_from_response` with usage). See the [contract](docs/WEFTCTX_HOST_ADAPTER_CONTRACT.md) and the minimal [dummy adapter](adapters/dummy.py); the conformance suite in `tests/conformance/` runs on every adapter.
+
+## Development
 
 ```bash
-cd ~/.hermes/plugins/hermes-mneme
-git fetch --tags
-git checkout v0.5.3
-./install.sh
-hermes gateway restart
+python -m pytest tests/ -q                 # unit, conformance, scenario smoke
+python scripts/replay_session.py --help    # replay a real session offline
+python scripts/cache_sim.py --help         # provider prefix-cache simulator
+python scripts/scenario_harness.py --help  # recall harness
 ```
 
-Use the tag for a released version; `main` may contain unreleased changes. For the first FTS index build on a large existing database, follow the additional prewarm and integrity checks in [retrieval behavior](docs/memory-retrieval.md).
-
-## Contributing
-
-Contributions and bug reports are welcome. Open an issue or submit a focused pull request against `main`. Before submitting, run the unit suite and `ruff check`; check both macOS and Linux when changing installation or filesystem behavior.
+Design and history: [spec](docs/rework/SPEC-v0.6-rework.md), [notes](docs/rework-notes.md), [changelog](CHANGELOG.md).
 
 ## License
 

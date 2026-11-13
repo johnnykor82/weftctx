@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Hermes-Mneme installer.
+# WeftCtx installer (Hermes plugin).
 # Detects the Hermes venv and installs plugin dependencies into it.
 
 set -euo pipefail
@@ -7,7 +7,7 @@ set -euo pipefail
 PLUGIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HERMES_VENV="${HERMES_VENV:-$HOME/.hermes/hermes-agent/venv}"
 
-echo "Hermes-Mneme installer"
+echo "WeftCtx installer"
 echo "  Plugin dir: $PLUGIN_DIR"
 echo "  Hermes venv: $HERMES_VENV"
 echo
@@ -32,9 +32,9 @@ print("OK — all deps present.")
 PY
 
 echo
-echo "Hermes-Mneme installed at: $PLUGIN_DIR"
+echo "WeftCtx installed at: $PLUGIN_DIR"
 echo "Restart Hermes to activate:"
 echo "  hermes gateway restart"
 echo
 echo "Verify:"
-echo "  tail -f ~/.hermes/logs/agent.log | grep -i mneme"
+echo "  tail -f ~/.hermes/logs/agent.log | grep -i weftctx"

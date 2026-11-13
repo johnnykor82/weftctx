@@ -5,13 +5,17 @@ current session id is discovered (hermes_logging thread-local, agent object),
 which native hooks the running Hermes supports, and the legacy
 ``compress``/``should_compress`` path for Hermes builds without native hooks.
 """
+import os
 from typing import Any, Dict, List, Optional
 
 from agent.context_engine import ContextEngine
 
 from ...weftctx.core import WeftCore
 
-ENGINE_NAME = "hermes-mneme"  # name Hermes knows this engine by (context.engine in config.yaml)
+# Hermes knows a user context engine by its plugin directory name (context.engine
+# in ~/.hermes/config.yaml): "weftctx" for new installs, "hermes-mneme" for installs
+# made before the rename. Report whichever directory this copy was installed in.
+ENGINE_NAME = os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))) or "weftctx"
 
 
 class CustomRouterContextEngine(WeftCore, ContextEngine):
