@@ -6,14 +6,18 @@ import threading
 from collections import OrderedDict
 from typing import Optional, List, Dict, Any
 
+from .config import DEFAULT_CONFIG, cfg_value
+
 logger = logging.getLogger(__name__)
 
-DRIFT_THRESHOLD = 0.35
-DEFAULT_WEIGHTS = [0.4, 0.3, 0.3]   # embedding / entity / explicit
-COLD_START_MIN_EVENTS = 3           # drift = 0 until segment has at least this many embeddings.
-SEGMENT_LARGE_WARN = 300            # Log a warning past this many events — sign of broken drift detection.
-DEFAULT_CENTROID_CACHE = 100
-DEFAULT_CENTROID_WINDOW = 200       # 0 = no window, average all segment events
+# Fallbacks only; the runtime values are read through SessionSegmenter._cfg and
+# DEFAULT_CONFIG is the single source of defaults.
+DRIFT_THRESHOLD = DEFAULT_CONFIG["drift_threshold"]
+DEFAULT_WEIGHTS = DEFAULT_CONFIG["drift_weights"]   # embedding / entity / explicit
+COLD_START_MIN_EVENTS = DEFAULT_CONFIG["segmentation_cold_start_min_events"]  # drift = 0 until segment has at least this many embeddings.
+SEGMENT_LARGE_WARN = DEFAULT_CONFIG["segmentation_large_warn_events"]  # Log a warning past this many events — sign of broken drift detection.
+DEFAULT_CENTROID_CACHE = DEFAULT_CONFIG["centroid_cache_size"]
+DEFAULT_CENTROID_WINDOW = DEFAULT_CONFIG["centroid_window"]  # 0 = no window, average all segment events
 
 
 class _CentroidCache:
@@ -77,7 +81,10 @@ class SessionSegmenter:
         self.config = config
         self._warned_segments: set = set()
 
-    def _cfg(self, key: str, default):
+    def _cfg(self, key: str, default=None):
+        """Registry keys fall back to DEFAULT_CONFIG; `default` is for other keys."""
+        if key in DEFAULT_CONFIG:
+            return cfg_value(self.config, key)
         if self.config is None:
             return default
         if hasattr(self.config, "get"):
@@ -85,8 +92,7 @@ class SessionSegmenter:
         return getattr(self.config, key, default)
 
     def _model_id(self):
-        return getattr(self.indexer, "model_id", None) or self._cfg(
-            "embedding_model", "jina-embeddings-v5-text-small-retrieval-mlx")
+        return getattr(self.indexer, "model_id", None) or self._cfg("embedding_model")
 
     def bind_session(self, session_id: Optional[str], segment_id: str):
         """Restore binding and the highest allocated counter, including legacy resumes."""
@@ -179,10 +185,10 @@ class SessionSegmenter:
         recent N embeddings — segment_id stays stable, retrieval still sees
         the WHOLE topic, but drift-detection follows the active part.
 
-        Returns None when the segment has fewer than COLD_START_MIN_EVENTS
+        Returns None when the segment has fewer than segmentation_cold_start_min_events
         embeddings (cold start).
         """
-        window = self._cfg("centroid_window", DEFAULT_CENTROID_WINDOW)
+        window = self._cfg("centroid_window")
         try:
             window = int(window or 0)
         except (TypeError, ValueError):
@@ -193,7 +199,7 @@ class SessionSegmenter:
         if not self.session_id:
             return None
         conn, cache = self._centroid_context()
-        cache.resize(self._cfg("centroid_cache_size", DEFAULT_CENTROID_CACHE))
+        cache.resize(self._cfg("centroid_cache_size"))
         key = (self.session_id, segment_id, self._model_id(),
                getattr(self.indexer, "embedding_dim", None))
         fingerprint = (conn.execute("PRAGMA data_version").fetchone()[0],
@@ -202,13 +208,13 @@ class SessionSegmenter:
         if cached is not None:
             return cached
         total = self._segment_event_count(segment_id)
-        if total >= SEGMENT_LARGE_WARN and key not in self._warned_segments:
+        if total >= int(self._cfg("segmentation_large_warn_events")) and key not in self._warned_segments:
             logger.warning("Segment %s/%s has %s events; centroid_window=%s",
                            self.session_id, segment_id, total, window)
             self._warned_segments.add(key)
         embeddings = self._load_segment_embeddings(segment_id, window=window)
         n = len(embeddings)
-        if n < COLD_START_MIN_EVENTS:
+        if n < int(self._cfg("segmentation_cold_start_min_events")):
             return None
 
         dim = len(embeddings[0])
@@ -288,7 +294,7 @@ class SessionSegmenter:
         entity_signal and explicit_signal are optional normalized classifier signals;
         when neither is supplied, use embedding drift directly (no absent-signal weight penalty).
         """
-        w = weights if weights is not None else self._cfg("drift_weights", DEFAULT_WEIGHTS)
+        w = weights if weights is not None else self._cfg("drift_weights")
         emb_drift = self.calculate_embedding_drift(message, segment_id)
         if entity_signal is None and explicit_signal is None:
             return emb_drift
@@ -319,13 +325,13 @@ class SessionSegmenter:
             initial = self.current_segment_id if self.session_id is None and self.current_segment_id.startswith(
                 f"seg_{session_id}_") else f"seg_{session_id}_1"
             self.bind_session(session_id, initial)
-        if not self._cfg("segmentation_enabled", True):
+        if not self._cfg("segmentation_enabled"):
             return self.current_segment_id
         if self.check_hard_triggers(message, execution_state.get("last_tool")):
             return self.create_new_segment(session_id)
 
         drift_score = self.calculate_drift_score(message, self.current_segment_id)
-        threshold = self._cfg("drift_threshold", DRIFT_THRESHOLD)
+        threshold = self._cfg("drift_threshold")
         if drift_score > threshold:
             logger.info(f"Drift trigger: score {drift_score:.2f} > {threshold} → new segment.")
             return self.create_new_segment(session_id)

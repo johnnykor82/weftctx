@@ -4,10 +4,9 @@ import copy
 import tiktoken
 from typing import List, Dict, Any, Optional
 
-logger = logging.getLogger(__name__)
+from .config import DEFAULT_CONFIG
 
-# Token budget defaults (from spec)
-STATE_CAP_TOKENS = 1000  # Execution state hard cap (Component 3, spec override)
+logger = logging.getLogger(__name__)
 
 
 class PromptBudgetExceeded(ValueError):
@@ -28,15 +27,25 @@ class PromptBuilder:
     - No other component truncates content.
     """
 
-    def __init__(self, total_budget: int = 16000, tokenizer_model: str = "cl100k_base",
-                 protected_tail_turns: int = 6, state_budget_ratio: float = 0.05,
-                 retrieved_budget_ratio: float = 0.45,
-                 protected_tail_ratio: Optional[float] = None):
+    def __init__(self, total_budget: int = 16000,
+                 tokenizer_model: str = DEFAULT_CONFIG["tokenizer_model"],
+                 protected_tail_turns: int = DEFAULT_CONFIG["protected_tail_turns"],
+                 state_budget_ratio: float = DEFAULT_CONFIG["state_budget_ratio"],
+                 retrieved_budget_ratio: float = DEFAULT_CONFIG["retrieved_budget_ratio"],
+                 protected_tail_ratio: Optional[float] = DEFAULT_CONFIG["protected_tail_ratio"],
+                 state_cap_tokens: int = DEFAULT_CONFIG["state_cap_tokens"],
+                 min_partial_tokens: int = DEFAULT_CONFIG["retrieved_min_partial_tokens"],
+                 tail_extension_safety_margin: int = DEFAULT_CONFIG["tail_extension_safety_margin_tokens"],
+                 tail_extension_enabled: bool = DEFAULT_CONFIG["tail_extension_enabled"]):
         self.total_budget = total_budget
         self.tokenizer_model = tokenizer_model
         self.protected_tail_turns = protected_tail_turns
         self.state_budget_ratio = state_budget_ratio
         self.retrieved_budget_ratio = retrieved_budget_ratio
+        self.state_cap_tokens = state_cap_tokens
+        self.min_partial_tokens = min_partial_tokens
+        self.tail_extension_safety_margin = tail_extension_safety_margin
+        self.tail_extension_enabled = tail_extension_enabled
         # Explicit tail ratio if provided; else derived (state+retrieved+tail=1.0).
         # Caller is expected to pass an explicit ratio that leaves headroom
         # (e.g. state=0.05, retrieved=0.30, tail=0.55, headroom=0.10) — see
@@ -138,7 +147,7 @@ class PromptBuilder:
         state_json_str = json.dumps(execution_state, ensure_ascii=False)
         state_tokens = self.tokenizer(state_json_str)
 
-        if state_tokens > STATE_CAP_TOKENS:
+        if state_tokens > self.state_cap_tokens:
             state_json_str = self._compress_execution_state(execution_state)
             state_tokens = self.tokenizer(state_json_str)
 
@@ -153,7 +162,7 @@ class PromptBuilder:
         # unconditionally, which left ~98 % of the retrieved budget unused
         # whenever the pool happened to be tool-output-heavy.
         # Lower bound for a partial slice; below this it's not worth it.
-        MIN_PARTIAL_TOKENS = 200
+        MIN_PARTIAL_TOKENS = self.min_partial_tokens
         # B2: prefix every retrieved chunk with `id=<event_id>` so the LLM
         # can call fetch_event(event_id) when a snippet is truncated. Without
         # the id, fetch_event has no way to address the chunk.
@@ -257,10 +266,10 @@ class PromptBuilder:
         # `extendable_messages` (chronological, oldest first kept by slicing)
         # while there's still room, leaving a small safety margin so token
         # counting drift doesn't trigger collision resolution.
-        SAFETY_MARGIN = 256
+        SAFETY_MARGIN = self.tail_extension_safety_margin
         used = state_tokens + retrieved_tokens_used + tail_tokens + current_msg_tokens
         added_back = 0
-        while extendable_groups:
+        while extendable_groups and self.tail_extension_enabled:
             candidate = extendable_groups[-1]
             cost = sum(self.count_message_tokens(m) for m in candidate)
             if used + cost > effective_budget - SAFETY_MARGIN:

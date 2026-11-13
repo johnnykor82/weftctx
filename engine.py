@@ -123,7 +123,7 @@ class CustomRouterContextEngine(ContextEngine):
         self.config = config
 
         # Initialize components
-        self.store = store.ContextStore(db_path, embedding_dim=self.config.get("embedding_dim", 1024))
+        self.store = store.ContextStore(db_path, embedding_dim=self.config.get("embedding_dim"))
         self.indexer = index.EmbeddingIndex(db_path, config=self.config)
         self._pending_tool_calls = {}
         self._legacy_tool_calls = []
@@ -132,15 +132,11 @@ class CustomRouterContextEngine(ContextEngine):
         self.current_segment_id = "seg_unbound"
         self.segmenter = segmenter.SessionSegmenter(self.store, self.indexer, self.current_segment_id, config=self.config)
         self.context_router = router.ContextRouter(self.store, self.indexer, config=self.config, segmenter=self.segmenter)
-        self.prompt_builder = prompt_builder.PromptBuilder(
-            total_budget=self.config.get("active_window_tokens", 16000),
-            tokenizer_model=self.config.get("tokenizer_model", "cl100k_base"),
-            protected_tail_turns=self.config.get("protected_tail_turns", 20),
-            state_budget_ratio=self.config.get("state_budget_ratio", 0.05),
-            retrieved_budget_ratio=self.config.get("retrieved_budget_ratio", 0.45),
-            protected_tail_ratio=self.config.get("protected_tail_ratio", None),
+        self.prompt_builder = self._make_prompt_builder(self.config.get("active_window_tokens"))
+        self.observability = observability.Observability(
+            max_mb=self.config.get("trace_log_max_mb"),
+            rotations=self.config.get("trace_log_max_rotations"),
         )
-        self.observability = observability.Observability()
         self.graph = graph.ExecutionGraph(db_path)
         self.tools = tools.ContextTools(self.store, self.indexer, self.context_router, self.graph, engine=self)
 
@@ -164,7 +160,7 @@ class CustomRouterContextEngine(ContextEngine):
         # recent compress() pass — used to compute the real overhead when
         # update_from_response lands.
         self._observed_prompt_overhead: int = int(
-            self.config.get("pass_through_overhead_initial", 16000) or 0
+            self.config.get("pass_through_overhead_initial") or 0
         )
         self._last_content_estimate: int = 0
         self.last_prompt_tokens: int = 0
@@ -439,15 +435,24 @@ class CustomRouterContextEngine(ContextEngine):
         clone._hermes_llm.update(copy.deepcopy(self._hermes_llm, memo))
         clone._observed_prompt_overhead = copy.deepcopy(self._observed_prompt_overhead, memo)
         clone._last_content_estimate = copy.deepcopy(self._last_content_estimate, memo)
-        clone.prompt_builder = prompt_builder.PromptBuilder(
-            total_budget=clone._budget_tokens,
-            tokenizer_model=clone.config.get("tokenizer_model", "cl100k_base"),
-            protected_tail_turns=clone.config.get("protected_tail_turns", 20),
-            state_budget_ratio=clone.config.get("state_budget_ratio", 0.05),
-            retrieved_budget_ratio=clone.config.get("retrieved_budget_ratio", 0.45),
-            protected_tail_ratio=clone.config.get("protected_tail_ratio", None),
-        )
+        clone.prompt_builder = clone._make_prompt_builder(clone._budget_tokens)
         return clone
+
+    def _make_prompt_builder(self, total_budget: int) -> "prompt_builder.PromptBuilder":
+        """The single place that builds a PromptBuilder from the config."""
+        cfg = self.config
+        return prompt_builder.PromptBuilder(
+            total_budget=total_budget,
+            tokenizer_model=cfg.get("tokenizer_model"),
+            protected_tail_turns=cfg.get("protected_tail_turns"),
+            state_budget_ratio=cfg.get("state_budget_ratio"),
+            retrieved_budget_ratio=cfg.get("retrieved_budget_ratio"),
+            protected_tail_ratio=cfg.get("protected_tail_ratio"),
+            state_cap_tokens=cfg.get("state_cap_tokens"),
+            min_partial_tokens=cfg.get("retrieved_min_partial_tokens"),
+            tail_extension_safety_margin=cfg.get("tail_extension_safety_margin_tokens"),
+            tail_extension_enabled=cfg.get("tail_extension_enabled"),
+        )
 
     def _check_and_reindex_embeddings(self) -> None:
         """Stage 4: detect embedding model change in DB vs config.
@@ -480,7 +485,7 @@ class CustomRouterContextEngine(ContextEngine):
             logger.info(f"Reindex check: all embeddings under configured model {configured_model}.")
             return
 
-        if not self.config.get("reindex_on_model_change", False):
+        if not self.config.get("reindex_on_model_change"):
             logger.warning(
                 f"Embedding model changed: DB has {sorted(existing_models)}, "
                 f"config wants {configured_model}. retrieval may degrade. "
@@ -559,8 +564,8 @@ class CustomRouterContextEngine(ContextEngine):
             if ev_type == "tool_output" and text_for_embedding:
                 text_for_embedding = compressor.summarize_for_embedding(
                     text_for_embedding,
-                    threshold_tokens=self.config.get("tool_output_compress_threshold_tokens", 500),
-                    summary_tokens=self.config.get("tool_output_summary_tokens", 100),
+                    threshold_tokens=self.config.get("tool_output_compress_threshold_tokens"),
+                    summary_tokens=self.config.get("tool_output_summary_tokens"),
                 )
             try:
                 self.indexer.add_embedding(
@@ -596,7 +601,7 @@ class CustomRouterContextEngine(ContextEngine):
         # Phase 1: collect a previous turn's result if it has landed.
         self._collect_finished_enrichment()
 
-        if not self.config.get("llm_enrichment_enabled", False):
+        if not self.config.get("llm_enrichment_enabled"):
             logger.info("Enricher: disabled in config (llm_enrichment_enabled=False).")
             return
         ready = self.enricher.is_ready()
@@ -613,8 +618,8 @@ class CustomRouterContextEngine(ContextEngine):
             logger.info("Enricher: skip — previous background request still in flight.")
             return
 
-        every_n = int(self.config.get("enricher_every_n_turns", 5) or 5)
-        on_boundary = bool(self.config.get("enricher_on_segment_boundary", True))
+        every_n = int(self.config.get("enricher_every_n_turns") or config_module.DEFAULT_CONFIG["enricher_every_n_turns"])
+        on_boundary = bool(self.config.get("enricher_on_segment_boundary"))
         turn = self._current_state.get("turn_count", 0)
 
         boundary_trigger = on_boundary and segment_changed
@@ -634,7 +639,7 @@ class CustomRouterContextEngine(ContextEngine):
             f"trigger={'boundary' if boundary_trigger else f'every_{every_n}'}"
         )
 
-        max_turns = int(self.config.get("enricher_max_history_turns", 10) or 10)
+        max_turns = int(self.config.get("enricher_max_history_turns") or config_module.DEFAULT_CONFIG["enricher_max_history_turns"])
         try:
             recent = self.store.get_recent_events(self.session_id, limit=max_turns * 2)
         except Exception as e:
@@ -748,11 +753,11 @@ class CustomRouterContextEngine(ContextEngine):
         """Calculate context window budget from config.
         Priority: absolute active_window_tokens > percentage of model context.
         """
-        absolute = self.config.get("active_window_tokens", 0)
+        absolute = self.config.get("active_window_tokens")
         if absolute and absolute > 0:
             return absolute
         # Percentage mode
-        percent = self.config.get("context_window_usage_percent", 0.70)
+        percent = self.config.get("context_window_usage_percent")
         context_len = getattr(self, 'context_length', 128000)
         return int(context_len * percent)
 
@@ -771,22 +776,15 @@ class CustomRouterContextEngine(ContextEngine):
             "api_key": api_key or "",
             "provider": provider or "",
         })
-        absolute = self.config.get("active_window_tokens", 0)
+        absolute = self.config.get("active_window_tokens")
         if absolute and absolute > 0:
             mode = f"absolute={absolute}"
         else:
-            pct = self.config.get("context_window_usage_percent", 0.70)
+            pct = self.config.get("context_window_usage_percent")
             mode = f"percent={pct:.0%} of {context_length:,}"
         logger.info(f"Context budget: {self._budget_tokens:,} tokens ({mode})")
         # Re-initialize prompt builder with new budget
-        self.prompt_builder = prompt_builder.PromptBuilder(
-            total_budget=self._budget_tokens,
-            tokenizer_model=self.config.get("tokenizer_model", "cl100k_base"),
-            protected_tail_turns=self.config.get("protected_tail_turns", 20),
-            state_budget_ratio=self.config.get("state_budget_ratio", 0.05),
-            retrieved_budget_ratio=self.config.get("retrieved_budget_ratio", 0.45),
-            protected_tail_ratio=self.config.get("protected_tail_ratio", None),
-        )
+        self.prompt_builder = self._make_prompt_builder(self._budget_tokens)
 
     @staticmethod
     def _tail_event_keys(messages: List[Dict[str, Any]]) -> set:
@@ -840,7 +838,7 @@ class CustomRouterContextEngine(ContextEngine):
     def _log_call_composition(self, mode: str, messages: List[Dict[str, Any]],
                               effective_tokens: int) -> None:
         """Trace record for calls that return without assembly (pass-through)."""
-        if not self.config.get("log_final_composition", True):
+        if not self.config.get("log_final_composition"):
             return
         try:
             self.observability.log_record("call", {
@@ -896,7 +894,7 @@ class CustomRouterContextEngine(ContextEngine):
 
     def _record_cache_metrics(self, usage: Optional[Dict[str, Any]]) -> None:
         """Log provider cache usage for this call to agent.log and trace.jsonl."""
-        if not self.config.get("log_cache_metrics", True):
+        if not self.config.get("log_cache_metrics"):
             return
         try:
             metrics = composition.extract_cache_metrics(usage)
@@ -1545,8 +1543,8 @@ class CustomRouterContextEngine(ContextEngine):
                         if ev["type"] == "tool_output" and text_for_embedding:
                             text_for_embedding = compressor.summarize_for_embedding(
                                 text_for_embedding,
-                                threshold_tokens=self.config.get("tool_output_compress_threshold_tokens", 500),
-                                summary_tokens=self.config.get("tool_output_summary_tokens", 100),
+                                threshold_tokens=self.config.get("tool_output_compress_threshold_tokens"),
+                                summary_tokens=self.config.get("tool_output_summary_tokens"),
                             )
                         if text_for_embedding and len(text_for_embedding.strip()) > 5:
                             pending_embeddings.append((
@@ -1563,7 +1561,7 @@ class CustomRouterContextEngine(ContextEngine):
             # turn still works because protected_tail covers very-recent
             # events even before they're embedded.
             if pending_embeddings:
-                batch_size = int(self.config.get("embedding_batch_size", 16) or 16)
+                batch_size = int(self.config.get("embedding_batch_size") or config_module.DEFAULT_CONFIG["embedding_batch_size"])
                 indexer = self.indexer
                 def _embed_chunks(records: List[tuple], chunk: int):
                     try:
@@ -1695,7 +1693,7 @@ class CustomRouterContextEngine(ContextEngine):
         # breaker (A10) still applies — if open, search_global returns nothing.
         if (
             not self._bootstrap_probe_done
-            and self.config.get("bootstrap_probe_enabled", True)
+            and self.config.get("bootstrap_probe_enabled")
             and current_user_message
             and self.session_id
         ):
@@ -1703,11 +1701,11 @@ class CustomRouterContextEngine(ContextEngine):
                 own_event_count = self.store.count_events(self.session_id)
             except Exception:
                 own_event_count = 0
-            first_turn_threshold = int(self.config.get("protected_tail_turns", 20) or 0)
+            first_turn_threshold = int(self.config.get("protected_tail_turns") or 0)
             if 0 < own_event_count <= max(1, first_turn_threshold):
                 self._bootstrap_probe_done = True
                 try:
-                    probe_k = int(self.config.get("bootstrap_probe_k", 3) or 3)
+                    probe_k = int(self.config.get("bootstrap_probe_k") or config_module.DEFAULT_CONFIG["bootstrap_probe_k"])
                     cross = self.indexer.search_global(
                         current_user_message, top_k=probe_k
                     ) or []
@@ -1724,7 +1722,7 @@ class CustomRouterContextEngine(ContextEngine):
                 except Exception as e:
                     logger.warning(f"Bootstrap probe failed: {e}")
 
-        recent_events_db = self.store.get_recent_events(self.session_id, limit=self.config.get("protected_tail_turns", 20))
+        recent_events_db = self.store.get_recent_events(self.session_id, limit=self.config.get("protected_tail_turns"))
 
         router_input = router.RouterInput(
             message=current_user_message,
@@ -1755,8 +1753,8 @@ class CustomRouterContextEngine(ContextEngine):
         # router pass that explicitly searches across the whole session and
         # union the results. Without this the retrieved block degrades to 1–4
         # chunks instead of the configured ~30% of the budget.
-        min_candidates = int(self.config.get("router_min_candidates", 12) or 0)
-        retrieved_budget_ratio = float(self.config.get("retrieved_budget_ratio", 0.30))
+        min_candidates = int(self.config.get("router_min_candidates") or 0)
+        retrieved_budget_ratio = float(self.config.get("retrieved_budget_ratio"))
         retrieved_budget_estimate = int(self._budget_tokens * retrieved_budget_ratio)
         deduped_token_estimate = sum(
             self.prompt_builder.tokenizer(str(c.content or "")) for c in deduped_candidates
@@ -1764,9 +1762,11 @@ class CustomRouterContextEngine(ContextEngine):
         too_few = min_candidates > 0 and len(deduped_candidates) < min_candidates
         too_thin = (
             retrieved_budget_estimate > 0
-            and deduped_token_estimate < int(retrieved_budget_estimate * 0.2)
+            and deduped_token_estimate < int(
+                retrieved_budget_estimate * self.config.get("fallback_thin_pool_ratio"))
         )
-        if (too_few or too_thin) and self.current_segment_id != "all":
+        if (self.config.get("fallback_wide_segment_enabled")
+                and (too_few or too_thin) and self.current_segment_id != "all"):
             logger.info(
                 f"Dedup-fallback: pool too thin (n={len(deduped_candidates)}, "
                 f"tokens={deduped_token_estimate}, budget≈{retrieved_budget_estimate}) — "
@@ -1809,8 +1809,10 @@ class CustomRouterContextEngine(ContextEngine):
         ) if deduped_candidates else 0
         still_thin = (
             retrieved_budget_estimate > 0
-            and deduped_token_estimate < int(retrieved_budget_estimate * 0.5)
+            and deduped_token_estimate < int(
+                retrieved_budget_estimate * self.config.get("fallback_still_thin_ratio"))
             and bool(current_user_message)
+            and self.config.get("fallback_clean_query_enabled")
         )
         if still_thin:
             logger.info(
@@ -1819,7 +1821,7 @@ class CustomRouterContextEngine(ContextEngine):
                 f"retrying with raw user message only."
             )
             try:
-                top_k_cfg = int(self.config.get("router_top_k", 0) or 0)
+                top_k_cfg = int(self.config.get("router_top_k") or 0)
                 top_k_arg = top_k_cfg if top_k_cfg > 0 else None
                 raw = self.context_router.indexer.search(
                     current_user_message, self.session_id, "all", top_k=top_k_arg
@@ -1867,7 +1869,7 @@ class CustomRouterContextEngine(ContextEngine):
         # for how many messages belong to this session: anything past the
         # cursor (or freshly ingested in this call) is ours; older content was
         # already in `messages` when we (re)bound and is foreign.
-        protected_tail_turns = self.config.get("protected_tail_turns", 20)
+        protected_tail_turns = self.config.get("protected_tail_turns")
         # `_processed_msg_count` was just incremented by the loop above to the
         # current `len(messages)`; the FIRST message of the current binding
         # is at index `len(messages) - len(new_messages)` from this call OR
@@ -2383,11 +2385,8 @@ class CustomRouterContextEngine(ContextEngine):
         result = self.tools.handle_tool_call(name, args, self.session_id)
         try:
             memory_tools = set(self.config.get(
-                "memory_tool_names",
-                ["context_search", "fetch_event", "expand_context",
-                 "list_segments", "get_goal_history"]
-            ))
-            threshold = int(self.config.get("checkpoint_after_n_memory_calls", 5) or 0)
+                "memory_tool_names"))
+            threshold = int(self.config.get("checkpoint_after_n_memory_calls") or 0)
             if name in memory_tools:
                 self._consecutive_memory_calls += 1
                 if threshold > 0 and self._consecutive_memory_calls >= threshold:
@@ -2439,7 +2438,7 @@ class CustomRouterContextEngine(ContextEngine):
         return block
 
     def _build_goal_trail(self) -> List[Dict[str, Any]]:
-        size = int(self.config.get("goal_trail_size", 3) or 0)
+        size = int(self.config.get("goal_trail_size") or 0)
         if size <= 0:
             return []
         try:
@@ -2460,9 +2459,9 @@ class CustomRouterContextEngine(ContextEngine):
           threshold we emit the full hint AND a dynamic [MEMORY STATS]
           block so the LLM sees concrete numbers (B1).
         """
-        if not self.config.get("memory_access_hint_enabled", True):
+        if not self.config.get("memory_access_hint_enabled"):
             return None
-        threshold = int(self.config.get("protected_tail_turns", 20) or 0)
+        threshold = int(self.config.get("protected_tail_turns") or 0)
         if not self.session_id:
             # No session bound yet — short form is safest (full hint name-drops
             # tools that may not have run any indexing).

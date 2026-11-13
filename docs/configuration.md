@@ -106,17 +106,28 @@ context:
 
 The shipped reranker defaults are `reranker_enabled: true`, `reranker_endpoint: http://127.0.0.1:4000/v1/rerank`, and `reranker_model: rerank`. Set the endpoint and credentials for your deployment or disable reranking explicitly. Tool search retains fused semantic/BM25 order if reranking is disabled or fails. `router_top_k: 0` is the automatic router's unlimited candidate setting, not the default `context_search` result count (`k=5`). See [retrieval behavior](memory-retrieval.md) for candidate pools, RRF, reranking and search scope.
 
-Both reranker paths send only `model`, `query`, and `documents`. They omit
-`top_k` and `top_n`, including when the model is a LiteLLM alias such as
-`rerank`. This supports NVIDIA NIM models whose request schema rejects
-`top_k`. `reranker_top_k` limits automatic-router results locally after scoring;
-it is never sent to the endpoint. Tool search keeps its bounded pool fully
-scored and applies the requested search result count separately.
+By default both reranker paths send only `model`, `query`, and `documents`.
+They omit `top_k` and `top_n`, including when the model is a LiteLLM alias such
+as `rerank`. This supports NVIDIA NIM models whose request schema rejects
+`top_k`. `reranker_top_k` limits automatic-router results locally after scoring
+and is not sent to the endpoint by default. Tool search keeps its bounded pool
+fully scored and applies the requested search result count separately.
+
+To pass the limit to an endpoint that accepts it, set
+`reranker_request_limit_param` (`retrieval.reranker.request_limit_param`) to
+`top_n` or `top_k`. When the value is non-empty and `reranker_top_k` is greater
+than 0, both reranker paths add `{<param>: reranker_top_k}` to the JSON body.
+The default `""` sends nothing; any other value is ignored with a warning.
+Related tunables: `reranker_search_pool` (40, candidates tool search sends to the
+reranker), `reranker_doc_chars` (2000, document prefix length) and
+`reranker_timeout_seconds` (10).
 
 If NVIDIA reports `extra_forbidden` for `top_k`, inspect the proxy deployment
 and the calling client. LiteLLM can translate another client's `top_n` into
 `top_k`. Hindsight uses a separate reranking client, so changing Mneme cannot
 remove a parameter from Hindsight's requests.
+
+Assembly stages can be switched off without code changes; every default keeps the current behavior. `fallback_wide_segment_enabled` (`retrieval.enable_wide_fallback`) gates the post-dedup search across all segments, `fallback_clean_query_enabled` (`retrieval.enable_clean_query_fallback`) gates the raw-message search, and `tail_extension_enabled` (`protected_tail.extend_to_fill`) gates filling spare budget with older turns. Their thresholds are `fallback_thin_pool_ratio` (0.2), `fallback_still_thin_ratio` (0.5, shares of the retrieved budget) and `tail_extension_safety_margin_tokens` (256). `state_cap_tokens` (1000) and `retrieved_min_partial_tokens` (200) set the execution-state cap and the smallest partial retrieved slice; `segmentation_cold_start_min_events` (3) and `segmentation_large_warn_events` (300) tune the segmenter; `trace_log_max_mb` and `trace_log_max_rotations` control trace rotation.
 
 `llm_enrichment_enabled` is enabled by default and can make auxiliary LLM requests. Empty `enricher_endpoint`, `enricher_model` and `enricher_api_key` use the model configuration supplied by Hermes. Set it to `false` to disable this enrichment.
 

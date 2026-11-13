@@ -11,6 +11,11 @@ from collections import OrderedDict
 from typing import List, Optional, Dict, Any
 
 try:
+    from .config import DEFAULT_CONFIG, cfg_value
+except ImportError:  # imported as a top-level module (tests/integration/test_store.py)
+    from config import DEFAULT_CONFIG, cfg_value
+
+try:
     import sqlite_vec
     _SQLITE_VEC_IMPORT_OK = True
     _SQLITE_VEC_IMPORT_ERROR = None
@@ -22,23 +27,22 @@ except Exception as _e:
 logger = logging.getLogger(__name__)
 
 # Jina Configuration
-JINA_API_URL = "http://127.0.0.1:8000/v1/embeddings"
-JINA_API_KEY = "1234"
-JINA_MODEL = "jina-embeddings-v5-text-small-retrieval-mlx"
+JINA_API_URL = DEFAULT_CONFIG["embedding_endpoint"].rstrip("/") + "/v1/embeddings"
+JINA_API_KEY = DEFAULT_CONFIG["embedding_api_key"]
+JINA_MODEL = DEFAULT_CONFIG["embedding_model"]
 
 class EmbeddingIndex:
     """Manages embedding generation and retrieval using Jina and sqlite-vec."""
 
     def __init__(self, db_path: str, config=None):
         self.db_path = db_path
-        cfg = config if config is not None else {}
-        self.embedding_dim = int(cfg.get("embedding_dim", 1024))
+        self.embedding_dim = int(cfg_value(config, "embedding_dim"))
         if self.embedding_dim <= 0:
             raise ValueError("embedding_dim must be positive")
-        self.model_id = cfg.get("embedding_model", JINA_MODEL)
+        self.model_id = cfg_value(config, "embedding_model")
         self.embedding_model = self.model_id
-        self.embedding_api_key = cfg.get("embedding_api_key", JINA_API_KEY)
-        endpoint = cfg.get("embedding_endpoint", JINA_API_URL).rstrip("/")
+        self.embedding_api_key = cfg_value(config, "embedding_api_key")
+        endpoint = cfg_value(config, "embedding_endpoint").rstrip("/")
         self.embedding_endpoint = (endpoint if endpoint.endswith("/embeddings") else
                                    endpoint + ("/embeddings" if endpoint.endswith("/v1") else "/v1/embeddings"))
         self._embedding_cache = OrderedDict()

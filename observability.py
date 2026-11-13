@@ -5,12 +5,14 @@ from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional
 
+from .config import DEFAULT_CONFIG
+
 logger = logging.getLogger(__name__)
 
 PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 TRACE_LOG_PATH = os.path.join(PLUGIN_DIR, "trace.jsonl")
-MAX_TRACE_MB = 10
-MAX_ROTATIONS = 3
+MAX_TRACE_MB = DEFAULT_CONFIG["trace_log_max_mb"]
+MAX_ROTATIONS = DEFAULT_CONFIG["trace_log_max_rotations"]
 
 def _utc_now() -> str:
     """UTC ISO timestamp with a trailing Z (same format as the old utcnow() output)."""
@@ -20,8 +22,11 @@ def _utc_now() -> str:
 class Observability:
     """Handles tracing and metrics for the context engine."""
 
-    def __init__(self, trace_path: str = TRACE_LOG_PATH):
+    def __init__(self, trace_path: str = TRACE_LOG_PATH,
+                 max_mb: float = MAX_TRACE_MB, rotations: int = MAX_ROTATIONS):
         self.trace_path = trace_path
+        self.max_mb = max_mb
+        self.rotations = rotations
         self.metrics = {
             "context_hit_rate": 0.0,
             "graph_dependency_usage": 0.0,
@@ -125,19 +130,19 @@ class Observability:
         return str(uuid.uuid4())
 
     def rotate_log_if_needed(self):
-        """Check file size and rotate if > MAX_TRACE_MB."""
+        """Check file size and rotate if > max_mb."""
         try:
             size_mb = os.path.getsize(self.trace_path) / (1024 * 1024)
-            if size_mb > MAX_TRACE_MB:
+            if size_mb > self.max_mb:
                 self._rotate_log()
         except FileNotFoundError:
             pass
 
     def _rotate_log(self):
         """Rotate trace log: rename to .1, .2, .3."""
-        for i in range(MAX_ROTATIONS, 0, -1):
+        for i in range(self.rotations, 0, -1):
             old = f"{self.trace_path}.{i}"
-            new = f"{self.trace_path}.{i+1}" if i < MAX_ROTATIONS else None
+            new = f"{self.trace_path}.{i+1}" if i < self.rotations else None
             if os.path.exists(old):
                 if new:
                     os.replace(old, new)

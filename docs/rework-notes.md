@@ -58,3 +58,67 @@ VPN-сессия, 40 последних вызовов модели (legacy v0.5
 - **#15.** Поведение не менялось (исходный тест ждёт исключение): `PromptBudgetExceeded` уходит хосту, Hermes отрабатывает fail-open и отправляет свои сообщения. Добавлена запись trace `kind=overflow`. Обработка на стороне адаптера — Ф2.
 - **#20.** В коде плагина orphan-метрики нет: «19 088 событий без lineage» считались внешним навыком Hermes (`~/.hermes/skills/devops-hermes-mneme-diagnostics`), где уже отмечено, что отсутствие строки lineage — не потеря. Изменений в плагине не требуется; ключ `adapter.strict_lineage_check` из ред. 1 не вводится.
 - **Конфиг.** Внутренние имена ключей остаются плоскими (код не переписывается); в config.yaml документированы групповые имена (`segmentation.drift_threshold`), карта — `KEY_PATHS`. Плоские имена в config.yaml принимаются с предупреждением до v0.7, неизвестные ключи — с предупреждением. В реестр добавлены ключи, которые код читал с литеральными значениями по умолчанию: `embedding_batch_size`, `bootstrap_probe_enabled`, `bootstrap_probe_k`.
+
+### Ф1 grep-аудит магических чисел
+
+Просмотрены engine, prompt_builder, router, segmenter, index, tools, enrichment, observability, store, graph, classifier, compressor. Структурные константы (0, 1, +4 токена обрамления сообщения, индексы, множитель `* 0.9` в цикле усечения среза, SQL, размеры хешей) не трогались. Все новые ключи имеют значение по умолчанию, равное прежнему литералу, поэтому собранные промпты не изменились.
+
+Вынесено в реестр (ключ → группа в config.yaml, прежний литерал):
+
+| Где | Значение | Ключ |
+|---|---|---|
+| prompt_builder.py (`STATE_CAP_TOKENS`) | 1000 | `state_cap_tokens` → `tools.state_cap_tokens` |
+| prompt_builder.py (`MIN_PARTIAL_TOKENS`) | 200 | `retrieved_min_partial_tokens` → `budget.retrieved_min_partial_tokens` |
+| prompt_builder.py (`SAFETY_MARGIN`) | 256 | `tail_extension_safety_margin_tokens` → `protected_tail.extension_safety_margin_tokens` |
+| engine.py:1766 (порог тонкого пула) | 0.2 | `fallback_thin_pool_ratio` → `retrieval.thin_pool_ratio` |
+| engine.py (порог «всё ещё тонко») | 0.5 | `fallback_still_thin_ratio` → `retrieval.still_thin_ratio` |
+| observability.py (`MAX_TRACE_MB`, `MAX_ROTATIONS`) | 10, 3 | уже были `trace_log_max_mb`, `trace_log_max_rotations`; теперь параметры `Observability(max_mb, rotations)`, engine передаёт значения |
+| segmenter.py (`COLD_START_MIN_EVENTS`) | 3 | `segmentation_cold_start_min_events` → `segmentation.cold_start_min_events` |
+| segmenter.py (`SEGMENT_LARGE_WARN`) | 300 | `segmentation_large_warn_events` → `segmentation.large_warn_events` |
+| router.py `rerank_search` (пул) | 40 | `reranker_search_pool` → `retrieval.reranker.search_pool` |
+| router.py обе ветки rerank (срез документа) | 2000 | `reranker_doc_chars` → `retrieval.reranker.doc_chars` |
+| router.py обе ветки rerank (таймаут) | 10 с | `reranker_timeout_seconds` → `retrieval.reranker.timeout_seconds` |
+| router.py:407 (запасной decay) | 0.6 | теперь `DEFAULT_CONFIG["dependency_decay"]` |
+
+Новые переключатели: `fallback_wide_segment_enabled`, `fallback_clean_query_enabled`, `tail_extension_enabled`, `reranker_request_limit_param` (см. docs/configuration.md). `DRIFT_THRESHOLD`, `DEFAULT_WEIGHTS`, `DEFAULT_CENTROID_*` в segmenter.py и константы `DEFAULT_*` в router.py теперь берутся из `DEFAULT_CONFIG`; в рантайме порог, веса, окно и кеш центроидов читаются через `_cfg` из конфига.
+
+Оставлено как есть (файл:строка, значение, причина):
+
+| file:line | Значение | Причина |
+|---|---|---|
+| router.py:22 | `DEFAULT_TOTAL_TOKENS = 16000` | ключа нет (бюджет задаёт `active_window_tokens`=0 → процент); константа нигде не используется |
+| prompt_builder.py `PromptBuilder(total_budget=16000)` | 16000 | сигнатурный дефолт без ключа в реестре; engine всегда передаёт бюджет |
+| router.py:31-44 | `MODE_WEIGHTS`, `TYPE_WEIGHTS` | таблицы весов скоринга, не скалярные настройки; отдельный дизайн ключей (Ф4), изменение поведения недопустимо |
+| router.py:375 | `len(msg) > 500` | эвристика выбора режима retrieval, часть классификации |
+| router.py:388 | `lambda_val = 0.01` | коэффициент затухания recency внутри формулы скоринга |
+| router.py:259 | `[:10]` | число сущностей в запросе CLARIFICATION, часть построения запроса |
+| classifier.py:195 | `0.35` | порог из спецификации классификатора; совпадает с `drift_threshold` по значению, но другая сущность (нельзя связывать без смены смысла) |
+| classifier.py:109,31-33 | `max_entities=30`, `{2,40}` | параметры эвристики извлечения сущностей |
+| engine.py:761 | `128000` | запасной размер окна, пока Hermes не вызвал `update_model`; не настройка плагина |
+| engine.py:232, store.py:407 | `86400` | возраст «пустой сессии» перед чисткой, служебная очистка |
+| engine.py:580, 984 | `% 100`, `500` | частота лога и размер пачки при переиндексации |
+| engine.py:822 | `lost[:50]` | лимит записей в trace `loss_probe` |
+| engine.py:1997 | `[:5]` | число top-чанков в trace |
+| engine.py:2056-2069, 2575 | `500/300/100/200` символов | усечение целей и шагов в execution state; формат состояния, менять — менять поведение продукта |
+| engine.py:2413 | `limit=5` | число целей в блоке `[CHECKPOINT]`; кандидат на ключ вместе с `goal_trail_size` (Ф3) |
+| prompt_builder.py:336,338,406 | `5`, `160`, `16` | формат блока `[CROSS-SESSION CANDIDATES]` и меток времени |
+| prompt_builder.py:442-452 | `200`, `1000` | правила сжатия execution state (Component 3 спецификации) |
+| index.py:62-63 | `3`, `300` с | circuit breaker эмбеддингов (A10), комментарий в коде: политика принадлежит index.py |
+| index.py:139,141 | `64000`, `128` | границы кеша эмбеддингов в памяти |
+| index.py:174 | `timeout=60` | таймаут запроса к эмбеддинг-серверу; кандидат на ключ вместе с circuit breaker |
+| index.py:363-364 | `60`, `40` | размеры пулов hybrid-поиска; тест `test_bounded_pool_is_distinct_from_public_k` фиксирует 40 |
+| index.py:391 | `60` в `1/(60+rank)` | константа RRF, стандартное значение |
+| index.py:330 | `[:40]` | число термов лексического запроса |
+| index.py, store.py (`top_k=20`, `limit=…`) | значения по умолчанию аргументов методов | дефолты API, переопределяются вызывающим |
+| tools.py:21-31,66 | `8`, `128`, `64` | границы обхода и превью JSON-структур внутри инструментов |
+| tools.py:79,563,613,632,677,686,694,703 | `500`, `4000`, `15`, `200`, `10`, `20`, `50` | лимиты ответов memory-инструментов; описаны в схеме инструментов, меняют контракт с моделью, нужны отдельным ключом `tools.*` (Ф3) |
+| enrichment.py:105-106,158,164 | `800/600/200`, `[:6]`, `[:5]` | усечение входа и числа тегов/решений enricher |
+| store.py:530 | `keepalive_seconds = 120` | окно «живой» сессии при ingest |
+| store.py:802,1010,1046,1055 | `600`, `200`, `5` | усечения превью в store |
+| compressor.py | `chars_per_token=4` | приближение tiktoken |
+
+Проверено, что отключение действительно выключает стадию: `reranker_enabled=False` (обе ветки rerank), `segmentation_enabled=False`, `llm_enrichment_enabled=False` (enricher не опрашивается), `bootstrap_probe_enabled=False`, `memory_access_hint_enabled=False`, `checkpoint_after_n_memory_calls=0`, `dependency_max_depth=0` (граф не обходится). Исправлений не потребовалось.
+
+### Ф1: проверка «сборка не изменилась» после рефакторинга конфига
+
+Офлайн-проигрыш 4 последних вызовов VPN-сессии кодом до рефакторинга (5167cf1) и после: system (без таймстемпов [GOAL TRAIL]) и хвост — побайтно равны; различается только [RETRIEVED CONTEXT]. Он же различается между двумя запусками **одного и того же** кода: выдача поиска недетерминирована (живой реранкер / порядок кандидатов, проблема №10), а [GOAL TRAIL] содержит время ингеста (№3). Оба пункта — Ф3 (§4.6). Для сравнения сборок между версиями replay нужно запускать с `reranker_enabled: false` и нормализацией таймстемпов.

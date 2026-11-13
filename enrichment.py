@@ -19,6 +19,7 @@ import json
 import logging
 import re
 import requests
+from .config import DEFAULT_CONFIG, cfg_value
 from dataclasses import dataclass, field
 from typing import List, Dict, Any, Optional
 
@@ -65,15 +66,18 @@ class LLMEnricher:
         self.hermes_llm = hermes_llm or {}
 
     def _cfg(self, key, default=None):
+        """Registry keys fall back to DEFAULT_CONFIG; `default` is for other keys."""
+        if key in DEFAULT_CONFIG:
+            return cfg_value(self.config, key)
         if hasattr(self.config, "get"):
             return self.config.get(key, default)
         return getattr(self.config, key, default)
 
     def _resolve_endpoint(self) -> Dict[str, str]:
         """Endpoint/model/key — config first, Hermes as fallback."""
-        endpoint = self._cfg("enricher_endpoint", "") or self.hermes_llm.get("base_url", "")
-        model = self._cfg("enricher_model", "") or self.hermes_llm.get("model", "")
-        api_key = self._cfg("enricher_api_key", "") or self.hermes_llm.get("api_key", "")
+        endpoint = self._cfg("enricher_endpoint") or self.hermes_llm.get("base_url", "")
+        model = self._cfg("enricher_model") or self.hermes_llm.get("model", "")
+        api_key = self._cfg("enricher_api_key") or self.hermes_llm.get("api_key", "")
         return {"endpoint": endpoint, "model": model, "api_key": api_key}
 
     def is_ready(self) -> bool:
@@ -107,8 +111,8 @@ class LLMEnricher:
         if not recent_events:
             return None
 
-        max_turns = int(self._cfg("enricher_max_history_turns", 10) or 10)
-        timeout = int(self._cfg("enricher_timeout_seconds", 30) or 30)
+        max_turns = int(self._cfg("enricher_max_history_turns") or DEFAULT_CONFIG["enricher_max_history_turns"])
+        timeout = int(self._cfg("enricher_timeout_seconds") or DEFAULT_CONFIG["enricher_timeout_seconds"])
 
         history = self._format_history(recent_events, max_turns)
         if not history.strip():
@@ -174,7 +178,7 @@ class LLMEnricher:
         # (3-4 chars/token) hit it mid-string and produced truncated JSON
         # noise. 1500 closes the brace in every observed case. If you see
         # repeated "recovered partial JSON" info-logs, raise via config.
-        max_tokens = int(self._cfg("enricher_max_tokens", 1500) or 1500)
+        max_tokens = int(self._cfg("enricher_max_tokens") or DEFAULT_CONFIG["enricher_max_tokens"])
         payload = {
             "model": cfg["model"],
             "messages": messages,
@@ -199,7 +203,7 @@ class LLMEnricher:
         except Exception as e:
             logger.debug(f"Enricher: auxiliary_client unavailable: {e}")
             return None
-        max_tokens = int(self._cfg("enricher_max_tokens", 1500) or 1500)
+        max_tokens = int(self._cfg("enricher_max_tokens") or DEFAULT_CONFIG["enricher_max_tokens"])
         try:
             response = call_llm(
                 task="enrichment",

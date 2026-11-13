@@ -10,6 +10,7 @@ from . import classifier
 from . import index
 from . import store
 from . import graph
+from .config import DEFAULT_CONFIG, cfg_value
 
 logger = logging.getLogger(__name__)
 
@@ -17,11 +18,11 @@ logger = logging.getLogger(__name__)
 # from the previous turn — otherwise we keep searching for what we just retrieved.
 _RETRIEVED_PREFIX_RE = re.compile(r"^\s*\[RETRIEVED CONTEXT\][\s\S]*?(?:\n\n|\Z)")
 
-# Budget defaults
+# Budget defaults (single source: config.DEFAULT_CONFIG; no config key for total tokens)
 DEFAULT_TOTAL_TOKENS = 16000
-DEFAULT_PROTECTED_TAIL = 6
-DEFAULT_STATE_BUDGET_RATIO = 0.05
-DEFAULT_RETRIEVED_BUDGET_RATIO = 0.45
+DEFAULT_PROTECTED_TAIL = DEFAULT_CONFIG["protected_tail_turns"]
+DEFAULT_STATE_BUDGET_RATIO = DEFAULT_CONFIG["state_budget_ratio"]
+DEFAULT_RETRIEVED_BUDGET_RATIO = DEFAULT_CONFIG["retrieved_budget_ratio"]
 
 # Mode-dependent weights. Stage 7 enables non-zero dependency weights now that
 # execution-graph propagation is implemented (see _calculate_dependency_score).
@@ -86,6 +87,9 @@ class ContextRouter:
         logger.info("ContextRouter initialized")
 
     def _cfg(self, key: str, default=None):
+        """Registry keys fall back to DEFAULT_CONFIG; `default` is for other keys."""
+        if key in DEFAULT_CONFIG:
+            return cfg_value(self.config, key)
         if self.config is None:
             return default
         if hasattr(self.config, "get"):
@@ -125,7 +129,7 @@ class ContextRouter:
 
         # 3. Retrieve Candidates
         # router_top_k: 0 / missing → unlimited (return everything semantically close).
-        top_k_cfg = self._cfg("router_top_k", 0)
+        top_k_cfg = self._cfg("router_top_k")
         try:
             top_k_int = int(top_k_cfg) if top_k_cfg else 0
         except (TypeError, ValueError):
@@ -139,7 +143,7 @@ class ContextRouter:
         # start, RESUME-shred, drift-happy session) the per-segment KNN returns
         # almost the same events that already sit in protected_tail. Widen to
         # the whole session so retrieval can pull in older topics.
-        min_candidates = int(self._cfg("router_min_candidates", 12) or 0)
+        min_candidates = int(self._cfg("router_min_candidates") or 0)
         if min_candidates > 0 and len(raw_candidates) < min_candidates:
             raw_all = self.indexer.search(
                 query, router_input.session_id, "all", top_k=top_k_arg
@@ -168,7 +172,7 @@ class ContextRouter:
         )
 
         # 5. Optional reranker (second-stage)
-        if self._cfg("reranker_enabled", False) and scored:
+        if self._cfg("reranker_enabled") and scored:
             scored = self._rerank(query, scored)
 
         return RouterResult(
@@ -394,13 +398,13 @@ class ContextRouter:
         in recent_events — the points the user is most likely "asking about".
         Returns {} when propagation is disabled (max_depth=0) or graph is empty.
         """
-        max_depth = int(self._cfg("dependency_max_depth", 4) or 0)
+        max_depth = int(self._cfg("dependency_max_depth") or 0)
         if max_depth <= 0:
             return {}
         try:
-            decay = float(self._cfg("dependency_decay", 0.6))
+            decay = float(self._cfg("dependency_decay"))
         except (TypeError, ValueError):
-            decay = 0.6
+            decay = DEFAULT_CONFIG["dependency_decay"]
         if decay <= 0:
             return {}
 
@@ -471,6 +475,21 @@ class ContextRouter:
             return 0.0
         return float(dep_bonuses.get(event_id, 0.0))
 
+    def _add_limit_param(self, payload: Dict[str, Any]) -> None:
+        """Add `{<param>: reranker_top_k}` when a limit parameter name is configured.
+
+        Default is "": nothing is sent (NVIDIA NIM rejects top_k).
+        """
+        param = self._cfg("reranker_request_limit_param")
+        if not param:
+            return
+        try:
+            limit = int(self._cfg("reranker_top_k") or 0)
+        except (TypeError, ValueError):
+            return
+        if limit > 0:
+            payload[param] = limit
+
     def rerank_search(self, query: str, results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Rerank a tool-search evidence pool without mixing score scales.
 
@@ -480,18 +499,22 @@ class ContextRouter:
         fused candidates, without an unbounded HTTP rerank payload.
         """
         endpoint = self._cfg("reranker_endpoint")
-        if not self._cfg("reranker_enabled", False) or not endpoint or not results:
+        if not self._cfg("reranker_enabled") or not endpoint or not results:
             return results
-        pool = results[:40]
+        pool = results[:int(self._cfg("reranker_search_pool"))]
         try:
             headers = {"Content-Type": "application/json"}
             api_key = self._cfg("reranker_api_key")
             if api_key:
                 headers["Authorization"] = f"Bearer {api_key}"
-            response = requests.post(endpoint, json={
+            doc_chars = int(self._cfg("reranker_doc_chars"))
+            payload = {
                 "model": self._cfg("reranker_model") or "rerank", "query": query,
-                "documents": [str(row.get("content") or "")[:2000] for row in pool],
-            }, headers=headers, timeout=10)
+                "documents": [str(row.get("content") or "")[:doc_chars] for row in pool],
+            }
+            self._add_limit_param(payload)
+            response = requests.post(endpoint, json=payload, headers=headers,
+                                     timeout=self._cfg("reranker_timeout_seconds"))
             response.raise_for_status()
             data = response.json()
             scores = {}
@@ -528,17 +551,20 @@ class ContextRouter:
         if not endpoint or not candidates:
             return candidates
         try:
-            documents = [c.content[:2000] for c in candidates]
+            doc_chars = int(self._cfg("reranker_doc_chars"))
+            documents = [c.content[:doc_chars] for c in candidates]
             payload = {
                 "model": self._cfg("reranker_model") or "rerank",
                 "query": query,
                 "documents": documents,
             }
+            self._add_limit_param(payload)
             headers = {"Content-Type": "application/json"}
             api_key = self._cfg("reranker_api_key")
             if api_key:
                 headers["Authorization"] = f"Bearer {api_key}"
-            r = requests.post(endpoint, json=payload, headers=headers, timeout=10)
+            r = requests.post(endpoint, json=payload, headers=headers,
+                              timeout=self._cfg("reranker_timeout_seconds"))
             r.raise_for_status()
             data = r.json()
             # Accept multiple response shapes:
@@ -564,7 +590,7 @@ class ContextRouter:
                     c.score = ns
             candidates.sort(key=lambda x: x.score, reverse=True)
 
-            cap = self._cfg("reranker_top_k", 0)
+            cap = self._cfg("reranker_top_k")
             try:
                 cap_int = int(cap) if cap else 0
             except (TypeError, ValueError):

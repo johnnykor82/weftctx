@@ -22,12 +22,16 @@ DEFAULT_CONFIG = {
     "active_window_tokens": 0,               # 0 means "use percentage mode" / 0 = режим процента
     "context_window_usage_percent": 0.70,    # 70% of model context window / 70% от окна модели
     "protected_tail_turns": 64,              # Last N turns always included / последние N turn-ов всегда в промпте
+    "tail_extension_enabled": True,          # Добирать хвост более старыми ходами до заполнения окна (шаг 4b сборки)
+    "tail_extension_safety_margin_tokens": 256,  # Запас токенов, который extension не занимает (дрейф счётчика токенов)
 
     # Budget ratios (must sum to <= 1.0; remainder is headroom)
     # RU: Доли бюджета (сумма ≤ 1.0; остаток — запас).
     "state_budget_ratio": 0.05,              # 5% for execution state / 5% под execution state (goal, last_tool, open_loops)
     "retrieved_budget_ratio": 0.30,          # 30% for retrieved context / 30% под семантически-найденные чанки
     "protected_tail_ratio": 0.55,            # 55% for protected tail / 55% под последние N turn-ов
+    "state_cap_tokens": 1000,                # Жёсткий лимит токенов execution state; сверх него state сжимается
+    "retrieved_min_partial_tokens": 200,     # Меньше этого остатка бюджета retrieved не режем кандидата «по голове»
     # Headroom = 1.0 - 0.05 - 0.30 - 0.55 = 0.10 (запас под current_msg
     # и неточность tokenizer'а; spec, "Dynamic system prompt deduction").
     # RU: Headroom 10% — под current_user_message и tokenizer-погрешность.
@@ -49,6 +53,8 @@ DEFAULT_CONFIG = {
     # Segmentation
     # RU: Сегментация сессии — детектит смену темы и режет сессию на сегменты.
     "segmentation_enabled": True,
+    "segmentation_cold_start_min_events": 3,  # Пока в сегменте меньше стольких эмбеддингов, дрейф = 0
+    "segmentation_large_warn_events": 300,    # Предупреждение в лог, если сегмент вырос больше (признак сломанного дрейфа)
     "drift_threshold": 0.35,                 # Порог дрейфа эмбеддинга для границы сегмента
     "drift_weights": [0.4, 0.3, 0.3],        # Веса сигналов: similarity / entity / explicit-switch
     # Centroid cache: how many segment centroids to keep in memory (LRU).
@@ -130,6 +136,14 @@ DEFAULT_CONFIG = {
     #   нашёл меньше N кандидатов (или dedup-против protected_tail оставил
     #   меньше N), плагин делает второй проход по всей сессии. 0 = выкл.
     "router_min_candidates": 12,
+    # RU: Фолбэки сборки в engine.compress(): широкий поиск по сессии после dedup
+    #   и повторный поиск по «чистому» запросу. Пороги — доля retrieved-бюджета:
+    #   пул тоньше thin_pool_ratio → широкий проход; всё ещё тоньше
+    #   still_thin_ratio → поиск только по сообщению пользователя.
+    "fallback_wide_segment_enabled": True,
+    "fallback_clean_query_enabled": True,
+    "fallback_thin_pool_ratio": 0.2,
+    "fallback_still_thin_ratio": 0.5,
     # RU: Одноразовая проба прошлых сессий на старте новой сессии
     #   ([CROSS-SESSION CANDIDATES]); k — сколько сессий-кандидатов брать.
     "bootstrap_probe_enabled": True,
@@ -146,6 +160,13 @@ DEFAULT_CONFIG = {
     "reranker_model": "rerank",
     "reranker_api_key": "sk-local-litellm",
     "reranker_top_k": 0,                     # 0 = keep all after rerank / 0 = оставить все после rerank
+    # RU: Имя параметра лимита в теле запроса к реранкеру: "" — не слать ничего
+    #   (NVIDIA NIM отвергает top_k), "top_n" или "top_k". Шлётся только при
+    #   reranker_top_k > 0, со значением reranker_top_k.
+    "reranker_request_limit_param": "",
+    "reranker_search_pool": 40,              # Сколько кандидатов context_search отдаёт реранкеру
+    "reranker_doc_chars": 2000,              # Сколько первых символов документа уходит реранкеру
+    "reranker_timeout_seconds": 10,          # Таймаут HTTP-запроса к реранкеру, с
 
     # Dependency propagation (Stage 7).
     # Боним кандидатам, лежащим в графе выполнения близко к точке отсчёта
@@ -193,6 +214,10 @@ KEY_PATHS: Dict[str, str] = {
     "retrieved_budget_ratio": "budget.retrieved_ratio",
     "protected_tail_turns": "protected_tail.floor_turns",
     "protected_tail_ratio": "protected_tail.ratio",
+    "tail_extension_enabled": "protected_tail.extend_to_fill",
+    "tail_extension_safety_margin_tokens": "protected_tail.extension_safety_margin_tokens",
+    "state_cap_tokens": "tools.state_cap_tokens",
+    "retrieved_min_partial_tokens": "budget.retrieved_min_partial_tokens",
     "token_counter": "tokenizer.counter",
     "tokenizer_model": "tokenizer.model",
     "embedding_provider": "retrieval.embedding.provider",
@@ -204,6 +229,10 @@ KEY_PATHS: Dict[str, str] = {
     "reindex_on_model_change": "retrieval.embedding.reindex_on_model_change",
     "router_top_k": "retrieval.router_top_k",
     "router_min_candidates": "retrieval.min_candidates",
+    "fallback_wide_segment_enabled": "retrieval.enable_wide_fallback",
+    "fallback_clean_query_enabled": "retrieval.enable_clean_query_fallback",
+    "fallback_thin_pool_ratio": "retrieval.thin_pool_ratio",
+    "fallback_still_thin_ratio": "retrieval.still_thin_ratio",
     "bootstrap_probe_enabled": "retrieval.cross_session_bootstrap.enabled",
     "bootstrap_probe_k": "retrieval.cross_session_bootstrap.k",
     "reranker_enabled": "retrieval.reranker.enabled",
@@ -211,9 +240,15 @@ KEY_PATHS: Dict[str, str] = {
     "reranker_model": "retrieval.reranker.model",
     "reranker_api_key": "retrieval.reranker.api_key",
     "reranker_top_k": "retrieval.reranker.top_k",
+    "reranker_request_limit_param": "retrieval.reranker.request_limit_param",
+    "reranker_search_pool": "retrieval.reranker.search_pool",
+    "reranker_doc_chars": "retrieval.reranker.doc_chars",
+    "reranker_timeout_seconds": "retrieval.reranker.timeout_seconds",
     "dependency_max_depth": "retrieval.dependency.max_depth",
     "dependency_decay": "retrieval.dependency.decay",
     "segmentation_enabled": "segmentation.enabled",
+    "segmentation_cold_start_min_events": "segmentation.cold_start_min_events",
+    "segmentation_large_warn_events": "segmentation.large_warn_events",
     "drift_threshold": "segmentation.drift_threshold",
     "drift_weights": "segmentation.weights",
     "centroid_cache_size": "segmentation.centroid_cache_size",
@@ -243,6 +278,21 @@ KEY_PATHS: Dict[str, str] = {
 PATH_KEYS: Dict[str, str] = {path: key for key, path in KEY_PATHS.items()}
 # Flat names accepted in config.yaml for backward compatibility (removal: v0.7).
 LEGACY_KEY_MAP: Dict[str, str] = dict(KEY_PATHS)
+
+
+def cfg_value(config: Any, key: str) -> Any:
+    """Registry key from a PluginConfig, a plain dict or an attribute object.
+
+    DEFAULT_CONFIG stays the only source of defaults (#13): a config that does
+    not carry the key (None, partial dict) falls back to DEFAULT_CONFIG[key].
+    """
+    default = DEFAULT_CONFIG[key]
+    if config is None:
+        return default
+    if hasattr(config, "get"):
+        return config.get(key, default)
+    return getattr(config, key, default)
+
 
 PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 _log = logging.getLogger(__name__)
@@ -333,6 +383,8 @@ class PluginConfig:
                             raise ValueError("invalid weights")
                 elif not isinstance(value, str):
                     raise ValueError("expected string")
+                if key == "reranker_request_limit_param" and value not in ("", "top_n", "top_k"):
+                    raise ValueError("invalid choice")
                 self._config[key] = value
             except (ValueError, TypeError, OverflowError):
                 # Never echo a value: configuration can contain API keys.
