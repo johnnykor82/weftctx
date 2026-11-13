@@ -207,19 +207,18 @@ DEFAULT_CONFIG = {
     "assembly_context_window_tokens": 0,         # 0 = окно, которое сообщил хост
     "assembly_high_watermark_tokens": 0,         # H; 0 = авто: окно × context_window_usage_percent
     "assembly_low_watermark_tokens": 0,          # L; 0 = авто: H × assembly_low_watermark_ratio
-    "assembly_low_watermark_ratio": 0.7,
+    "assembly_low_watermark_ratio": 0.8,
     "assembly_hard_max_tokens": 0,               # 0 = авто: окно × assembly_hard_max_ratio
     "assembly_hard_max_ratio": 0.85,
     "assembly_min_steps_between_rebuilds": 3,
     "assembly_cache_cold_after_seconds": 86400,  # 0 = кеш никогда не считается холодным
     "assembly_idle_min_savings_ratio": 0.1,      # доля H: пересборка по простою только если есть что сжать
     "assembly_resume_rebuild": "cold_cache_only",  # always | cold_cache_only | never
-    "assembly_seed_floor_turns": 12,             # последние ходы пользователя — всегда дословно
-    "assembly_seed_max_ratio": 0.6,              # доля L под дословный хвост при пересборке
     "assembly_retrieved_min_ratio": 0.05,        # доля H, гарантированная найденной памяти
     "assembly_retrieved_max_ratio": 0.25,        # доля H, максимум найденной памяти
     "assembly_token_calibration": True,          # подстраивать оценку токенов по факту провайдера
     "layout_turn_header_enabled": True,
+    "layout_turn_recall_ratio": 0.05,            # доля H на свежий поиск под каждое новое сообщение; 0 = выкл
     "layout_memory_stats": "header",             # header | rebuild_snapshot | disabled
     "layout_goal_trail_with_timestamps": False,
     "memory_tool_names": [
@@ -312,12 +311,11 @@ KEY_PATHS: Dict[str, str] = {
     "assembly_cache_cold_after_seconds": "assembly.cache_cold_after_seconds",
     "assembly_idle_min_savings_ratio": "assembly.idle_min_savings_ratio",
     "assembly_resume_rebuild": "assembly.resume_rebuild",
-    "assembly_seed_floor_turns": "assembly.seed_floor_turns",
-    "assembly_seed_max_ratio": "assembly.seed_max_ratio",
     "assembly_retrieved_min_ratio": "assembly.retrieved_min_ratio",
     "assembly_retrieved_max_ratio": "assembly.retrieved_max_ratio",
     "assembly_token_calibration": "assembly.token_calibration",
     "layout_turn_header_enabled": "layout.turn_header.enabled",
+    "layout_turn_recall_ratio": "layout.turn_header.recall_ratio",
     "layout_memory_stats": "layout.memory_stats",
     "layout_goal_trail_with_timestamps": "layout.goal_trail_with_timestamps",
 }

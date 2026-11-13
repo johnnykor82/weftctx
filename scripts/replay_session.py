@@ -180,6 +180,9 @@ def replay(state_db: str, plugin_db: str, session_id: str, calls: int, context_w
                 "messages": sent,
                 "hashes": comp["hashes"],
             }
+            cycle = getattr(getattr(engine, "sawtooth", None), "cycle", None)
+            if cycle and str(row["mode"]).startswith("sawtooth"):
+                row["cycle_id"], row["cycle_reason"] = cycle["cycle_id"], cycle["reason"]
             if previous is not None:
                 shared = common_prefix(previous["serial"], serial)
                 row["prefix_shared_chars"] = shared

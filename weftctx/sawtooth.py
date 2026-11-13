@@ -203,7 +203,7 @@ class SawtoothAssembler:
         elif cold and savings_ok:
             return self._rebuild("idle", host_messages, keys, system_prompt, request_prefix, head_hash,
                                  current_user_message, marks, now)
-        out = self._render(snap, tail, tail_keys, set(sent), request_prefix)
+        out = self._render(snap, tail, tail_keys, set(sent), request_prefix, current_user_message, marks, now)
         effective = self.calibrated(self._estimate_out(snap, out, tail_keys))
         if effective >= marks["high"]:
             # An oversized newest message (bigger than a whole cycle's growth
@@ -228,7 +228,8 @@ class SawtoothAssembler:
     # --- rendering --------------------------------------------------------------
 
     def _render(self, snap: Dict[str, Any], tail: List[Dict[str, Any]], tail_keys: List[str],
-                already_sent: set, request_prefix: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+                already_sent: set, request_prefix: List[Dict[str, Any]], current_user_message: str = "",
+                marks: Optional[Dict[str, int]] = None, now: float = 0.0) -> List[Dict[str, Any]]:
         out = [snap["p0"]] + list(request_prefix)
         if snap.get("p1"):
             out.append(snap["p1"])
@@ -240,7 +241,9 @@ class SawtoothAssembler:
                 continue
             if (msg.get("role") == "user" and key not in already_sent and key not in seed_keys
                     and self._cfg("layout_turn_header_enabled")):
-                rendered = _with_header(msg, self._turn_header())
+                header = self._turn_header()
+                recall = self._turn_recall(out + tail, current_user_message, marks, now) if marks else ""
+                rendered = _with_header(msg, header + ("\n" + recall if recall else ""))
                 self._store_override(key, "turn_header", rendered)
                 out.append(rendered)
                 continue
@@ -296,6 +299,58 @@ class SawtoothAssembler:
                 f"чтобы поместиться в окно; полный текст есть в памяти — fetch_event / context_search]")
         return dict(message, content=content[:keep_chars] + note)
 
+    def _turn_recall(self, prompt: List[Dict[str, Any]], query: str, marks: Dict[str, int], now: float) -> str:
+        """Fresh retrieval for a new user turn, written once into its turn header (append-only,
+        so the cached prefix is untouched). Skips events already present in the prompt."""
+        budget = int(marks["high"] * float(self._cfg("layout_turn_recall_ratio") or 0))
+        if budget <= 0 or not query:
+            return ""
+        engine = self.engine
+        engine.context_router.reference_time = _dt.datetime.fromtimestamp(now or self.clock(), _dt.timezone.utc)
+        try:
+            _result, candidates, _protected = engine._gather_retrieval(query)
+        except Exception as e:
+            logger.warning(f"sawtooth: turn recall failed: {e}")
+            return ""
+        finally:
+            engine.context_router.reference_time = None
+        present = engine._tail_event_keys(prompt)
+        text_in_prompt = "".join(m["content"] for m in prompt if isinstance(m.get("content"), str))
+        pool = [c for c in candidates
+                if (c.type, c.content or "") not in present and f"id={c.event_id}]" not in text_in_prompt]
+        chunks = self._fill_chunks(pool, budget)[0]
+        if not chunks:
+            return ""
+        return ("[WEFTCTX RECALL] Найдено в памяти по этому сообщению (это память, не слова пользователя):\n"
+                + "\n".join(chunks))
+
+    def _fill_chunks(self, pool, budget: int) -> Tuple[List[str], List[Dict[str, Any]]]:
+        """Deterministic budgeted rendering of candidates: whole chunks, then one head slice."""
+        engine = self.engine
+        pool = sorted(pool, key=lambda c: (-c.score, c.event_id))
+        chunks, used, lost = [], 0, []
+        min_partial = int(engine.config.get("retrieved_min_partial_tokens") or 0)
+        tok = engine.prompt_builder.tokenizer
+        for cand in pool:
+            header = f"[{cand.type} id={cand.event_id}] "
+            text = header + (cand.content or "")
+            cost = tok(text)
+            if used + cost <= budget:
+                chunks.append(text)
+                used += cost
+                continue
+            room = budget - used
+            if room >= min_partial:
+                sliced = (cand.content or "")[: room * 3]
+                while sliced and tok(header + sliced) > room:
+                    sliced = sliced[: int(len(sliced) * 0.9)]
+                if sliced:
+                    chunks.append(header + sliced)
+                    used += tok(header + sliced)
+                    continue
+            lost.append({"event_id": cand.event_id, "reason": "retrieved_budget"})
+        return chunks, lost
+
     def _truncate_last(self, snap, out, tail, tail_keys, already_sent, marks):
         """Shrink only the newest host message (never the frozen prefix), and only when that
         message alone exceeds a whole cycle's growth gap H - L. Target: stay below H."""
@@ -340,14 +395,24 @@ class SawtoothAssembler:
                 pending_truncation = (keys[-1], shrunk)
                 self._tokens.pop("ovr:" + keys[-1], None)
                 tok_keys[-1] = "ovr:" + keys[-1]
-        start = self._seed_start(host_messages, tok_keys, int(self._cfg("assembly_seed_max_ratio") * low))
-        seed, seed_keys = host_messages[start:], keys[start:]
-        t_tokens = sum(self.tokens(k, m) for k, m in zip(tok_keys[start:], seed))
-
+        # Budget order: system → current turn (mandatory) → memory (up to its max)
+        # → older verbatim history with what is left of L.
         r_min = int(high * float(self._cfg("assembly_retrieved_min_ratio")))
         r_max = int(high * float(self._cfg("assembly_retrieved_max_ratio")))
-        r_budget = max(r_min, min(low - s_tokens - t_tokens, r_max))
-        p1, loss = self._memory_block(seed, current_user_message, r_budget, now)
+        current_start = self._seed_start(host_messages, tok_keys, limit=0)
+        t0 = sum(self.tokens(tok_keys[k], host_messages[k]) for k in range(current_start, len(host_messages)))
+        r_budget = max(r_min, min(r_max, low - s_tokens - t0))
+        parts = self._memory_parts()
+        candidates = self._retrieve(current_user_message, now)
+        tok = engine.prompt_builder.tokenizer
+        current_events = engine._tail_event_keys(host_messages[current_start:])
+        provisional = self._fill_chunks([c for c in candidates if (c.type, c.content or "") not in current_events],
+                                        r_budget)[0]
+        memory_estimate = tok("\n\n".join(parts + provisional)) + 8
+        start = self._seed_start(host_messages, tok_keys, limit=max(0, low - s_tokens - memory_estimate))
+        seed, seed_keys = host_messages[start:], keys[start:]
+        t_tokens = sum(self.tokens(k, m) for k, m in zip(tok_keys[start:], seed))
+        p1, loss = self._memory_block(parts, candidates, seed, r_budget)
         p1_tokens = engine.prompt_builder.count_message_tokens(p1) if p1 else 0
 
         total = self.calibrated(s_tokens + p1_tokens + t_tokens)
@@ -379,35 +444,50 @@ class SawtoothAssembler:
                            "loss_probe": loss})
         return out
 
-    def _seed_start(self, messages: List[Dict[str, Any]], keys: List[str], seed_max: int) -> int:
-        """Index the verbatim tail starts at: the last N user turns always, then older whole
-        groups while they fit seed_max; never starts on a tool result."""
-        floor_turns = int(self._cfg("assembly_seed_floor_turns") or 0)
-        start, users, tokens = len(messages), 0, 0
-        i = len(messages) - 1
+    def _seed_start(self, messages: List[Dict[str, Any]], keys: List[str], limit: int) -> int:
+        """Index the verbatim tail starts at.
+
+        Always kept: the current turn (the last user message and everything after
+        it — in agent sessions one turn can hold hundreds of tool calls). Then
+        older whole groups (an assistant call together with its tool results)
+        while the tail stays within `limit` (what is left of L after the system
+        prompt and the memory block). Never starts on a tool result."""
+        last_user = next((i for i in range(len(messages) - 1, -1, -1) if messages[i].get("role") == "user"), 0)
+        start = last_user
+        while start > 0 and messages[start].get("role") == "tool":
+            start -= 1
+        tokens = sum(self.tokens(keys[k], messages[k]) for k in range(start, len(messages)))
+        i = start - 1
         while i >= 0:
             j = i
             while j > 0 and messages[j].get("role") == "tool":
                 j -= 1  # keep the assistant call with its results
             group_tokens = sum(self.tokens(keys[k], messages[k]) for k in range(j, i + 1))
-            is_user = messages[j].get("role") == "user"
-            within_floor = users < floor_turns or start == len(messages)
-            if not within_floor and tokens + group_tokens > seed_max:
+            if tokens + group_tokens > limit:
                 break
             start, tokens = j, tokens + group_tokens
-            if is_user:
-                users += 1
             i = j - 1
         return start
 
-    def _memory_block(self, seed, current_user_message, budget, now) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
+    def _retrieve(self, query: str, now: float) -> List[Any]:
+        """Retrieval for a rebuild with the recency clock pinned to the snapshot time."""
+        if not query:
+            return []
+        engine = self.engine
+        engine.context_router.reference_time = _dt.datetime.fromtimestamp(now, _dt.timezone.utc)
+        try:
+            return list(engine._gather_retrieval(query)[1])
+        finally:
+            engine.context_router.reference_time = None
+
+    def _memory_parts(self) -> List[str]:
+        """P1 blocks other than retrieved context: header, state, goals, stats, cross-session."""
         engine = self.engine
         parts = [MEMORY_HEADER]
         state = {k: v for k, v in (engine._current_state or {}).items() if not str(k).startswith("_")}
         parts.append("[EXECUTION STATE]\n" + json.dumps(state, ensure_ascii=False, sort_keys=True))
         trail = engine._build_goal_trail()
-        goals = [(g.get("goal") or "").strip() for g in trail if (g.get("goal") or "").strip()]
-        if goals:
+        if any((g.get("goal") or "").strip() for g in trail):
             with_ts = self._cfg("layout_goal_trail_with_timestamps")
             lines = ["[GOAL TRAIL] (последние цели сессии, последняя — актуальная)"]
             for g in trail:
@@ -431,43 +511,16 @@ class SawtoothAssembler:
                 lines.append(f"  • session={c.get('session_id') or '?'} event={c.get('event_id') or ''} :: "
                              f"{(c.get('snippet') or c.get('content') or '')[:160]}")
             parts.append("\n".join(lines))
+        return parts
 
-        loss: Dict[str, Any] = {"pool": 0, "lost": 0, "items": []}
-        if current_user_message and budget > 0:
-            ref = _dt.datetime.fromtimestamp(now, _dt.timezone.utc)
-            engine.context_router.reference_time = ref
-            try:
-                _result, candidates, _protected = engine._gather_retrieval(current_user_message)
-            finally:
-                engine.context_router.reference_time = None
-            seed_events = engine._tail_event_keys(seed)
-            pool = [c for c in candidates if (c.type, c.content or "") not in seed_events]
-            pool.sort(key=lambda c: (-c.score, c.event_id))
-            chunks, used, lost = [], 0, []
-            min_partial = int(engine.config.get("retrieved_min_partial_tokens") or 0)
-            tok = engine.prompt_builder.tokenizer
-            for cand in pool:
-                header = f"[{cand.type} id={cand.event_id}] "
-                text = header + (cand.content or "")
-                cost = tok(text)
-                if used + cost <= budget:
-                    chunks.append(text)
-                    used += cost
-                    continue
-                room = budget - used
-                if room >= min_partial:
-                    sliced = (cand.content or "")[: room * 3]
-                    while sliced and tok(header + sliced) > room:
-                        sliced = sliced[: int(len(sliced) * 0.9)]
-                    if sliced:
-                        chunks.append(header + sliced)
-                        used += tok(header + sliced)
-                        continue
-                lost.append({"event_id": cand.event_id, "reason": "retrieved_budget"})
-            if chunks:
-                parts.append("[RETRIEVED CONTEXT]\n" + "\n".join(chunks))
-            loss = {"pool": len(pool), "lost": len(lost), "items": lost[:50]}
-        return {"role": "user", "content": "\n\n".join(parts)}, loss
+    def _memory_block(self, parts: List[str], candidates: List[Any], seed: List[Dict[str, Any]],
+                      budget: int) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
+        seed_events = self.engine._tail_event_keys(seed)
+        pool = [c for c in candidates if (c.type, c.content or "") not in seed_events]
+        chunks, lost = self._fill_chunks(pool, budget) if budget > 0 else ([], [])
+        blocks = list(parts) + (["[RETRIEVED CONTEXT]\n" + "\n".join(chunks)] if chunks else [])
+        loss = {"pool": len(pool), "lost": len(lost), "items": lost[:50]}
+        return {"role": "user", "content": "\n\n".join(blocks)}, loss
 
     # --- trace ------------------------------------------------------------------
 

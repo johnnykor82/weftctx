@@ -7,7 +7,7 @@ from hermes_mneme.adapters.dummy import DummyHost
 from hermes_mneme.config import PluginConfig
 from hermes_mneme.weftctx.core import WeftCore
 
-WINDOW = 20_000  # H = 14 000, L = 9 800, hard max = 17 000 (default ratios)
+WINDOW = 20_000  # H = 14 000, L = 11 200, hard max = 17 000 (default ratios)
 
 
 class Clock:
@@ -195,15 +195,24 @@ def test_resume_with_cold_cache_rebuilds(tmp_path):
 
 def test_idle_rebuild_only_with_savings(host):
     host.engine.config._config["assembly_cache_cold_after_seconds"] = 600
-    chat = []
-    _calls(host, host.clock, 0, 50, chat)  # crosses H once -> rebuild to ~L
-    base = len([m for m in _modes(host.engine) if m == "sawtooth_rebuild"])
+    chat, i = [], 0
+    while True:  # grow until a rebuild has just happened (prompt is back at ~L)
+        _calls(host, host.clock, i, 1, chat)
+        i += 1
+        if _modes(host.engine)[-1] == "sawtooth_rebuild":
+            break
     host.clock.t += 3600
-    _calls(host, host.clock, 50, 1, chat)  # just above L: nothing worth shrinking
-    assert len([m for m in _modes(host.engine) if m == "sawtooth_rebuild"]) == base
-    _calls(host, host.clock, 51, 12, chat)  # grow well past L + savings
+    _calls(host, host.clock, i, 1, chat)  # cold cache, but nothing worth shrinking
+    assert _modes(host.engine)[-1] == "sawtooth_reuse"
+    marks = host.engine.sawtooth.watermarks()
+    threshold = marks["low"] + int(marks["high"] * 0.1)  # default idle_min_savings_ratio
+    i += 1
+    while [r for r in _records(host.engine) if r.get("kind") == "call"][-1]["effective_tokens"] <= threshold + 400:
+        _calls(host, host.clock, i, 1, chat)  # grow past L + savings, still below H
+        i += 1
+        assert _modes(host.engine)[-1] == "sawtooth_reuse"
     host.clock.t += 3600
-    _calls(host, host.clock, 63, 1, chat)
+    _calls(host, host.clock, i, 1, chat)
     recs = [r for r in _records(host.engine) if r.get("kind") == "call"]
     assert recs[-1]["reason"] == "idle"
 
