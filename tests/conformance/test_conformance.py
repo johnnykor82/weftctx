@@ -21,16 +21,18 @@ def _engine_cls(kind):
     return WeftCore
 
 
-@pytest.fixture(params=["hermes", "dummy"])
+@pytest.fixture(params=[("hermes", "legacy"), ("dummy", "legacy"), ("hermes", "sawtooth"), ("dummy", "sawtooth")],
+                ids=lambda p: f"{p[0]}-{p[1]}")
 def make_host(request, tmp_path):
+    kind, mode = request.param
     hosts = []
 
     def make(context_window=40_000, **overrides):
         values = {"pass_through_overhead_initial": 0, "llm_enrichment_enabled": False,
-                  "reranker_enabled": False, **overrides}
+                  "reranker_enabled": False, "assembly_mode": mode, **overrides}
         cfg = PluginConfig(values)
         cfg._config.update(values)
-        engine = _engine_cls(request.param)(db_path=str(tmp_path / f"plugin{len(hosts)}.db"), config=cfg)
+        engine = _engine_cls(kind)(db_path=str(tmp_path / f"plugin{len(hosts)}.db"), config=cfg)
         engine.indexer.get_embedding = lambda text: None
         engine.indexer.get_embeddings_batch = lambda texts: [None] * len(texts)
         host = DummyHost(engine, context_window=context_window)
@@ -84,7 +86,8 @@ def test_large_session_is_assembled_and_current_message_is_last(make_host):
     prompt = host.ask(chat, "what is the plan now?")
     assert len(prompt) < len(chat) + 2
     assert prompt[0]["role"] == "system"
-    assert prompt[-1] == {"role": "user", "content": "what is the plan now?"}  # INV-5
+    assert prompt[-1]["role"] == "user"
+    assert prompt[-1]["content"].endswith("what is the plan now?")  # INV-5 (sawtooth may prepend a turn header)
 
 
 def test_tool_continuation_keeps_request_tail_and_groups(make_host):

@@ -1131,6 +1131,7 @@ class WeftCore:
         request_tail = [m for m in request_messages if m.get("role") != "system"]
         previous_budget = self._budget_tokens
         previous_builder_budget = self.prompt_builder.total_budget
+        self._request_window_tokens = int(budget_tokens or 0)
         if budget_tokens and budget_tokens > 0:
             self._budget_tokens = min(previous_budget, int(budget_tokens)) if previous_budget > 0 else int(budget_tokens)
             self.prompt_builder.total_budget = self._budget_tokens
@@ -1164,6 +1165,7 @@ class WeftCore:
         finally:
             self._budget_tokens = previous_budget
             self.prompt_builder.total_budget = previous_builder_budget
+            self._request_window_tokens = 0
         if prepared is source_messages or prepared is request_tail:
             prepared = None
         # Ingestion can rebind the session. Snapshot the result before the

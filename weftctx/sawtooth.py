@@ -79,6 +79,9 @@ class SawtoothAssembler:
     def watermarks(self) -> Optional[Dict[str, int]]:
         """H, L, hard max in tokens, or None (logged once) when the config is invalid."""
         window = int(self._cfg("assembly_context_window_tokens") or 0) or int(self.engine.context_length or 0)
+        request_window = int(getattr(self.engine, "_request_window_tokens", 0) or 0)
+        if request_window:
+            window = min(window, request_window) if window else request_window
         high = int(self._cfg("assembly_high_watermark_tokens") or 0) or int(self.engine._budget_tokens or 0)
         low = int(self._cfg("assembly_low_watermark_tokens") or 0) or int(high * float(self._cfg("assembly_low_watermark_ratio")))
         hard = int(self._cfg("assembly_hard_max_tokens") or 0) or int(window * float(self._cfg("assembly_hard_max_ratio")))
@@ -200,17 +203,21 @@ class SawtoothAssembler:
         elif cold and savings_ok:
             return self._rebuild("idle", host_messages, keys, system_prompt, request_prefix, head_hash,
                                  current_user_message, marks, now)
+        out = self._render(snap, tail, tail_keys, set(sent), request_prefix)
+        effective = self.calibrated(self._estimate_out(snap, out, tail_keys))
+        if effective >= marks["high"]:
+            # An oversized newest message (bigger than a whole cycle's growth
+            # gap) is cut down instead of forcing a rebuild — keeps the cache.
+            truncated = self._truncate_last(snap, out, tail, tail_keys, set(sent), marks)
+            if truncated is not None:
+                out = truncated
+                effective = self.calibrated(self._estimate_out(snap, out, tail_keys))
         if effective >= marks["high"] and int(prog.get("calls", 0)) >= int(self._cfg("assembly_min_steps_between_rebuilds") or 0):
             return self._rebuild("watermark", host_messages, keys, system_prompt, request_prefix, head_hash,
                                  current_user_message, marks, now)
-
-        out = self._render(snap, tail, tail_keys, set(sent), request_prefix)
-        if self.calibrated(self._estimate_out(snap, out, tail_keys)) > marks["hard"]:
-            truncated = self._truncate_last(snap, out, tail, tail_keys, set(sent), marks)
-            if truncated is None:
-                return self._rebuild("overflow", host_messages, keys, system_prompt, request_prefix, head_hash,
-                                     current_user_message, marks, now)
-            out = truncated
+        if effective > marks["hard"]:
+            return self._rebuild("overflow", host_messages, keys, system_prompt, request_prefix, head_hash,
+                                 current_user_message, marks, now)
         prog.update({"sent_keys": tail_keys, "last_call_at": now, "calls": int(prog.get("calls", 0)) + 1,
                      "calibration": self.calibration})
         self.engine.store.update_assembly_progress(self._session(), self.cycle["cycle_id"], prog)
@@ -275,22 +282,35 @@ class SawtoothAssembler:
             prog["last_step"] = step
         return "\n".join(lines)
 
-    def _truncate_last(self, snap, out, tail, tail_keys, already_sent, marks):
-        """Emergency: shrink only the newest host message (never the frozen prefix)."""
-        if not tail or tail_keys[-1] in already_sent or tail_keys[-1] in self.overrides:
-            return None
-        last = tail[-1]
-        content = last.get("content")
+    def _oversized(self, key: str, message: Dict[str, Any], marks: Dict[str, int]) -> bool:
+        return self.calibrated(self.tokens(key, message)) > marks["high"] - marks["low"]
+
+    def _shrunk(self, message: Dict[str, Any], room_tokens: int) -> Optional[Dict[str, Any]]:
+        content = message.get("content")
         if not isinstance(content, str):
             return None
-        budget = marks["hard"] - (self.calibrated(self._estimate_out(snap, out, tail_keys))
-                                  - self.calibrated(self.tokens(tail_keys[-1], last)))
-        keep_chars = max(0, int(budget / max(self.calibration, 0.1)) * 3)
-        if keep_chars < 200:
+        keep_chars = int(room_tokens / max(self.calibration if self._cfg("assembly_token_calibration") else 1.0, 0.1)) * 3
+        if keep_chars < 200 or keep_chars >= len(content):
             return None
         note = (f"\n\n[WEFTCTX: сообщение обрезано до ~{keep_chars} символов из {len(content)}, "
                 f"чтобы поместиться в окно; полный текст есть в памяти — fetch_event / context_search]")
-        shrunk = dict(last, content=content[:keep_chars] + note)
+        return dict(message, content=content[:keep_chars] + note)
+
+    def _truncate_last(self, snap, out, tail, tail_keys, already_sent, marks):
+        """Shrink only the newest host message (never the frozen prefix), and only when that
+        message alone exceeds a whole cycle's growth gap H - L. Target: stay below H."""
+        if not tail or tail_keys[-1] in already_sent or tail_keys[-1] in self.overrides:
+            return None
+        last = tail[-1]
+        if not self._oversized(tail_keys[-1], last, marks):
+            return None
+        others = self.calibrated(self._estimate_out(snap, out, tail_keys)) - self.calibrated(self.tokens(tail_keys[-1], last))
+        room = marks["high"] - others - 64
+        shrunk = self._shrunk(last, room)
+        if shrunk is None:
+            return None
+        content = last["content"]
+        keep_chars = len(shrunk["content"])
         self._store_override(tail_keys[-1], "truncated", shrunk)
         self._trace_event("overflow_truncate", {"chars_before": len(content), "chars_after": keep_chars})
         return out[:-1] + [shrunk]
@@ -310,9 +330,19 @@ class SawtoothAssembler:
         low = int(marks["low"] / calib)        # budget in our token units
         high = int(marks["high"] / calib)
 
-        start = self._seed_start(host_messages, keys, int(self._cfg("assembly_seed_max_ratio") * low))
+        host_messages = list(host_messages)
+        tok_keys = list(keys)  # token-cache keys (a truncated message is counted as such)
+        pending_truncation = None
+        if host_messages and self._oversized(keys[-1], host_messages[-1], marks):
+            shrunk = self._shrunk(host_messages[-1], (marks["high"] - marks["low"]) // 2)
+            if shrunk is not None:
+                host_messages[-1] = shrunk
+                pending_truncation = (keys[-1], shrunk)
+                self._tokens.pop("ovr:" + keys[-1], None)
+                tok_keys[-1] = "ovr:" + keys[-1]
+        start = self._seed_start(host_messages, tok_keys, int(self._cfg("assembly_seed_max_ratio") * low))
         seed, seed_keys = host_messages[start:], keys[start:]
-        t_tokens = sum(self.tokens(k, m) for k, m in zip(seed_keys, seed))
+        t_tokens = sum(self.tokens(k, m) for k, m in zip(tok_keys[start:], seed))
 
         r_min = int(high * float(self._cfg("assembly_retrieved_min_ratio")))
         r_max = int(high * float(self._cfg("assembly_retrieved_max_ratio")))
@@ -320,6 +350,12 @@ class SawtoothAssembler:
         p1, loss = self._memory_block(seed, current_user_message, r_budget, now)
         p1_tokens = engine.prompt_builder.count_message_tokens(p1) if p1 else 0
 
+        total = self.calibrated(s_tokens + p1_tokens + t_tokens)
+        if total > marks["hard"]:
+            # Mandatory content (system + newest turns) does not fit even after
+            # truncation: same explicit contract as legacy (adapter falls back).
+            from .prompt_builder import PromptBudgetExceeded
+            raise PromptBudgetExceeded(total, marks["hard"])
         cycle_id = (self.cycle["cycle_id"] + 1) if self.cycle else 0
         snapshot = {"p0": p0, "p1": p1, "anchor_key": seed_keys[0] if seed_keys else "",
                     "seed_keys": seed_keys, "head_hash": head_hash, "base_tokens": s_tokens + p1_tokens,
@@ -330,6 +366,8 @@ class SawtoothAssembler:
         self.cycle = {"session_id": sid, "cycle_id": cycle_id, "reason": reason,
                       "snapshot": snapshot, "progress": progress}
         self.overrides = {}
+        if pending_truncation is not None:
+            self._store_override(pending_truncation[0], "truncated", pending_truncation[1])
         out = [p0] + list(request_prefix) + ([p1] if p1 else []) + list(seed)
         self.last_sent_estimate = snapshot["base_tokens"] + t_tokens
         elapsed = time.perf_counter() - started
