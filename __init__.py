@@ -16,7 +16,7 @@ import sys
 _CORE_MODULES = (
     "classifier", "composition", "compressor", "config", "config_docs", "enrichment",
     "graph", "index", "migrations", "observability", "parser", "prompt_builder",
-    "router", "segmenter", "store", "tools",
+    "router", "sawtooth", "segmenter", "store", "tools",
 )
 
 

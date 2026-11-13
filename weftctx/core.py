@@ -65,6 +65,7 @@ from . import router
 from . import prompt_builder
 from . import observability
 from . import composition
+from . import sawtooth
 from . import config as config_module
 from . import store
 from . import tools
@@ -220,6 +221,7 @@ class WeftCore:
         self._budget_tokens = self._calculate_budget()
         # Hermes LLM params, populated by update_model() — used as enricher fallback.
         self._hermes_llm: Dict[str, str] = {}
+        self.sawtooth = sawtooth.SawtoothAssembler(self)
         self.enricher = enrichment.LLMEnricher(self.config, hermes_llm=self._hermes_llm,
                                                host_llm_resolver=self._host_llm_call)
         # Memory-tool consecutive-call counter — drives [CHECKPOINT] injection.
@@ -911,6 +913,8 @@ class WeftCore:
             f"observed_overhead={self._observed_prompt_overhead}"
         )
         self._record_cache_metrics(usage)
+        if str(getattr(self, "_last_call_mode", "") or "").startswith("sawtooth"):
+            self.sawtooth.record_usage(self.last_prompt_tokens)
 
     def _record_cache_metrics(self, usage: Optional[Dict[str, Any]]) -> None:
         """Log provider cache usage for this call to agent.log and trace.jsonl."""
@@ -1587,11 +1591,31 @@ class WeftCore:
         # Persist only conversation history; request-only prefill and hook
         # additions must still survive prompt assembly.
         request_prefix = []
+        conversation_ref = [m for m in messages if (m or {}).get("role") != "system"]
         if request_tail is not None:
             history_length = sum(m.get("role") != "system" for m in messages)
             prefix_length = max(0, len(request_tail) - history_length)
             request_prefix = request_tail[:prefix_length]
             messages = request_tail[prefix_length:] if prefix_length else request_tail
+
+        if self.config.get("assembly_mode") == "sawtooth":
+            if self._resume_context_fill_pending:
+                self.sawtooth.mark_resume()
+                self._resume_context_fill_pending = False
+            self._maybe_enrich(segment_changed_this_turn)
+            current = ""
+            for msg in reversed(messages):
+                if msg.get("role") == "user" and isinstance(msg.get("content"), str) and msg["content"].strip():
+                    current = msg["content"].strip()
+                    break
+            selected = self.sawtooth.select(
+                host_messages=messages, conversation=conversation_ref, request_prefix=request_prefix,
+                system_prompt=system_prompt_override, current_user_message=current)
+            if selected is None:
+                return request_tail if request_tail is not None else messages
+            if selected is not False:
+                return selected
+            # False: sawtooth config invalid (logged) — fall back to legacy assembly.
 
         # ---
         # 1.5. Pass-through guard: if the incoming buffer is below the budget,
@@ -2314,6 +2338,7 @@ class WeftCore:
         self._last_native_turn_uid = None
         logger.info(f"on_session_reset: clearing in-memory binding (was session_id={previous!r})")
         self.session_id = None
+        self.sawtooth.reset()
         self.current_segment_id = "seg_unbound"
         self._processed_msg_count = 0
         self._pending_session_id = None

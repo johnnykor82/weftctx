@@ -1,0 +1,458 @@
+"""Sawtooth (cache-first) context assembly — ТЗ §4.
+
+The prompt is P0 system + P1 memory block + P2 host messages from an anchor,
+verbatim, with a turn header on each new user message. P0/P1 and the anchor
+are frozen at a rebuild; between rebuilds every call re-sends the previous
+prompt byte-for-byte and appends the new host messages, so a provider prefix
+cache serves almost all of it. A rebuild happens only when the prompt reaches
+the high watermark H (shrinking to L), after a cache-cold pause or resume,
+when the host rewrote history already sent, or on an overflow.
+
+State is per (session, cycle) in plugin.db (assembly_state + message_overrides)
+so a host restart continues the cycle instead of rebuilding.
+"""
+from __future__ import annotations
+
+import datetime as _dt
+import hashlib
+import json
+import logging
+import time
+from collections import OrderedDict
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from . import composition
+
+logger = logging.getLogger(__name__)
+
+SAWTOOTH_HINT = """[MEMORY ACCESS]
+Твой контекст собирается из долговременной памяти динамически: в нём есть
+системные инструкции, блок [WEFTCTX MEMORY] (найденное по теме, состояние
+задачи, цели) и свежая часть диалога. Более старые сообщения этой и других
+сессий в контексте может не быть, но они сохранены. Если чего-то не хватает —
+не переспрашивай и не повторяй работу, а достань это инструментами памяти:
+context_search(query, segment='all', session='all'), expand_context,
+fetch_event(id), list_segments, get_goal_history, get_execution_state,
+recall_recent(turns). Блоки [WEFTCTX MEMORY] и строки [WEFTCTX TURN …] — это
+служебная память, а не реплики пользователя. Самое свежее состояние задачи —
+в последней строке [WEFTCTX TURN …]."""
+
+MEMORY_HEADER = ("[WEFTCTX MEMORY] Снимок памяти на момент сборки контекста — "
+                 "не реплика пользователя. Более свежие изменения — в строках [WEFTCTX TURN …].")
+
+
+def message_key(message: Dict[str, Any], uid: Optional[str]) -> str:
+    """Identity of a host message: host uid (if any) + hash of the bytes sent."""
+    digest = hashlib.sha256(composition.canonical_message(message).encode("utf-8")).hexdigest()[:20]
+    return f"{uid or ''}:{digest}"
+
+
+def _with_header(message: Dict[str, Any], header: str) -> Dict[str, Any]:
+    out = dict(message)
+    content = message.get("content")
+    if isinstance(content, list):
+        out["content"] = [{"type": "text", "text": header}] + list(content)
+    else:
+        out["content"] = f"{header}\n\n{content or ''}"
+    return out
+
+
+class SawtoothAssembler:
+    """Owns the sawtooth state of one engine; the engine supplies memory and retrieval."""
+
+    def __init__(self, engine: Any, clock: Callable[[], float] = time.time):
+        self.engine = engine
+        self.clock = clock
+        self.cycle: Optional[Dict[str, Any]] = None
+        self.overrides: Dict[str, Dict[str, Any]] = {}
+        self.calibration = 1.0          # provider prompt_tokens / our estimate (EMA)
+        self.last_sent_estimate = 0
+        self._resume_pending = False
+        self._tokens: "OrderedDict[str, int]" = OrderedDict()
+        self._invalid_logged = False
+
+    # --- config & budget ----------------------------------------------------
+
+    def _cfg(self, key: str) -> Any:
+        return self.engine.config.get(key)
+
+    def watermarks(self) -> Optional[Dict[str, int]]:
+        """H, L, hard max in tokens, or None (logged once) when the config is invalid."""
+        window = int(self._cfg("assembly_context_window_tokens") or 0) or int(self.engine.context_length or 0)
+        high = int(self._cfg("assembly_high_watermark_tokens") or 0) or int(self.engine._budget_tokens or 0)
+        low = int(self._cfg("assembly_low_watermark_tokens") or 0) or int(high * float(self._cfg("assembly_low_watermark_ratio")))
+        hard = int(self._cfg("assembly_hard_max_tokens") or 0) or int(window * float(self._cfg("assembly_hard_max_ratio")))
+        ok = window > 0 and 0 < low < high <= hard <= window
+        if not ok:
+            if not self._invalid_logged:
+                logger.error("WeftCtx sawtooth disabled for this session: need 0 < L < H <= hard_max <= window, "
+                             "got L=%d H=%d hard_max=%d window=%d — check assembly.* in config.yaml", low, high, hard, window)
+                self._invalid_logged = True
+            return None
+        return {"window": window, "high": high, "low": low, "hard": hard}
+
+    def tokens(self, key: str, message: Dict[str, Any]) -> int:
+        cached = self._tokens.get(key)
+        if cached is None:
+            cached = self.engine.prompt_builder.count_message_tokens(message)
+            self._tokens[key] = cached
+            if len(self._tokens) > 50_000:
+                self._tokens.popitem(last=False)
+        return cached
+
+    def calibrated(self, estimate: int) -> int:
+        if not self._cfg("assembly_token_calibration"):
+            return estimate
+        return int(estimate * self.calibration)
+
+    def record_usage(self, prompt_tokens: int) -> None:
+        if prompt_tokens and self.last_sent_estimate:
+            ratio = prompt_tokens / self.last_sent_estimate
+            if 0.3 < ratio < 3.0:
+                self.calibration = 0.7 * self.calibration + 0.3 * ratio if self.calibration != 1.0 else ratio
+                if self.cycle is not None:
+                    self.cycle["progress"]["calibration"] = self.calibration
+
+    def mark_resume(self) -> None:
+        self._resume_pending = True
+
+    # --- state ----------------------------------------------------------------
+
+    def _session(self) -> Optional[str]:
+        return self.engine.session_id
+
+    def _ensure_loaded(self) -> None:
+        sid = self._session()
+        if self.cycle is not None and self.cycle.get("session_id") == sid:
+            return
+        self.cycle, self.overrides = None, {}
+        if not sid:
+            return
+        row = self.engine.store.load_latest_assembly_cycle(sid)
+        if row is not None:
+            row["session_id"] = sid
+            self.cycle = row
+            self.overrides = self.engine.store.load_message_overrides(sid, row["cycle_id"])
+            self.calibration = float(row["progress"].get("calibration") or self.calibration)
+
+    def reset(self) -> None:
+        self.cycle, self.overrides = None, {}
+
+    # --- main entry -----------------------------------------------------------
+
+    def select(self, *, host_messages: List[Dict[str, Any]], conversation: List[Dict[str, Any]],
+               request_prefix: List[Dict[str, Any]], system_prompt: Optional[str],
+               current_user_message: str) -> Optional[List[Dict[str, Any]]]:
+        """Messages to send, or None to send the host request unchanged (pass-through)."""
+        marks = self.watermarks()
+        if marks is None:
+            return False  # caller falls back to legacy assembly
+        self._ensure_loaded()
+        now = self.clock()
+        uids = ([m.get("message_uid") for m in conversation]
+                if len(conversation) == len(host_messages) else [None] * len(host_messages))
+        keys = [message_key(m, u if isinstance(u, str) else None) for m, u in zip(host_messages, uids)]
+        system_msg = {"role": "system", "content": system_prompt} if system_prompt is not None else None
+        head_hash = composition._sha(json.dumps([system_msg, request_prefix], ensure_ascii=False, sort_keys=True))
+
+        if self.cycle is None:
+            estimate = sum(self.tokens(k, m) for k, m in zip(keys, host_messages))
+            estimate += self.tokens("system:" + head_hash, {"role": "system", "content": system_prompt or ""})
+            estimate += sum(self.tokens("prefix:" + composition._sha(composition.canonical_message(m)), m)
+                            for m in request_prefix)
+            effective = self.calibrated(estimate)
+            if effective < marks["high"]:
+                self.last_sent_estimate = estimate
+                self._trace("pass", None, effective, marks)
+                return None
+            return self._rebuild("watermark", host_messages, keys, system_prompt, request_prefix,
+                                 head_hash, current_user_message, marks, now)
+
+        snap, prog = self.cycle["snapshot"], self.cycle["progress"]
+        if snap.get("head_hash") != head_hash:
+            return self._rebuild("host_drift", host_messages, keys, system_prompt, request_prefix, head_hash,
+                                 current_user_message, marks, now, detail={"what": "system_or_prefix_changed"})
+        anchor, sent = snap["anchor_key"], prog["sent_keys"]
+        # Identical messages without host uids share a key: pick the anchor
+        # occurrence from which the already-sent sequence continues.
+        positions = [i for i, k in enumerate(keys) if k == anchor]
+        start = next((p for p in positions if keys[p:p + len(sent)] == sent),
+                     positions[0] if positions else -1)
+        if start < 0 or keys[start:start + len(sent)] != sent:
+            first_diff = next((i for i, (a, b) in enumerate(zip(keys[max(start, 0):], sent)) if a != b), None)
+            return self._rebuild("host_drift", host_messages, keys, system_prompt, request_prefix, head_hash,
+                                 current_user_message, marks, now,
+                                 detail={"anchor_found": start >= 0, "first_diff_offset": first_diff})
+
+        tail, tail_keys = host_messages[start:], keys[start:]
+        estimate = snap["base_tokens"] + sum(self.tokens(k, m) for k, m in zip(tail_keys, tail))
+        effective = self.calibrated(estimate)
+        savings_ok = effective > marks["low"] + int(marks["high"] * float(self._cfg("assembly_idle_min_savings_ratio")))
+        cold_after = int(self._cfg("assembly_cache_cold_after_seconds") or 0)
+        cold = cold_after > 0 and now - float(prog.get("last_call_at") or now) > cold_after
+
+        if self._resume_pending:
+            self._resume_pending = False
+            policy = self._cfg("assembly_resume_rebuild")
+            if policy == "always" or (policy == "cold_cache_only" and cold and savings_ok):
+                return self._rebuild("resume" if policy == "always" else "resume_cold", host_messages, keys,
+                                     system_prompt, request_prefix, head_hash, current_user_message, marks, now)
+        elif cold and savings_ok:
+            return self._rebuild("idle", host_messages, keys, system_prompt, request_prefix, head_hash,
+                                 current_user_message, marks, now)
+        if effective >= marks["high"] and int(prog.get("calls", 0)) >= int(self._cfg("assembly_min_steps_between_rebuilds") or 0):
+            return self._rebuild("watermark", host_messages, keys, system_prompt, request_prefix, head_hash,
+                                 current_user_message, marks, now)
+
+        out = self._render(snap, tail, tail_keys, set(sent), request_prefix)
+        if self.calibrated(self._estimate_out(snap, out, tail_keys)) > marks["hard"]:
+            truncated = self._truncate_last(snap, out, tail, tail_keys, set(sent), marks)
+            if truncated is None:
+                return self._rebuild("overflow", host_messages, keys, system_prompt, request_prefix, head_hash,
+                                     current_user_message, marks, now)
+            out = truncated
+        prog.update({"sent_keys": tail_keys, "last_call_at": now, "calls": int(prog.get("calls", 0)) + 1,
+                     "calibration": self.calibration})
+        self.engine.store.update_assembly_progress(self._session(), self.cycle["cycle_id"], prog)
+        self.last_sent_estimate = self._estimate_out(snap, out, tail_keys)
+        self._trace("reuse", None, self.calibrated(self.last_sent_estimate), marks)
+        return out
+
+    # --- rendering --------------------------------------------------------------
+
+    def _render(self, snap: Dict[str, Any], tail: List[Dict[str, Any]], tail_keys: List[str],
+                already_sent: set, request_prefix: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        out = [snap["p0"]] + list(request_prefix)
+        if snap.get("p1"):
+            out.append(snap["p1"])
+        seed_keys = set(snap.get("seed_keys") or [])
+        for key, msg in zip(tail_keys, tail):
+            override = self.overrides.get(key)
+            if override is not None:
+                out.append(override)
+                continue
+            if (msg.get("role") == "user" and key not in already_sent and key not in seed_keys
+                    and self._cfg("layout_turn_header_enabled")):
+                rendered = _with_header(msg, self._turn_header())
+                self._store_override(key, "turn_header", rendered)
+                out.append(rendered)
+                continue
+            out.append(msg)
+        return out
+
+    def _estimate_out(self, snap: Dict[str, Any], out: List[Dict[str, Any]], tail_keys: List[str]) -> int:
+        tail_part = out[len(out) - len(tail_keys):] if tail_keys else []
+        total = snap["base_tokens"]
+        for key, msg in zip(tail_keys, tail_part):
+            total += self.tokens(key if key not in self.overrides else "ovr:" + key, msg)
+        return total
+
+    def _store_override(self, key: str, kind: str, message: Dict[str, Any]) -> None:
+        self.overrides[key] = message
+        try:
+            self.engine.store.save_message_override(self._session(), self.cycle["cycle_id"], key, kind, message)
+        except Exception as e:
+            logger.warning(f"sawtooth: could not persist {kind} override: {e}")
+
+    def _turn_header(self) -> str:
+        state = self.engine._current_state or {}
+        segment = str(self.engine.current_segment_id or "")
+        segment = segment.rsplit("_", 1)[-1] if segment.startswith("seg_") else segment
+        parts = [f"ход {state.get('turn_count', 0)}", f"тема (сегмент) {segment}"]
+        if self._cfg("layout_memory_stats") == "header":
+            try:
+                parts.append(f"событий в памяти {self.engine.store.count_events(self._session())}")
+            except Exception:
+                pass
+        prog = self.cycle["progress"]
+        goal, step = (state.get("goal") or "").strip(), (state.get("current_step") or "").strip()
+        lines = ["[WEFTCTX TURN " + " · ".join(parts) + "]"]
+        if goal and goal != prog.get("last_goal"):
+            lines.append(f"Цель (обновлено, перекрывает предыдущее): {goal[:300]}")
+            prog["last_goal"] = goal
+        if step and step != prog.get("last_step"):
+            lines.append(f"Текущий шаг: {step[:300]}")
+            prog["last_step"] = step
+        return "\n".join(lines)
+
+    def _truncate_last(self, snap, out, tail, tail_keys, already_sent, marks):
+        """Emergency: shrink only the newest host message (never the frozen prefix)."""
+        if not tail or tail_keys[-1] in already_sent or tail_keys[-1] in self.overrides:
+            return None
+        last = tail[-1]
+        content = last.get("content")
+        if not isinstance(content, str):
+            return None
+        budget = marks["hard"] - (self.calibrated(self._estimate_out(snap, out, tail_keys))
+                                  - self.calibrated(self.tokens(tail_keys[-1], last)))
+        keep_chars = max(0, int(budget / max(self.calibration, 0.1)) * 3)
+        if keep_chars < 200:
+            return None
+        note = (f"\n\n[WEFTCTX: сообщение обрезано до ~{keep_chars} символов из {len(content)}, "
+                f"чтобы поместиться в окно; полный текст есть в памяти — fetch_event / context_search]")
+        shrunk = dict(last, content=content[:keep_chars] + note)
+        self._store_override(tail_keys[-1], "truncated", shrunk)
+        self._trace_event("overflow_truncate", {"chars_before": len(content), "chars_after": keep_chars})
+        return out[:-1] + [shrunk]
+
+    # --- rebuild ----------------------------------------------------------------
+
+    def _rebuild(self, reason, host_messages, keys, system_prompt, request_prefix, head_hash,
+                 current_user_message, marks, now, detail=None):
+        started = time.perf_counter()
+        engine = self.engine
+        p0 = {"role": "system", "content": "\n\n".join(
+            part for part in (system_prompt, SAWTOOTH_HINT if self._cfg("memory_access_hint_enabled") else None)
+            if part)}
+        s_tokens = engine.prompt_builder.count_message_tokens(p0) + sum(
+            engine.prompt_builder.count_message_tokens(m) for m in request_prefix)
+        calib = self.calibration if self._cfg("assembly_token_calibration") else 1.0
+        low = int(marks["low"] / calib)        # budget in our token units
+        high = int(marks["high"] / calib)
+
+        start = self._seed_start(host_messages, keys, int(self._cfg("assembly_seed_max_ratio") * low))
+        seed, seed_keys = host_messages[start:], keys[start:]
+        t_tokens = sum(self.tokens(k, m) for k, m in zip(seed_keys, seed))
+
+        r_min = int(high * float(self._cfg("assembly_retrieved_min_ratio")))
+        r_max = int(high * float(self._cfg("assembly_retrieved_max_ratio")))
+        r_budget = max(r_min, min(low - s_tokens - t_tokens, r_max))
+        p1, loss = self._memory_block(seed, current_user_message, r_budget, now)
+        p1_tokens = engine.prompt_builder.count_message_tokens(p1) if p1 else 0
+
+        cycle_id = (self.cycle["cycle_id"] + 1) if self.cycle else 0
+        snapshot = {"p0": p0, "p1": p1, "anchor_key": seed_keys[0] if seed_keys else "",
+                    "seed_keys": seed_keys, "head_hash": head_hash, "base_tokens": s_tokens + p1_tokens,
+                    "marks": marks, "reason": reason, "snapshot_time": now}
+        progress = {"sent_keys": seed_keys, "last_call_at": now, "calls": 0, "calibration": self.calibration}
+        sid = self._session()
+        engine.store.save_assembly_cycle(sid, cycle_id, reason, snapshot, progress)
+        self.cycle = {"session_id": sid, "cycle_id": cycle_id, "reason": reason,
+                      "snapshot": snapshot, "progress": progress}
+        self.overrides = {}
+        out = [p0] + list(request_prefix) + ([p1] if p1 else []) + list(seed)
+        self.last_sent_estimate = snapshot["base_tokens"] + t_tokens
+        elapsed = time.perf_counter() - started
+        logger.info("WeftCtx rebuild #%d (%s): seed=%d msgs/%d tok, memory=%d tok, base=%d, %.2fs",
+                    cycle_id, reason, len(seed), t_tokens, p1_tokens, snapshot["base_tokens"], elapsed)
+        self._trace("rebuild", reason, self.calibrated(self.last_sent_estimate), marks,
+                    extra={"detail": detail, "seed_messages": len(seed), "seed_tokens": t_tokens,
+                           "memory_tokens": p1_tokens, "rebuild_seconds": round(elapsed, 3),
+                           "loss_probe": loss})
+        return out
+
+    def _seed_start(self, messages: List[Dict[str, Any]], keys: List[str], seed_max: int) -> int:
+        """Index the verbatim tail starts at: the last N user turns always, then older whole
+        groups while they fit seed_max; never starts on a tool result."""
+        floor_turns = int(self._cfg("assembly_seed_floor_turns") or 0)
+        start, users, tokens = len(messages), 0, 0
+        i = len(messages) - 1
+        while i >= 0:
+            j = i
+            while j > 0 and messages[j].get("role") == "tool":
+                j -= 1  # keep the assistant call with its results
+            group_tokens = sum(self.tokens(keys[k], messages[k]) for k in range(j, i + 1))
+            is_user = messages[j].get("role") == "user"
+            within_floor = users < floor_turns or start == len(messages)
+            if not within_floor and tokens + group_tokens > seed_max:
+                break
+            start, tokens = j, tokens + group_tokens
+            if is_user:
+                users += 1
+            i = j - 1
+        return start
+
+    def _memory_block(self, seed, current_user_message, budget, now) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
+        engine = self.engine
+        parts = [MEMORY_HEADER]
+        state = {k: v for k, v in (engine._current_state or {}).items() if not str(k).startswith("_")}
+        parts.append("[EXECUTION STATE]\n" + json.dumps(state, ensure_ascii=False, sort_keys=True))
+        trail = engine._build_goal_trail()
+        goals = [(g.get("goal") or "").strip() for g in trail if (g.get("goal") or "").strip()]
+        if goals:
+            with_ts = self._cfg("layout_goal_trail_with_timestamps")
+            lines = ["[GOAL TRAIL] (последние цели сессии, последняя — актуальная)"]
+            for g in trail:
+                goal = (g.get("goal") or "").strip()
+                if goal:
+                    ts = ((g.get("timestamp") or "")[:16].replace("T", " ") + " — ") if with_ts else ""
+                    lines.append(f"  • {ts}{goal}")
+            parts.append("\n".join(lines))
+        if self._cfg("layout_memory_stats") == "rebuild_snapshot":
+            try:
+                parts.append(f"[MEMORY STATS] На момент сборки в памяти сессии "
+                             f"{engine.store.count_events(self._session())} событий.")
+            except Exception:
+                pass
+        cross = engine._cross_session_candidates or []
+        if cross:
+            engine._cross_session_candidates = []
+            lines = ["[CROSS-SESSION CANDIDATES] Похожие прошлые сессии — посмотри через "
+                     "context_search(query, session='all'), если релевантно:"]
+            for c in cross[:5]:
+                lines.append(f"  • session={c.get('session_id') or '?'} event={c.get('event_id') or ''} :: "
+                             f"{(c.get('snippet') or c.get('content') or '')[:160]}")
+            parts.append("\n".join(lines))
+
+        loss: Dict[str, Any] = {"pool": 0, "lost": 0, "items": []}
+        if current_user_message and budget > 0:
+            ref = _dt.datetime.fromtimestamp(now, _dt.timezone.utc)
+            engine.context_router.reference_time = ref
+            try:
+                _result, candidates, _protected = engine._gather_retrieval(current_user_message)
+            finally:
+                engine.context_router.reference_time = None
+            seed_events = engine._tail_event_keys(seed)
+            pool = [c for c in candidates if (c.type, c.content or "") not in seed_events]
+            pool.sort(key=lambda c: (-c.score, c.event_id))
+            chunks, used, lost = [], 0, []
+            min_partial = int(engine.config.get("retrieved_min_partial_tokens") or 0)
+            tok = engine.prompt_builder.tokenizer
+            for cand in pool:
+                header = f"[{cand.type} id={cand.event_id}] "
+                text = header + (cand.content or "")
+                cost = tok(text)
+                if used + cost <= budget:
+                    chunks.append(text)
+                    used += cost
+                    continue
+                room = budget - used
+                if room >= min_partial:
+                    sliced = (cand.content or "")[: room * 3]
+                    while sliced and tok(header + sliced) > room:
+                        sliced = sliced[: int(len(sliced) * 0.9)]
+                    if sliced:
+                        chunks.append(header + sliced)
+                        used += tok(header + sliced)
+                        continue
+                lost.append({"event_id": cand.event_id, "reason": "retrieved_budget"})
+            if chunks:
+                parts.append("[RETRIEVED CONTEXT]\n" + "\n".join(chunks))
+            loss = {"pool": len(pool), "lost": len(lost), "items": lost[:50]}
+        return {"role": "user", "content": "\n\n".join(parts)}, loss
+
+    # --- trace ------------------------------------------------------------------
+
+    def _trace(self, mode: str, reason: Optional[str], effective: int, marks: Dict[str, int],
+               extra: Optional[Dict[str, Any]] = None) -> None:
+        self.engine._last_call_mode = "sawtooth_" + mode
+        try:
+            self.engine.observability.log_record("call", {
+                "session_id": self._session(),
+                "call_mode": "sawtooth_" + mode,
+                "cycle_id": self.cycle["cycle_id"] if self.cycle else None,
+                "reason": reason,
+                "effective_tokens": effective,
+                "high": marks["high"], "low": marks["low"], "hard": marks["hard"],
+                "calibration": round(self.calibration, 4),
+                "calls_in_cycle": self.cycle["progress"].get("calls") if self.cycle else None,
+                **(extra or {}),
+            })
+        except Exception as e:
+            logger.error(f"sawtooth trace failed: {e}")
+
+    def _trace_event(self, kind: str, payload: Dict[str, Any]) -> None:
+        try:
+            self.engine.observability.log_record(kind, {"session_id": self._session(), **payload})
+        except Exception:
+            pass
