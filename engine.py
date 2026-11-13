@@ -66,6 +66,7 @@ from . import index
 from . import router
 from . import prompt_builder
 from . import observability
+from . import composition
 from . import config as config_module
 from . import store
 from . import tools
@@ -169,6 +170,10 @@ class CustomRouterContextEngine(ContextEngine):
         self.last_prompt_tokens: int = 0
         self.last_completion_tokens: int = 0
         self.last_total_tokens: int = 0
+        # Ф0 observability: mode of the last select_context call ("pass" /
+        # "assembled") and the provider cache usage of the last API call.
+        self._last_call_mode: Optional[str] = None
+        self._last_cache_metrics: Optional[Dict[str, Any]] = None
         # H: resume context-fill flag. Set on RESUME paths in on_session_start
         # and in compress() drift detection. While True, the pass-through
         # guard refuses to short-circuit — the first turn after a process
@@ -783,6 +788,37 @@ class CustomRouterContextEngine(ContextEngine):
             protected_tail_ratio=self.config.get("protected_tail_ratio", None),
         )
 
+    def _compose(self, messages: List[Dict[str, Any]], *, exact: bool = True) -> Dict[str, Any]:
+        """Per-zone composition of an outgoing request; exact=False uses chars/4 (hot path)."""
+        if exact:
+            count, text = self.prompt_builder.count_message_tokens, self.prompt_builder.tokenizer
+        else:
+            def text(t: str) -> int:
+                return len(t or "") // 4
+
+            def count(m: Dict[str, Any]) -> int:
+                return len(composition.canonical_message(m)) // 4
+        result = composition.compose(messages, count, text)
+        result["token_method"] = "tokenizer" if exact else "chars/4"
+        return result
+
+    def _log_call_composition(self, mode: str, messages: List[Dict[str, Any]],
+                              effective_tokens: int) -> None:
+        """Trace record for calls that return without assembly (pass-through)."""
+        if not self.config.get("log_final_composition", True):
+            return
+        try:
+            self.observability.log_record("call", {
+                "session_id": self.session_id,
+                "segment_id": self.current_segment_id,
+                "call_mode": mode,
+                "effective_tokens": effective_tokens,
+                "budget_total": self._budget_tokens,
+                "final_composition": self._compose(messages, exact=False),
+            })
+        except Exception as e:
+            logger.error(f"Call composition logging failed: {e}")
+
     def update_from_response(self, usage: Dict[str, Any]) -> None:
         """Update tracked token usage from API response (called after every LLM call)."""
         self.last_prompt_tokens = usage.get("prompt_tokens", 0)
@@ -821,6 +857,33 @@ class CustomRouterContextEngine(ContextEngine):
             f"total={self.last_total_tokens}, budget={self._budget_tokens}, "
             f"observed_overhead={self._observed_prompt_overhead}"
         )
+        self._record_cache_metrics(usage)
+
+    def _record_cache_metrics(self, usage: Optional[Dict[str, Any]]) -> None:
+        """Log provider cache usage for this call to agent.log and trace.jsonl."""
+        if not self.config.get("log_cache_metrics", True):
+            return
+        try:
+            metrics = composition.extract_cache_metrics(usage)
+            self._last_cache_metrics = metrics
+            if metrics["available"]:
+                logger.info(
+                    "cache: prompt=%d read=%d write=%d uncached=%d hit=%.1f%%",
+                    metrics["prompt_tokens"], metrics["cache_read_tokens"],
+                    metrics["cache_write_tokens"], metrics["uncached_tokens"],
+                    100.0 * (metrics["hit_rate"] or 0.0),
+                )
+            else:
+                logger.info("cache: provider usage has no cache fields (prompt=%d)",
+                            metrics["prompt_tokens"])
+            self.observability.log_record("usage", {
+                "session_id": self.session_id,
+                "segment_id": self.current_segment_id,
+                "last_call_mode": getattr(self, "_last_call_mode", None),
+                "cache": metrics,
+            })
+        except Exception as e:
+            logger.error(f"Cache metrics logging failed: {e}")
 
     def _native_request_hook_name(self) -> Optional[str]:
         """Return the native request hook supported by this Hermes host."""
@@ -1547,7 +1610,14 @@ class CustomRouterContextEngine(ContextEngine):
                 f"effective={effective_tokens} < budget={self._budget_tokens} "
                 f"— returning original messages ({len(messages)}) without assembly."
             )
-            return request_tail if request_tail is not None else messages
+            passthrough = request_tail if request_tail is not None else messages
+            self._last_call_mode = "pass"
+            # The wrapper turns this into None, so the host sends its own
+            # request: system prompt + these messages. Trace that request.
+            host_request = ([{"role": "system", "content": system_prompt_override}]
+                            if system_prompt_override is not None else []) + list(passthrough)
+            self._log_call_composition("pass", host_request, effective_tokens)
+            return passthrough
         else:
             logger.info(
                 f"Assembly needed: content={content_tokens}, current={current_tokens}, "
@@ -1825,13 +1895,22 @@ class CustomRouterContextEngine(ContextEngine):
 
         # Observability logging
         try:
+            # Budget fields come from the messages actually returned (#12/#17);
+            # the pre-dedup/pre-trim pools are kept separately under budget_pool.
+            final_composition = self._compose(final_messages)
+            zones = final_composition["zones"]
             budget_info = {
                 "total": self._budget_tokens,
-                "system_prompt": self.prompt_builder.system_prompt_tokens,
-                "execution_state": self.prompt_builder.tokenizer(json.dumps(self._current_state, ensure_ascii=False)),
-                "protected_tail": sum(self.prompt_builder.tokenizer(str(m.get("content", ""))) for m in recent_messages_for_prompt),
-                "retrieved": sum(self.prompt_builder.tokenizer(str(c.content)) for c in router_result.candidates_selected),
+                "system_prompt": zones["system"],
+                "execution_state": final_composition["system_blocks"].get("execution_state", 0),
+                "protected_tail": zones["tail"] + zones["current"],
+                "retrieved": zones["memory"],
             }
+            budget_pool = {
+                "own_messages": sum(self.prompt_builder.tokenizer(str(m.get("content", ""))) for m in recent_messages_for_prompt),
+                "retrieved_candidates": sum(self.prompt_builder.tokenizer(str(c.content)) for c in router_result.candidates_selected),
+            }
+            self._last_call_mode = "assembled"
             self.observability.log_turn(
                 session_id=self.session_id,
                 segment_id=self.current_segment_id,
@@ -1850,6 +1929,11 @@ class CustomRouterContextEngine(ContextEngine):
                     },
                 } for c in deduped_candidates[:5]],
                 mode=getattr(router_result, "mode", "general"),
+                extra={
+                    "call_mode": "assembled",
+                    "final_composition": final_composition,
+                    "budget_pool": budget_pool,
+                },
             )
         except Exception as e:
             logger.error(f"Observability logging failed: {e}")

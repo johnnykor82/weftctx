@@ -2,7 +2,7 @@ import json
 import logging
 import os
 from dataclasses import asdict, is_dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional
 
 logger = logging.getLogger(__name__)
@@ -11,6 +11,11 @@ PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 TRACE_LOG_PATH = os.path.join(PLUGIN_DIR, "trace.jsonl")
 MAX_TRACE_MB = 10
 MAX_ROTATIONS = 3
+
+def _utc_now() -> str:
+    """UTC ISO timestamp with a trailing Z (same format as the old utcnow() output)."""
+    return datetime.now(timezone.utc).replace(tzinfo=None).isoformat() + "Z"
+
 
 class Observability:
     """Handles tracing and metrics for the context engine."""
@@ -33,7 +38,8 @@ class Observability:
                  budget: Dict, top_chunks: List[Dict],
                  fallback: Optional[str] = None, segmenter_signal: str = "none",
                  delta_extracted: List[Dict] = None,
-                 mode: str = "general"):
+                 mode: str = "general",
+                 extra: Optional[Dict[str, Any]] = None):
         """Writes a single JSON object to the trace log."""
 
         self.rotate_log_if_needed()
@@ -46,7 +52,7 @@ class Observability:
             "turn_id": self._generate_id(),
             "session_id": session_id,
             "segment_id": segment_id,
-            "timestamp": datetime.utcnow().isoformat() + "Z",
+            "timestamp": _utc_now(),
             "intent": intent,
             "mode": mode,
             "classifier_signals": signals,
@@ -57,7 +63,8 @@ class Observability:
             "top_chunks": top_chunks[:5], # Limit to top 5 for brevity
             "fallback_triggered": fallback,
             "segmenter_signal": segmenter_signal,
-            "delta_extracted": delta_extracted or []
+            "delta_extracted": delta_extracted or [],
+            **(extra or {}),
         }
 
         try:
@@ -97,6 +104,21 @@ class Observability:
             self.metrics["fallback_rate"],
             self.metrics["segmentation_count"],
         )
+
+    def log_record(self, kind: str, payload: Dict[str, Any]) -> None:
+        """Append a typed record (e.g. "usage", "call") to the trace log.
+
+        Records written by log_turn have no "kind" field; readers treat a
+        missing kind as "assembly" for backward compatibility.
+        """
+        self.rotate_log_if_needed()
+        record = {"kind": kind, "timestamp": _utc_now(), **payload}
+        try:
+            with open(self.trace_path, "a", encoding="utf-8") as f:
+                json.dump(record, f, ensure_ascii=False)
+                f.write("\n")
+        except Exception as e:
+            logger.error(f"Failed to write trace record: {e}")
 
     def _generate_id(self) -> str:
         import uuid

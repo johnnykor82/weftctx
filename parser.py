@@ -43,7 +43,10 @@ def parse_message_to_event(msg: Dict[str, Any], session_id: str, segment_id: str
                     "tool_name": tc.get("function", {}).get("name"),
                     "tool_input": json.loads(tc.get("function", {}).get("arguments", "{}")),
                     "tool_call_id": tc.get("id"),
-                    "token_estimate": token_estimate // max(len(tool_calls), 1)
+                    # Estimate from the stored call itself: the assistant
+                    # content is usually empty for tool calls (was 0 for ~36%
+                    # of tool_call events, #18).
+                    "token_estimate": len(json.dumps(tc.get("function", {}))) // 4,
                 })
         # Keep existing tool-call subindices stable for deterministic replay IDs.
         # Mixed assistant responses also carry independently useful text.

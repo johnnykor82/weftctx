@@ -157,6 +157,13 @@ DEFAULT_CONFIG = {
     "debug_mode": False,
     "trace_log_max_mb": 10,                  # Размер файла трассы до ротации (МБ)
     "trace_log_max_rotations": 3,            # Сколько ротированных файлов хранить
+    # RU: Писать в trace.jsonl и agent.log, сколько токенов провайдер отдал из кеша
+    #   на каждом вызове (запись kind="usage"). Выключение не влияет на сборку.
+    "log_cache_metrics": True,
+    # RU: Писать фактическую раскладку отправленного промпта по зонам
+    #   (system/memory/tail/current) и хеши зон (поле final_composition).
+    #   По хешам видно, какая часть промпта поменялась между вызовами.
+    "log_final_composition": True,
 
     # Memory navigation hints (Stage 8: agent-side memory tools).
     # RU: Подсказки агенту о наличии БД и графа. См. plan sunny-forging-haven.
