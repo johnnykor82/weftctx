@@ -311,7 +311,11 @@ class SawtoothAssembler:
     def _turn_recall(self, prompt: List[Dict[str, Any]], query: str, marks: Dict[str, int], now: float) -> str:
         """Fresh retrieval for a new user turn, written once into its turn header (append-only,
         so the cached prefix is untouched). Skips events already present in the prompt."""
-        budget = int(marks["high"] * float(self._cfg("layout_turn_recall_ratio") or 0))
+        ratio = float(self._cfg("layout_turn_recall_ratio") or 0)
+        # a floor in absolute tokens: chunk sizes do not shrink with the window, and a
+        # recall smaller than a few chunks is useless on small windows
+        budget = max(int(marks["high"] * ratio), int(self._cfg("layout_turn_recall_min_tokens") or 0)) if ratio > 0 else 0
+        budget = min(budget, max(0, marks["high"] - marks["low"]) // 2)
         if budget <= 0 or not query:
             return ""
         engine = self.engine

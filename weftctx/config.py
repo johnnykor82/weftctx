@@ -218,7 +218,8 @@ DEFAULT_CONFIG = {
     "assembly_retrieved_max_ratio": 0.25,        # доля H, максимум найденной памяти
     "assembly_token_calibration": True,          # подстраивать оценку токенов по факту провайдера
     "layout_turn_header_enabled": True,
-    "layout_turn_recall_ratio": 0.05,            # доля H на свежий поиск под каждое новое сообщение; 0 = выкл
+    "layout_turn_recall_ratio": 0.05,
+    "layout_turn_recall_min_tokens": 4000,       # нижняя граница свежего поиска в токенах            # доля H на свежий поиск под каждое новое сообщение; 0 = выкл
     "layout_memory_stats": "header",             # header | rebuild_snapshot | disabled
     "layout_goal_trail_with_timestamps": False,
     # Topic-aware rebuild (Ф4). Thresholds calibrated on real sessions, see weftctx/topic.py.
@@ -328,6 +329,7 @@ KEY_PATHS: Dict[str, str] = {
     "assembly_token_calibration": "assembly.token_calibration",
     "layout_turn_header_enabled": "layout.turn_header.enabled",
     "layout_turn_recall_ratio": "layout.turn_header.recall_ratio",
+    "layout_turn_recall_min_tokens": "layout.turn_header.recall_min_tokens",
     "layout_memory_stats": "layout.memory_stats",
     "layout_goal_trail_with_timestamps": "layout.goal_trail_with_timestamps",
     "topic_aware_seed": "topic.aware_seed",

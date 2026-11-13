@@ -130,11 +130,14 @@ def _request_view(history: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         {k: v for k, v in m.items() if k != "message_uid"} for m in history]
 
 
-def _shutdown(engine) -> None:
+def _shutdown(engine, wait: bool = True) -> None:
+    """Stop background work. wait=True lets queued embedding batches finish writing
+    first — copying the database while they still write gives a torn copy
+    ("database disk image is malformed") and silently missing embeddings."""
     for attr in ("_embed_executor", "_enrichment_executor"):
         ex = getattr(engine, attr, None)
         if ex is not None:
-            ex.shutdown(wait=False, cancel_futures=True)
+            ex.shutdown(wait=wait, cancel_futures=not wait)
 
 
 def make_engine(workdir: str, db_path: str, session: str, context_window: int,
