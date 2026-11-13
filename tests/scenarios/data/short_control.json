@@ -1,0 +1,120 @@
+{
+ "description": "Short session that fits entirely; control (rate must be 100%).",
+ "name": "short_control",
+ "questions": [
+  {
+   "ask": "Как называется репозиторий проекта?",
+   "depth": "early",
+   "evidence": [
+    "rails-parser-x1"
+   ],
+   "id": "repo",
+   "topic": "short"
+  },
+  {
+   "ask": "Как называется функция загрузки расписания?",
+   "depth": "middle",
+   "evidence": [
+    "fetch_timetable_m5"
+   ],
+   "id": "fn",
+   "topic": "short"
+  },
+  {
+   "ask": "Какой TTL кэша мы выбрали?",
+   "depth": "middle",
+   "evidence": [
+    "cache_ttl_sec=600"
+   ],
+   "id": "ttl",
+   "topic": "short"
+  },
+  {
+   "ask": "Какая станция по умолчанию?",
+   "depth": "recent",
+   "evidence": [
+    "2000100"
+   ],
+   "id": "last",
+   "topic": "short"
+  }
+ ],
+ "turns": [
+  {
+   "content": "Привет, я Олег, делаю пет-проект: парсер расписания электричек. Репозиторий называется rails-parser-x1.",
+   "role": "user"
+  },
+  {
+   "content": "Привет, Олег! Проект rails-parser-x1 — отлично, с чего начнём?",
+   "role": "assistant"
+  },
+  {
+   "content": "Нужна функция загрузки расписания.",
+   "role": "user"
+  },
+  {
+   "content": "Смотрю файл.",
+   "role": "assistant",
+   "tool_calls": [
+    {
+     "function": {
+      "arguments": "{\"path\": \"src/loader.py\"}",
+      "name": "read_file"
+     },
+     "id": "call_0001_63525b",
+     "type": "function"
+    }
+   ]
+  },
+  {
+   "content": "def load():\n    return []\n",
+   "name": "read_file",
+   "role": "tool",
+   "tool_call_id": "call_0001_63525b"
+  },
+  {
+   "content": "Сейчас load() возвращает пустой список. Добавим HTTP-загрузку.",
+   "role": "assistant"
+  },
+  {
+   "content": "Назови новую функцию fetch_timetable_m5.",
+   "role": "user"
+  },
+  {
+   "content": "Добавил `fetch_timetable_m5(station_id)` — возвращает список рейсов.",
+   "role": "assistant"
+  },
+  {
+   "content": "Какие кэш-настройки поставим?",
+   "role": "user"
+  },
+  {
+   "content": "Предлагаю TTL 600 секунд и локальный файловый кэш.",
+   "role": "assistant"
+  },
+  {
+   "content": "Согласен, фиксируем cache_ttl_sec=600.",
+   "role": "user"
+  },
+  {
+   "content": "Зафиксировано: cache_ttl_sec=600.",
+   "role": "assistant"
+  },
+  {
+   "content": "Логи показывают, что логгер иногда зависает, пока кэш занят. После рефакторинга webhook нужно прогнать тесты на парсер. (заметка #30082)",
+   "role": "user"
+  },
+  {
+   "content": "Тут важно не забыть про сессия, иначе webhook начнёт вести себя странно. После рефакторинга health-check нужно прогнать тесты на таймауты. (заметка #1683) Тут важно не забыть про кэш, иначе лимиты начнёт вести себя странно.",
+   "role": "assistant"
+  },
+  {
+   "content": "И последнее: станция по умолчанию — Тверь, код 2000100.",
+   "role": "user"
+  },
+  {
+   "content": "Сохранил: default_station=2000100 (Тверь).",
+   "role": "assistant"
+  }
+ ]
+}
