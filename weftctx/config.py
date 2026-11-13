@@ -221,6 +221,18 @@ DEFAULT_CONFIG = {
     "layout_turn_recall_ratio": 0.05,            # доля H на свежий поиск под каждое новое сообщение; 0 = выкл
     "layout_memory_stats": "header",             # header | rebuild_snapshot | disabled
     "layout_goal_trail_with_timestamps": False,
+    # Topic-aware rebuild (Ф4). Thresholds calibrated on real sessions, see weftctx/topic.py.
+    "topic_aware_seed": True,
+    "topic_window_messages": 3,
+    "topic_similarity_threshold": 0.3,
+    "topic_boundary_run": 3,
+    "topic_min_new_topic_messages": 6,
+    "topic_min_seed_ratio": 0.3,
+    "topic_min_chars": 40,
+    "topic_ignore_prefixes": ["Review the conversation above", "[IMPORTANT:", "[SYSTEM", "[Background"],
+    "topic_history_enabled": True,
+    "topic_early_rebuild": "never",              # never | threshold
+    "topic_switch_min_tokens": 0,                # 0 = L
     "memory_tool_names": [
         "context_search", "fetch_event", "expand_context",
         "list_segments", "get_goal_history",
@@ -318,6 +330,17 @@ KEY_PATHS: Dict[str, str] = {
     "layout_turn_recall_ratio": "layout.turn_header.recall_ratio",
     "layout_memory_stats": "layout.memory_stats",
     "layout_goal_trail_with_timestamps": "layout.goal_trail_with_timestamps",
+    "topic_aware_seed": "topic.aware_seed",
+    "topic_window_messages": "topic.window_messages",
+    "topic_similarity_threshold": "topic.similarity_threshold",
+    "topic_boundary_run": "topic.boundary_run",
+    "topic_min_new_topic_messages": "topic.min_new_topic_messages",
+    "topic_min_seed_ratio": "topic.min_seed_ratio",
+    "topic_min_chars": "topic.min_chars",
+    "topic_ignore_prefixes": "topic.ignore_prefixes",
+    "topic_history_enabled": "topic.history_enabled",
+    "topic_early_rebuild": "topic.early_rebuild",
+    "topic_switch_min_tokens": "topic.switch_min_tokens",
 }
 # Keys restricted to a fixed set of values (anything else: warning + ignored).
 CHOICES: Dict[str, tuple] = {
@@ -325,6 +348,7 @@ CHOICES: Dict[str, tuple] = {
     "assembly_mode": ("legacy", "sawtooth"),
     "assembly_resume_rebuild": ("always", "cold_cache_only", "never"),
     "layout_memory_stats": ("header", "rebuild_snapshot", "disabled"),
+    "topic_early_rebuild": ("never", "threshold"),
 }
 PATH_KEYS: Dict[str, str] = {path: key for key, path in KEY_PATHS.items()}
 # Flat names accepted in config.yaml for backward compatibility (removal: v0.7).
@@ -421,7 +445,7 @@ class PluginConfig:
                     if key.endswith("ratio") or key in ("context_window_usage_percent", "dependency_decay"):
                         if value > 1:
                             raise ValueError("out of bounds")
-                    if key == "drift_threshold" and value > 1:
+                    if key in ("drift_threshold", "topic_similarity_threshold") and value > 1:
                         raise ValueError("out of bounds")
                 elif isinstance(default, list):
                     if isinstance(value, str):

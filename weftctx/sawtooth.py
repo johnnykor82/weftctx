@@ -22,6 +22,7 @@ from collections import OrderedDict
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import composition
+from . import topic as topic_mod
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +71,7 @@ class SawtoothAssembler:
         self._resume_pending = False
         self._tokens: "OrderedDict[str, int]" = OrderedDict()
         self._invalid_logged = False
+        self.topic = topic_mod.TopicTracker(engine)
 
     # --- config & budget ----------------------------------------------------
 
@@ -212,7 +214,14 @@ class SawtoothAssembler:
             if truncated is not None:
                 out = truncated
                 effective = self.calibrated(self._estimate_out(snap, out, tail_keys))
-        if effective >= marks["high"] and int(prog.get("calls", 0)) >= int(self._cfg("assembly_min_steps_between_rebuilds") or 0):
+        min_steps_ok = int(prog.get("calls", 0)) >= int(self._cfg("assembly_min_steps_between_rebuilds") or 0)
+        if (self._cfg("topic_early_rebuild") == "threshold" and min_steps_ok and tail
+                and tail[-1].get("role") == "user" and tail_keys[-1] not in set(sent)
+                and effective >= (int(self._cfg("topic_switch_min_tokens") or 0) or marks["low"])
+                and self.topic.switched(host_messages, keys)):
+            return self._rebuild("topic", host_messages, keys, system_prompt, request_prefix, head_hash,
+                                 current_user_message, marks, now)
+        if effective >= marks["high"] and min_steps_ok:
             return self._rebuild("watermark", host_messages, keys, system_prompt, request_prefix, head_hash,
                                  current_user_message, marks, now)
         if effective > marks["hard"]:
@@ -409,7 +418,27 @@ class SawtoothAssembler:
         provisional = self._fill_chunks([c for c in candidates if (c.type, c.content or "") not in current_events],
                                         r_budget)[0]
         memory_estimate = tok("\n\n".join(parts + provisional)) + 8
-        start = self._seed_start(host_messages, tok_keys, limit=max(0, low - s_tokens - memory_estimate))
+        seed_limit = max(0, low - s_tokens - memory_estimate)
+        start = self._seed_start(host_messages, tok_keys, limit=seed_limit)
+        topic_info: Dict[str, Any] = {"enabled": bool(self._cfg("topic_aware_seed"))}
+        if topic_info["enabled"]:
+            plan = self.topic.plan(host_messages, keys, current_start, 0)
+            boundary = plan["boundary"]
+            topic_info.update({"boundary": boundary, "centroid_messages": plan["centroid_messages"]})
+            if boundary is not None and start < boundary:
+                # Always keep a minimum of recent history verbatim (the thread of
+                # the conversation), whatever the topic; cut only beyond it.
+                keep = int(low * float(self._cfg("topic_min_seed_ratio") or 0))
+                floor_start = self._seed_start(host_messages, tok_keys, limit=keep)
+                start = min(boundary, current_start, max(start, floor_start))
+                while start > 0 and host_messages[start].get("role") == "tool":
+                    start -= 1
+                topic_info["seed_floor_start"] = floor_start
+            seed_tokens_now = sum(self.tokens(tok_keys[k], host_messages[k]) for k in range(start, len(host_messages)))
+            history = self._topic_history(host_messages, plan["history_turns"], max(0, seed_limit - seed_tokens_now))
+            if history:
+                parts = parts + [history]
+            topic_info["history_turns"] = len(plan["history_turns"])
         seed, seed_keys = host_messages[start:], keys[start:]
         t_tokens = sum(self.tokens(k, m) for k, m in zip(tok_keys[start:], seed))
         p1, loss = self._memory_block(parts, candidates, seed, r_budget)
@@ -439,7 +468,7 @@ class SawtoothAssembler:
         logger.info("WeftCtx rebuild #%d (%s): seed=%d msgs/%d tok, memory=%d tok, base=%d, %.2fs",
                     cycle_id, reason, len(seed), t_tokens, p1_tokens, snapshot["base_tokens"], elapsed)
         self._trace("rebuild", reason, self.calibrated(self.last_sent_estimate), marks,
-                    extra={"detail": detail, "seed_messages": len(seed), "seed_tokens": t_tokens,
+                    extra={"detail": detail, "topic": topic_info, "seed_messages": len(seed), "seed_tokens": t_tokens,
                            "memory_tokens": p1_tokens, "rebuild_seconds": round(elapsed, 3),
                            "loss_probe": loss})
         return out
@@ -468,6 +497,30 @@ class SawtoothAssembler:
             start, tokens = j, tokens + group_tokens
             i = j - 1
         return start
+
+    def _topic_history(self, messages: List[Dict[str, Any]], turns: List[tuple], budget: int) -> str:
+        """Earlier turns of the current topic (beyond an off-topic stretch) as text for P1."""
+        if not turns or budget <= 0:
+            return ""
+        tok = self.engine.prompt_builder.tokenizer
+        header = ("[TOPIC HISTORY] Более ранние ходы по текущей теме — разговор к ней вернулся "
+                  "(это память, не новые реплики):")
+        used, blocks = tok(header), []
+        for s, e in turns:  # newest first
+            lines = []
+            for m in messages[s:e]:
+                text = topic_mod.message_text(m)
+                if m.get("role") in ("user", "assistant") and text:
+                    lines.append(("Пользователь: " if m["role"] == "user" else "Ассистент: ") + text)
+            block = "\n".join(lines)
+            cost = tok(block)
+            if not block or used + cost > budget:
+                break
+            blocks.append(block)
+            used += cost
+        if not blocks:
+            return ""
+        return header + "\n" + "\n---\n".join(reversed(blocks))
 
     def _retrieve(self, query: str, now: float) -> List[Any]:
         """Retrieval for a rebuild with the recency clock pinned to the snapshot time."""

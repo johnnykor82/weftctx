@@ -183,6 +183,10 @@ def replay(state_db: str, plugin_db: str, session_id: str, calls: int, context_w
             cycle = getattr(getattr(engine, "sawtooth", None), "cycle", None)
             if cycle and str(row["mode"]).startswith("sawtooth"):
                 row["cycle_id"], row["cycle_reason"] = cycle["cycle_id"], cycle["reason"]
+            if row["mode"] == "sawtooth_rebuild":
+                with open(engine.observability.trace_path, encoding="utf-8") as tf:
+                    last = [json.loads(l) for l in tf if '"sawtooth_rebuild"' in l][-1]
+                row["rebuild"] = {k: last.get(k) for k in ("topic", "seed_messages", "seed_tokens", "memory_tokens")}
             if previous is not None:
                 shared = common_prefix(previous["serial"], serial)
                 row["prefix_shared_chars"] = shared
