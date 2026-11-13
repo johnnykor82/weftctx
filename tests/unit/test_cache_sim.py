@@ -23,7 +23,7 @@ def _append_only(n_requests, system=None):
     msgs = [system or _system(), _msg("user", 0)]
     reqs = []
     for k in range(n_requests):
-        reqs.append({"t": float(k), "messages": list(msgs)})
+        reqs.append({"t": 30.0 * k, "messages": list(msgs)})
         msgs += [_msg("assistant", 2 * k + 1), _msg("user", 2 * k + 2)]
     return reqs
 
@@ -114,3 +114,12 @@ def test_anthropic_max_four_breakpoints():
     with pytest.raises(ValueError):
         cache_sim.simulate([{"t": 0, "messages": msgs, "breakpoints": [0, 1, 2, 3, 4]}], preset="anthropic")
     cache_sim.simulate([{"t": 0, "messages": msgs, "breakpoints": [0, 1, 2, 3]}], preset="anthropic")
+
+
+def test_deepseek_build_delay_hides_fresh_prefix():
+    reqs = _append_only(3)
+    reqs[1]["t"] = reqs[0]["t"] + 2.0  # faster than the cache is built
+    res = cache_sim.simulate(reqs)
+    assert res["calls"][1]["cache_read_tokens"] == 0
+    assert res["calls"][2]["cache_read_tokens"] > 0  # 30 s later the first prefix is readable
+    assert cache_sim.simulate(reqs, build_delay=0)["calls"][1]["cache_read_tokens"] > 0

@@ -28,12 +28,15 @@ import composition  # noqa: E402
 PRESETS = {
     # DeepSeek: automatic prefix cache, no breakpoints. Assumed 64-token cache units,
     # ~1024-token minimum, long TTL (hours-days, best effort), no cache-write field.
-    "deepseek": {"unit": 64, "min_prefix": 1024, "ttl": 86400.0,
+    # Live probe 2026-11-13 (OpenRouter, docs/rework-notes.md): a new prefix was NOT
+    # readable 2 s later on 2 of 5 calls but always readable 20 s later -> build_delay;
+    # still cached after a 6 min pause; cached length was a multiple of 64.
+    "deepseek": {"unit": 64, "min_prefix": 1024, "ttl": 86400.0, "build_delay": 5.0,
                  "reports_write": False, "use_breakpoints": False, "max_breakpoints": 0},
     # Anthropic: only prefixes ending at a cache_control breakpoint are cacheable.
     # Assumed 128-token granularity, 1024-token minimum, 5 min TTL (refreshed on hit),
     # max 4 breakpoints, writes are reported (cache_creation_input_tokens).
-    "anthropic": {"unit": 128, "min_prefix": 1024, "ttl": 300.0,
+    "anthropic": {"unit": 128, "min_prefix": 1024, "ttl": 300.0, "build_delay": 0.0,
                   "reports_write": True, "use_breakpoints": True, "max_breakpoints": 4},
 }
 
@@ -63,7 +66,17 @@ def simulate(requests, preset="deepseek", **overrides):
     cfg = dict(PRESETS[preset])
     cfg.update({k: v for k, v in overrides.items() if v is not None})
     unit, min_prefix, ttl = int(cfg["unit"]), int(cfg["min_prefix"]), float(cfg["ttl"])
-    cache = {}  # prefix key -> expiry time
+    build_delay = float(cfg.get("build_delay", 0.0))
+    cache = {}  # prefix key -> (readable_from, expires_at)
+
+    def live(key, t):
+        entry = cache.get(key)
+        return entry is not None and entry[0] <= t <= entry[1]
+
+    def store(key, t):
+        entry = cache.get(key)
+        ready = entry[0] if entry is not None and entry[1] >= t else t + build_delay
+        cache[key] = (ready, t + ttl)
     calls = []
     for i, req in enumerate(requests):
         t = float(req.get("t", i))
@@ -87,12 +100,12 @@ def simulate(requests, preset="deepseek", **overrides):
             keys = {n: hashlib.sha256(data[: n * 4]).digest()[:16] for n in lens}
             read = 0
             for n in sorted(lens, reverse=True):
-                if cache.get(keys[n], -1.0) >= t:
+                if live(keys[n], t):
                     read = n
                     break
             cached_len = max(lens, default=0)
             for n in lens:  # hit or not, every breakpoint prefix is (re)cached
-                cache[keys[n]] = t + ttl
+                store(keys[n], t)
         else:
             h = hashlib.sha256()
             read, matching = 0, True
@@ -101,13 +114,13 @@ def simulate(requests, preset="deepseek", **overrides):
             for u in range(n_units):
                 h.update(data[u * step:(u + 1) * step])
                 key = h.digest()[:16]
-                if matching and cache.get(key, -1.0) >= t:
+                if matching and live(key, t):
                     read = (u + 1) * unit
-                    cache[key] = t + ttl
+                    store(key, t)
                 else:
                     matching = False
                     if cached_len:
-                        cache[key] = t + ttl
+                        store(key, t)
 
         written = max(0, cached_len - read)
         write = written if cfg["reports_write"] else 0
@@ -124,7 +137,7 @@ def simulate(requests, preset="deepseek", **overrides):
         "total_prompt_tokens": prompt, "total_cache_read_tokens": read,
         "total_hit_rate": round(read / prompt, 4) if prompt else 0.0,
         "zero_read_after_first": sum(1 for c in calls[1:] if c["cache_read_tokens"] == 0),
-        "config": {k: cfg[k] for k in ("unit", "min_prefix", "ttl", "reports_write")},
+        "config": {k: cfg.get(k) for k in ("unit", "min_prefix", "ttl", "build_delay", "reports_write")},
     }
     return {"calls": calls, "summary": summary}
 
@@ -141,9 +154,11 @@ def main(argv=None):
     ap.add_argument("--ttl", type=float)
     ap.add_argument("--unit", type=int)
     ap.add_argument("--min-prefix", type=int, dest="min_prefix")
+    ap.add_argument("--build-delay", type=float, dest="build_delay")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
-    res = simulate(load_requests(a.file), a.preset, ttl=a.ttl, unit=a.unit, min_prefix=a.min_prefix)
+    res = simulate(load_requests(a.file), a.preset, ttl=a.ttl, unit=a.unit, min_prefix=a.min_prefix,
+                   build_delay=a.build_delay)
     if a.json:
         print(json.dumps(res, indent=2))
         return 0
