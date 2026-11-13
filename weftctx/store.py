@@ -176,9 +176,101 @@ class ContextStore:
             "ON state_history(session_id, timestamp)"
         )
 
+        # 0.6 sawtooth (additive): one row per assembly cycle. `snapshot_json`
+        # (frozen P0/P1 bytes, anchor, budget) is written once at the rebuild;
+        # `progress_json` (host message ids already sent, last call time,
+        # calibration) advances on every call of the cycle.
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS assembly_state (
+            session_id TEXT NOT NULL,
+            cycle_id INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            snapshot_json TEXT NOT NULL,
+            progress_json TEXT NOT NULL,
+            PRIMARY KEY (session_id, cycle_id)
+        )
+        """)
+        # Bytes a host message was first sent with (turn header prepended, or an
+        # emergency truncation) — replayed verbatim on later calls of the cycle.
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS message_overrides (
+            session_id TEXT NOT NULL,
+            cycle_id INTEGER NOT NULL,
+            message_key TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            message_json TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (session_id, cycle_id, message_key)
+        )
+        """)
+
         conn.commit()
         conn.close()
         print(f"Database initialized at {self.db_path}")
+
+    # --- Sawtooth assembly state (0.6) ---
+
+    def save_assembly_cycle(self, session_id: str, cycle_id: int, reason: str,
+                            snapshot: Dict[str, Any], progress: Dict[str, Any]) -> None:
+        conn = self._get_connection()
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO assembly_state "
+                "(session_id, cycle_id, created_at, reason, snapshot_json, progress_json) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (session_id, cycle_id, datetime.datetime.now(datetime.timezone.utc).isoformat(), reason,
+                 json.dumps(snapshot, ensure_ascii=False, sort_keys=True),
+                 json.dumps(progress, ensure_ascii=False, sort_keys=True)))
+            conn.commit()
+        finally:
+            conn.close()
+
+    def update_assembly_progress(self, session_id: str, cycle_id: int, progress: Dict[str, Any]) -> None:
+        conn = self._get_connection()
+        try:
+            conn.execute(
+                "UPDATE assembly_state SET progress_json=? WHERE session_id=? AND cycle_id=?",
+                (json.dumps(progress, ensure_ascii=False, sort_keys=True), session_id, cycle_id))
+            conn.commit()
+        finally:
+            conn.close()
+
+    def load_latest_assembly_cycle(self, session_id: str) -> Optional[Dict[str, Any]]:
+        conn = self._get_connection()
+        try:
+            row = conn.execute(
+                "SELECT cycle_id, reason, created_at, snapshot_json, progress_json FROM assembly_state "
+                "WHERE session_id=? ORDER BY cycle_id DESC LIMIT 1", (session_id,)).fetchone()
+        finally:
+            conn.close()
+        if not row:
+            return None
+        return {"cycle_id": row["cycle_id"], "reason": row["reason"], "created_at": row["created_at"],
+                "snapshot": json.loads(row["snapshot_json"]), "progress": json.loads(row["progress_json"])}
+
+    def save_message_override(self, session_id: str, cycle_id: int, message_key: str,
+                              kind: str, message: Dict[str, Any]) -> None:
+        conn = self._get_connection()
+        try:
+            conn.execute(
+                "INSERT OR IGNORE INTO message_overrides "
+                "(session_id, cycle_id, message_key, kind, message_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (session_id, cycle_id, message_key, kind, json.dumps(message, ensure_ascii=False),
+                 datetime.datetime.now(datetime.timezone.utc).isoformat()))
+            conn.commit()
+        finally:
+            conn.close()
+
+    def load_message_overrides(self, session_id: str, cycle_id: int) -> Dict[str, Dict[str, Any]]:
+        conn = self._get_connection()
+        try:
+            rows = conn.execute(
+                "SELECT message_key, message_json FROM message_overrides WHERE session_id=? AND cycle_id=?",
+                (session_id, cycle_id)).fetchall()
+        finally:
+            conn.close()
+        return {r["message_key"]: json.loads(r["message_json"]) for r in rows}
 
     # --- Session Methods ---
 
