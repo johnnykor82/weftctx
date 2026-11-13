@@ -321,7 +321,7 @@ class SawtoothAssembler:
         engine = self.engine
         engine.context_router.reference_time = _dt.datetime.fromtimestamp(now or self.clock(), _dt.timezone.utc)
         try:
-            _result, candidates, _protected = engine._gather_retrieval(query)
+            candidates = self._with_tail_dropped(*engine._gather_retrieval(query))
         except Exception as e:
             logger.warning(f"sawtooth: turn recall failed: {e}")
             return ""
@@ -533,9 +533,19 @@ class SawtoothAssembler:
         engine = self.engine
         engine.context_router.reference_time = _dt.datetime.fromtimestamp(now, _dt.timezone.utc)
         try:
-            return list(engine._gather_retrieval(query)[1])
+            return self._with_tail_dropped(*engine._gather_retrieval(query))
         finally:
             engine.context_router.reference_time = None
+
+    @staticmethod
+    def _with_tail_dropped(router_result, deduped, protected_ids) -> List[Any]:
+        """Candidates including those the shared dedup removed as "already in the recent
+        tail": that tail is the last N events in the store, which a sawtooth prompt need
+        not contain. Callers filter by what is actually in the prompt (#11)."""
+        seen = {c.event_id for c in deduped}
+        dropped = [c for c in router_result.candidates_selected
+                   if c.event_id in protected_ids and c.event_id not in seen]
+        return list(deduped) + dropped
 
     def _memory_parts(self) -> List[str]:
         """P1 blocks other than retrieved context: header, state, goals, stats, cross-session."""
