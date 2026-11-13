@@ -67,3 +67,10 @@ def test_registry_value_wins_over_call_site_fallback(key):
     cfg = C.PluginConfig()
     sentinel = object()
     assert cfg.get(key, sentinel) is not sentinel
+
+
+def test_weftctx_env_prefix_wins_over_legacy(monkeypatch):
+    monkeypatch.setenv("HERMES_CTX_ROUTER_TOP_K", "5")
+    assert C.PluginConfig().get("router_top_k") == 5
+    monkeypatch.setenv("WEFTCTX_ROUTER_TOP_K", "9")
+    assert C.PluginConfig().get("router_top_k") == 9

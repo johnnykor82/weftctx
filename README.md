@@ -1,4 +1,6 @@
-# Hermes-Mneme
+# WeftCtx (formerly Hermes-Mneme)
+
+> **Renaming in progress (v0.6).** The engine core is now the host-agnostic `weftctx` package; Hermes connects through `adapters/hermes`, other agents through their own adapters ([contract](docs/WEFTCTX_HOST_ADAPTER_CONTRACT.md)). In weaving, the *warp* threads are fixed on the loom and the *weft* is woven through them row by row — WeftCtx keeps the start of the prompt fixed and weaves new turns and recalled memory into it. The Hermes plugin directory and engine name stay `hermes-mneme` for compatibility. The separate `mneme-universal-context-service` project is archived; this repository is the canonical implementation.
 
 > 🇷🇺 Читать на русском: [README.ru.md](README.ru.md)
 

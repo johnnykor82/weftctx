@@ -3,9 +3,9 @@ requires = ["setuptools>=61.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "hermes-mneme"
+name = "weftctx"
 version = "0.5.3"
-description = "Retrieval-based context engine plugin for Hermes — execution-graph-aware memory replacement for the default compressor."
+description = "WeftCtx — host-agnostic memory and cache-first context assembly engine for LLM agents (Hermes adapter included)."
 readme = "README.md"
 license = {text = "Apache-2.0"}
 authors = [

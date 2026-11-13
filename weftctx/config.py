@@ -404,8 +404,13 @@ class PluginConfig:
 
     def _load_from_env(self):
         """Environment overrides YAML; explicit constructor values override both."""
-        values = {key: os.environ["HERMES_CTX_" + key.upper()]
-                  for key in DEFAULT_CONFIG if "HERMES_CTX_" + key.upper() in os.environ}
+        # WEFTCTX_<KEY> is the 0.6 name; HERMES_CTX_<KEY> still works (WEFTCTX_ wins).
+        values = {}
+        for key in DEFAULT_CONFIG:
+            for prefix in ("HERMES_CTX_", "WEFTCTX_"):
+                name = prefix + key.upper()
+                if name in os.environ:
+                    values[key] = os.environ[name]
         self._apply(values, "environment")
 
     def _load_from_yaml(self):
