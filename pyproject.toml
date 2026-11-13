@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "weftctx"
-version = "0.5.3"
+version = "0.6.0"
 description = "WeftCtx — host-agnostic memory and cache-first context assembly engine for LLM agents (Hermes adapter included)."
 readme = "README.md"
 license = {text = "Apache-2.0"}
@@ -25,9 +25,9 @@ huggingface = ["transformers>=4.30.0", "torch>=2.0.0"]
 dev = ["pytest>=7.0.0", "pytest-asyncio>=0.21.0", "ruff>=0.1.0"]
 
 [project.urls]
-Homepage = "https://github.com/johnnykor82/hermes-mneme"
-Repository = "https://github.com/johnnykor82/hermes-mneme"
-"Bug Tracker" = "https://github.com/johnnykor82/hermes-mneme/issues"
+Homepage = "https://github.com/johnnykor82/weftctx"
+Repository = "https://github.com/johnnykor82/weftctx"
+"Bug Tracker" = "https://github.com/johnnykor82/weftctx/issues"
 
 [tool.setuptools]
 # Flat layout — all .py files live at the package root, plugin is discovered

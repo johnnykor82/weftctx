@@ -17,6 +17,9 @@ import types
 from typing import Any, Dict, Optional
 
 _PLUGIN_DIR = pathlib.Path(__file__).resolve().parent.parent
+# Pre-0.6 tests describe the legacy assembly; sawtooth tests set the mode explicitly
+# (explicit config beats the environment).
+os.environ.setdefault("WEFTCTX_ASSEMBLY_MODE", "legacy")
 _PKG_NAME = "hermes_mneme"
 
 

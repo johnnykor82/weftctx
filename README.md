@@ -3,7 +3,7 @@
 > 🇷🇺 Читать на русском: [README.ru.md](README.ru.md)
 
 **Long-term memory and cache-first context assembly for LLM agents.**
-Your agent keeps every message of every session searchable, sees the right slice of it on each call — and the provider still serves ~96% of the prompt from its prefix cache.
+Your agent keeps every message of every session searchable, sees the right slice of it on each call — and the provider still serves ~97% of the prompt from its prefix cache.
 
 *Formerly Hermes-Mneme. Ships with an adapter for [Hermes Agent](https://github.com/NousResearch/hermes-agent); other agents connect through the [adapter contract](docs/WEFTCTX_HOST_ADAPTER_CONTRACT.md).*
 
@@ -20,9 +20,9 @@ WeftCtx does both memory and cost right:
 
 | Real session (VPN bot, 2 000 messages, 1M window, DeepSeek) | Per-call reassembly (v0.5) | **WeftCtx sawtooth (v0.6)** |
 |---|---|---|
-| Prompt tokens served from cache (simulated, 200 calls) | 0.8% | **96%** |
-| Context preparation per call | 6–16 s | **~0.2 s** |
-| Questions whose facts are in the prompt (offline harness) | 71.9% | **71.9%** |
+| Prompt tokens served from cache (simulated, 200 calls) | 0.8% | **97.5%** |
+| Context preparation per call (median) | 6–16 s | **~0.16 s** |
+| Questions whose facts are in the prompt (offline harness, 24 sessions, 135 questions) | 68.2% | **65.9%** |
 
 Numbers, method and caveats: [docs/rework-validation.md](docs/rework-validation.md).
 
@@ -74,11 +74,11 @@ Then `hermes gateway restart` and check `~/.hermes/logs/agent.log` for `WeftCtx 
 
 ## Configuration
 
-Copy only the keys you change from [config.yaml.example](config.yaml.example) into `config.yaml` next to the plugin. The cache-first mode:
+Copy only the keys you change from [config.yaml.example](config.yaml.example) into `config.yaml` next to the plugin. The cache-first mode is the default:
 
 ```yaml
 assembly:
-  mode: sawtooth              # legacy = v0.5 behaviour
+  mode: sawtooth              # default; legacy = v0.5 behaviour
   cache_cold_after_seconds: 86400   # DeepSeek keeps its cache for long; Anthropic: 290
 ```
 

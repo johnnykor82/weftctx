@@ -203,7 +203,7 @@ DEFAULT_CONFIG = {
     "adapter_capabilities": ["memory", "assembly"],
 
     # Sawtooth assembly (0.6). RU: см. config.yaml.example, группа assembly.
-    "assembly_mode": "legacy",                   # legacy | sawtooth
+    "assembly_mode": "sawtooth",                 # sawtooth (0.6 default) | legacy (v0.5 behaviour)
     "assembly_context_window_tokens": 0,         # 0 = окно, которое сообщил хост
     "assembly_high_watermark_tokens": 0,         # H; 0 = авто: окно × context_window_usage_percent
     "assembly_low_watermark_tokens": 0,          # L; 0 = авто: H × assembly_low_watermark_ratio
