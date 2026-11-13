@@ -122,3 +122,12 @@ VPN-сессия, 40 последних вызовов модели (legacy v0.5
 ### Ф1: проверка «сборка не изменилась» после рефакторинга конфига
 
 Офлайн-проигрыш 4 последних вызовов VPN-сессии кодом до рефакторинга (5167cf1) и после: system (без таймстемпов [GOAL TRAIL]) и хвост — побайтно равны; различается только [RETRIEVED CONTEXT]. Он же различается между двумя запусками **одного и того же** кода: выдача поиска недетерминирована (живой реранкер / порядок кандидатов, проблема №10), а [GOAL TRAIL] содержит время ингеста (№3). Оба пункта — Ф3 (§4.6). Для сравнения сборок между версиями replay нужно запускать с `reranker_enabled: false` и нормализацией таймстемпов.
+
+### Ф1: что нашлось при описании настроек (не исправлено, открытые пункты)
+
+Описания в `config.yaml.example` честно помечают это; исправления — отдельными карточками (кандидаты в Ф3/Ф5, решение владельца):
+
+- **Ключи, которые код не читает:** `tokenizer.counter` (всегда tiktoken), `retrieval.embedding.provider` (всегда OpenAI-формат `/v1/embeddings`; docs обещают ollama), `enrichment.delta_extraction`, `observability.debug_mode`, `segmentation.weights` (сигналы сущностей/фраз не передаются в `calculate_drift_score` — решает только расхождение эмбеддингов; возможная причина «одного сегмента на сессию», №31), `budget.state_ratio` (считается, но не используется; реальный потолок — `tools.state_cap_tokens`).
+- **Ноль не выключает:** `int(x or default)` у `enrichment.every_n_turns / max_history_turns / timeout_seconds / max_tokens`, `retrieval.embedding.batch_size`, `cross_session_bootstrap.k`; `compression.tool_output_summary_tokens: 0` даёт весь текст; `observability.trace_rotations: 0` всё равно делает `.1`; `tools.state_cap_tokens: 0` — сжатие всегда.
+- **Смешанная семантика:** `protected_tail.floor_turns` — это сообщения/группы, а не ходы; ещё и порог подсказки о памяти и окно для dedup/bootstrap.
+- **Секреты в example** выведены пустыми: копировать example в config.yaml целиком нельзя — пустой ключ затрёт встроенный (это написано в шапке файла).

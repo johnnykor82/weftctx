@@ -91,6 +91,10 @@ memory_tool_names:
   - get_goal_history
 ```
 
+## Documented example: `config.yaml.example`
+
+[`config.yaml.example`](../config.yaml.example) lists every setting in grouped form with a plain-Russian explanation, the default value and the old flat name. Copy it to `config.yaml` and keep only the lines you change. The file is generated from `config.py` and `config_docs.py` (`python scripts/gen_config_example.py`; `--check` fails when it is stale) and a unit test keeps it in sync, so edit the texts in `config_docs.py`, not the example.
+
 ## Hermes Main Config
 
 In `~/.hermes/config.yaml`, activate the plugin:
