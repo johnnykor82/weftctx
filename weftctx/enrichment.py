@@ -6,11 +6,11 @@ Extracts higher-level signals from recent conversation history:
 Endpoint resolution priority:
   1. Config keys (enricher_endpoint + enricher_model + enricher_api_key) →
      direct HTTP call to that OpenAI-compatible endpoint.
-  2. Hermes auxiliary_client.call_llm(task="enrichment") — Hermes resolves
-     provider/model from config.yaml (auxiliary.enrichment.*) or auto-fallback
-     (main provider → OpenRouter → Nous → custom endpoint → Anthropic).
-  3. Hermes LLM params captured via update_model() — last-resort direct call
-     using Hermes' main provider model.
+  2. The model of the current conversation, as the host reported it through
+     update_model() (Hermes: the agent's own base_url/model/api_key) — direct
+     HTTP call. Follows the host when the user switches provider or model.
+  3. Hermes auxiliary_client.call_llm(task="enrichment") — Hermes resolves
+     provider/model from config.yaml (auxiliary.enrichment.*) or auto-fallback.
 
 Same pattern as hermes-lcm/extraction.py.
 """
@@ -64,7 +64,9 @@ class LLMEnricher:
     def __init__(self, config, hermes_llm: Optional[Dict[str, str]] = None,
                  host_llm_resolver: Optional[Callable[[], Optional[Callable[..., Any]]]] = None):
         self.config = config
-        self.hermes_llm = hermes_llm or {}
+        # Keep the caller's dict itself (even while empty): the engine fills it in
+        # place on update_model(), after this enricher is created.
+        self.hermes_llm = hermes_llm if hermes_llm is not None else {}
         # Returns the host's own LLM client (e.g. Hermes auxiliary_client.call_llm
         # bound to task="enrichment"), or None when the host has none.
         self.host_llm_resolver = host_llm_resolver or (lambda: None)
@@ -85,15 +87,13 @@ class LLMEnricher:
         return {"endpoint": endpoint, "model": model, "api_key": api_key}
 
     def is_ready(self) -> bool:
-        """Either explicit config endpoint OR Hermes auxiliary_client OR Hermes LLM fallback."""
+        """Explicit config endpoint OR the conversation's model from the host OR the host's auxiliary client."""
         cfg = self._resolve_endpoint()
         if cfg["endpoint"] and cfg["model"]:
             return True
-        # the host's own LLM client is the preferred path (Hermes: auxiliary_client)
-        if self.host_llm_resolver() is not None:
+        if self.hermes_llm.get("base_url") and self.hermes_llm.get("model"):
             return True
-        # last resort: direct call using Hermes' captured main-provider params
-        return bool(self.hermes_llm.get("base_url") and self.hermes_llm.get("model"))
+        return self.host_llm_resolver() is not None
 
     def _format_history(self, recent_events: List[Dict[str, Any]], max_turns: int) -> str:
         events = recent_events[-max_turns * 2:]  # rough: 1 turn ~= user + assistant
@@ -128,22 +128,26 @@ class LLMEnricher:
         cfg = self._resolve_endpoint()
         content: Optional[str] = None
 
-        # Path 1: explicit config endpoint (direct HTTP).
+        # Path 1: explicit config endpoint; with no config keys, `cfg` already is the
+        # conversation's model reported by the host (see _resolve_endpoint).
         if cfg["endpoint"] and cfg["model"]:
             content = self._call_direct(cfg, messages, timeout)
 
-        # Path 2: Hermes auxiliary_client — same as hermes-lcm.
-        if content is None:
-            content = self._call_via_auxiliary(messages, timeout)
-
-        # Path 3: direct call using Hermes' main-provider params.
-        if content is None and self.hermes_llm.get("base_url") and self.hermes_llm.get("model"):
-            fallback_cfg = {
+        # Path 2: the current conversation's model, as reported by the host.
+        tried = (cfg["endpoint"], cfg["model"]) if cfg["endpoint"] and cfg["model"] else None
+        if content is None and self.hermes_llm.get("base_url") and self.hermes_llm.get("model") \
+                and isinstance(self.hermes_llm.get("api_key", ""), str) \
+                and tried != (self.hermes_llm["base_url"], self.hermes_llm["model"]):
+            conversation_cfg = {
                 "endpoint": self.hermes_llm["base_url"],
                 "model": self.hermes_llm["model"],
                 "api_key": self.hermes_llm.get("api_key", ""),
             }
-            content = self._call_direct(fallback_cfg, messages, timeout)
+            content = self._call_direct(conversation_cfg, messages, timeout)
+
+        # Path 3: the host's own auxiliary LLM client.
+        if content is None:
+            content = self._call_via_auxiliary(messages, timeout)
 
         if content is None:
             logger.warning("Enricher: all LLM paths failed.")
@@ -172,7 +176,7 @@ class LLMEnricher:
         if not url.endswith("/chat/completions"):
             url = url + "/v1/chat/completions" if "/v1" not in url else url + "/chat/completions"
         headers = {"Content-Type": "application/json"}
-        if cfg.get("api_key"):
+        if isinstance(cfg.get("api_key"), str) and cfg["api_key"]:
             headers["Authorization"] = f"Bearer {cfg['api_key']}"
         # Configurable max_tokens. Default 1500: 600 was the original cap;
         # long Russian/Cyrillic sessions with non-trivial decisions arrays
