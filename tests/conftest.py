@@ -99,6 +99,12 @@ if _PKG_NAME not in sys.modules:
 
 import pytest
 import requests
+import tiktoken
+
+# Token counts in tests depend on the real tokenizer. Its data file is
+# downloaded on first use, so fetch it once here, before HTTP is blocked;
+# otherwise a fresh machine (CI) silently falls back to chars/4.
+tiktoken.get_encoding("cl100k_base")
 
 
 @pytest.fixture(autouse=True)
