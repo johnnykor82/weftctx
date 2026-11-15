@@ -30,7 +30,7 @@ def test_generator_is_deterministic(tmp_path):
     second = generate.generate(tmp_path / "b", seed=generate.DEFAULT_SEED)
     assert first == second
     assert generate.generate(tmp_path / "c", seed=generate.DEFAULT_SEED + 1) != first
-    assert set(first) == {name for name, _ in generate.SCENARIOS} and len(first) == 24
+    assert set(first) == {name for name, _ in generate.SCENARIOS} and len(first) == 26
 
 
 def test_committed_data_matches_generator():
@@ -42,10 +42,10 @@ def test_committed_data_matches_generator():
 
 def test_scenario_files_are_well_formed():
     files = sorted(generate.DATA_DIR.glob("*.json"))
-    assert len(files) == 24
+    assert len(files) == 26
     for path in files:
         sc = json.loads(path.read_text(encoding="utf-8"))
-        assert set(sc) == {"name", "description", "turns", "questions"}
+        assert {"name", "description", "turns", "questions"} <= set(sc) <= {"name", "description", "turns", "questions", "timeline"}
         assert 4 <= len(sc["questions"]) <= 8
         if sc["name"] not in ORIGINAL_SIX:
             tokens = sum(len(harness.message_text(m)) for m in sc["turns"]) // 4

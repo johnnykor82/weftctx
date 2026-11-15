@@ -1395,6 +1395,129 @@ def sc_debug_oom(rng: random.Random) -> Dict[str, Any]:
     return finalize2("debug_oom_recur", "exit 137 recurs: first unbounded lru_cache, second prefetch multiplier.", b, qs, a)
 
 
+# ---- ranking scenarios (2026-11-14): dense week with repeated reads, sparse monthly visits
+
+_SPEC_SECTIONS = ["Обзор", "Платёжный поток", "Вебхуки", "Повторы и отказы", "Хранение", "Отчётность", "Безопасность"]
+
+
+def _spec_text(rng_seed: int, backoff: int) -> str:
+    """The same spec file read again and again: identical text until the next edit."""
+    rng = random.Random(rng_seed)
+    parts = ["# SPEC-billing.md", ""]
+    for sec in _SPEC_SECTIONS:
+        parts.append(f"## {sec}")
+        parts.append(prose(rng, "dev", 6))
+        if sec == "Вебхуки":
+            parts.append("- webhook_timeout_s=17, подпись HMAC, повтор доставки до трёх раз")
+        if sec == "Повторы и отказы":
+            parts.append(f"- retry_backoff_ms={backoff}")
+        parts.append("\n".join(f"- {prose(rng, 'dev', 1)}" for _ in range(6)))
+        parts.append("")
+    return "\n".join(parts)
+
+
+def _read_spec(b: Session, seed: int, backoff: int, user: str = "Перечитай спецификацию.") -> int:
+    b.user(user)
+    idx = b.tool("read_file", {"path": "docs/SPEC-billing.md"}, _spec_text(seed, backoff), "Читаю спецификацию.")
+    b.assistant(prose(b.rng, "dev", b.rng.randint(2, 4)))
+    return idx
+
+
+def _edit_backoff(b: Session, old: int, new: int, why: str) -> int:
+    b.user(f"Меняем retry_backoff_ms: {why}")
+    idx = b.tool("patch", {"path": "docs/SPEC-billing.md"},
+                 json.dumps({"success": True, "diff": f"--- a/docs/SPEC-billing.md\n+++ b/docs/SPEC-billing.md\n"
+                             f"@@ -41 +41 @@\n-- retry_backoff_ms={old}\n+- retry_backoff_ms={new}"},
+                            ensure_ascii=False), "Правлю спецификацию.")
+    b.assistant(f"Обновил: retry_backoff_ms={new}. {prose(b.rng, 'dev', 2)}")
+    return idx
+
+
+def sc_week_dense(rng: random.Random) -> Dict[str, Any]:
+    """A week of dense work: the same spec read many times (identical tool outputs) while one
+    value is edited again and again. The latest value must win over the stale copies."""
+    b = Session(rng)
+    a: Dict[str, Any] = {}
+    svc = "billing"
+    seed = rng.randint(1, 10 ** 6)
+    a["kek"] = plant(b, "Ключ шифрования бэкапов биллинга лежит в vault: secret/billing/backup-kek-7Q.",
+                     "Записал путь к ключу: secret/billing/backup-kek-7Q, доступ только у роли billing-ops.")
+    values = [200, 350, 500, 800, 1200]
+    reasons = ["банк просит реже долбить шлюз.", "на ретраях снова таймауты.", "эквайер жалуется на всплески.",
+               "из-за лимита эквайера 5 rps на мерчанта."]
+    _read_spec(b, seed, values[0], "Открой спецификацию биллинга.")
+    for step in range(4):
+        for _ in range(3):
+            mixed(b, 3, "ops", svc, chat=0.2, big=2)
+            _read_spec(b, seed, values[step])
+        if step == 1:
+            a["hmac"] = plant(b, "Ротацию ключа подписи вебхуков ставим hmac_rotation_days=30.",
+                              "Принято: hmac_rotation_days=30, старый ключ живёт ещё сутки после ротации.")
+        idx = _edit_backoff(b, values[step], values[step + 1], reasons[step])
+        if step == 3:
+            a["backoff"] = idx
+    for _ in range(2):
+        mixed(b, 3, "ops", svc, chat=0.2, big=2)
+        _read_spec(b, seed, values[-1])
+    mixed(b, 4, "ops", svc, chat=0.2, big=2)
+    qs = [
+        question("kek", "Где лежит ключ шифрования бэкапов биллинга?", ["secret/billing/backup-kek-7Q"], "week-dense"),
+        question("hmac", "Как часто ротируем ключ подписи вебхуков?", ["hmac_rotation_days=30"], "week-dense"),
+        question("backoff", "Какой сейчас retry_backoff_ms?", ["retry_backoff_ms=1200"], "week-dense"),
+        question("backoff_why", "Почему в последний раз увеличили задержку повторов?", ["лимита эквайера 5 rps"], "week-dense"),
+        question("webhook", "Какой таймаут вебхука записан в спецификации?", ["webhook_timeout_s=17"], "week-dense"),
+    ]
+    anchors = {"kek": a["kek"], "hmac": a["hmac"], "backoff": a["backoff"], "backoff_why": a["backoff"],
+               "webhook": 0}
+    return finalize("week_dense_spec", "Dense week: one spec re-read many times while retry_backoff_ms changes four times.",
+                    b, qs, anchors)
+
+
+def sc_monthly_sparse(rng: random.Random) -> Dict[str, Any]:
+    """One project touched once a month for half a year; facts from the first visits are asked
+    at the end. ``timeline`` gives the age of every visit, so clock-based recency sees months."""
+    b = Session(rng)
+    a: Dict[str, Any] = {}
+    svc = "garden"
+    timeline = []
+    visits = [-150, -120, -90, -60, -30, 0]
+    for vi, offset in enumerate(visits):
+        timeline.append([b.at_index(), offset])
+        b.user(f"Возвращаюсь к проекту полива теплицы. {prose(rng, 'dev', 2)}")
+        b.assistant(prose(rng, "dev", 4))
+        if vi == 0:
+            a["pump"] = plant(b, "Насос подключаем к реле на GPIO17, питание 12 В через отдельный БП MeanWell LRS-50.",
+                              "Записал: реле насоса на GPIO17, питание от MeanWell LRS-50, общий минус с платой.")
+            mixed(b, 10, "dev", svc, chat=0.3, big=2)
+        elif vi == 1:
+            a["moist"] = plant(b, "Порог влажности почвы для полива — moisture_threshold=41 процент.",
+                               "Принято: moisture_threshold=41, ниже — включаем полив на 90 секунд.")
+            mixed(b, 10, "dev", svc, chat=0.3, big=2)
+        elif vi == 3:
+            a["mqtt"] = plant(b, "Данные датчиков шлём в MQTT топик greenhouse/zone-b/soil.",
+                              "Настроил публикацию в greenhouse/zone-b/soil раз в пять минут.")
+            mixed(b, 10, "dev", svc, chat=0.3, big=2)
+        elif vi == 5:
+            mixed(b, 8, "dev", svc, chat=0.3, big=2)
+            a["ota"] = plant(b, "Прошивку теперь обновляем по воздуху через ota_port=3232.",
+                             "Включил OTA на ota_port=3232, пароль в secrets.h.")
+            mixed(b, 4, "dev", svc, chat=0.3, big=2)
+        else:
+            mixed(b, 12, "dev", svc, chat=0.3, big=2)
+    qs = [
+        question("pump", "К какому пину подключено реле насоса?", ["GPIO17"], "monthly"),
+        question("psu", "Какой блок питания у насоса?", ["MeanWell LRS-50"], "monthly"),
+        question("moist", "Какой порог влажности для полива?", ["moisture_threshold=41"], "monthly"),
+        question("mqtt", "В какой MQTT топик шлём данные датчиков?", ["greenhouse/zone-b/soil"], "monthly"),
+        question("ota", "Через какой порт идёт обновление по воздуху?", ["ota_port=3232"], "monthly"),
+    ]
+    anchors = {"pump": a["pump"], "psu": a["pump"], "moist": a["moist"], "mqtt": a["mqtt"], "ota": a["ota"]}
+    sc = finalize("monthly_sparse_project", "One project visited monthly for half a year; early facts asked at the end.",
+                  b, qs, anchors)
+    sc["timeline"] = timeline
+    return sc
+
+
 SCENARIOS = [
     ("vpn_bot_long", sc_vpn_bot),
     ("topic_switch_mcu", sc_topic_switch),
@@ -1420,6 +1543,8 @@ SCENARIOS = [
     ("plan_migration_postgres", sc_plan_migration),
     ("debug_timeout_recur", sc_debug_timeout),
     ("debug_oom_recur", sc_debug_oom),
+    ("week_dense_spec", sc_week_dense),
+    ("monthly_sparse_project", sc_monthly_sparse),
 ]
 
 

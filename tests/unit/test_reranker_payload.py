@@ -9,7 +9,8 @@ from hermes_mneme import router as R
 def test_reranker_omits_remote_limits_and_uses_returned_scores(monkeypatch, model, method):
     router = object.__new__(R.ContextRouter)
     router.config = {'reranker_enabled': True, 'reranker_endpoint': 'http://example.test/rerank',
-                     'reranker_model': model, 'reranker_top_k': 1}
+                     'reranker_model': model, 'reranker_top_k': 1,
+                     'reranker_replaces_score': True}
 
     class Response:
         def raise_for_status(self): pass

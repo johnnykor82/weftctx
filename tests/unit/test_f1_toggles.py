@@ -362,7 +362,7 @@ def test_reranker_defaults_are_the_old_literals(monkeypatch):
     router.rerank_search("q", [{"event_id": str(i), "content": "x" * 2500} for i in range(65)])
     assert len(sent[0]["json"]["documents"]) == 40
     assert len(sent[0]["json"]["documents"][0]) == 2000
-    assert sent[0]["timeout"] == 10
+    assert sent[0]["timeout"] == 45  # owner decision 2026-11-14: slow rerankers must not be cut off
 
 
 @pytest.fixture
@@ -435,7 +435,7 @@ def test_new_keys_default_to_the_replaced_literals():
         "fallback_thin_pool_ratio": 0.2, "fallback_still_thin_ratio": 0.5,
         "fallback_wide_segment_enabled": True, "fallback_clean_query_enabled": True,
         "segmentation_cold_start_min_events": 3, "segmentation_large_warn_events": 300,
-        "reranker_search_pool": 40, "reranker_doc_chars": 2000, "reranker_timeout_seconds": 10,
+        "reranker_search_pool": 40, "reranker_doc_chars": 2000, "reranker_timeout_seconds": 45,
         "reranker_request_limit_param": "",
     }
     assert {k: DEFAULT_CONFIG[k] for k in expected} == expected

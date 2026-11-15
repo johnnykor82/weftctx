@@ -22,6 +22,7 @@ from collections import OrderedDict
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import composition
+from . import router as _router
 from . import topic as topic_mod
 
 logger = logging.getLogger(__name__)
@@ -331,6 +332,14 @@ class SawtoothAssembler:
         text_in_prompt = "".join(m["content"] for m in prompt if isinstance(m.get("content"), str))
         pool = [c for c in candidates
                 if (c.type, c.content or "") not in present and f"id={c.event_id}]" not in text_in_prompt]
+        if self._cfg("recall_dedup_same_text"):
+            # the same text under another id may already sit in the prompt
+            # (an earlier recall block, the visible history)
+            prompt_key = _router.text_key(text_in_prompt)
+            def _shown(c):
+                k = _router.text_key(str(c.content or ""))
+                return len(k) >= 80 and k in prompt_key  # short texts match by accident
+            pool = [c for c in pool if not _shown(c)]
         chunks = self._fill_chunks(pool, budget)[0]
         if not chunks:
             return ""

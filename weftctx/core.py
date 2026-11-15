@@ -1087,6 +1087,7 @@ class WeftCore:
         caller: str = "select_context",
     ) -> Optional[List[Dict[str, Any]]]:
         """Assemble request-only context for native Hermes hosts."""
+        self.context_router.begin_turn()
         if not self._native_hooks_available():
             self._native_request_cache = None
             return None
@@ -1707,6 +1708,7 @@ class WeftCore:
                     current_user_message = stripped
                     break
 
+        self.context_router.begin_turn()
         router_result, deduped_candidates, protected_ids = self._gather_retrieval(current_user_message)
 
         # Protected tail: never include messages from BEFORE this session was
@@ -2043,6 +2045,12 @@ class WeftCore:
                     )
             except Exception as e:
                 logger.warning(f"Clean-query fallback failed: {e}")
+
+        if self.config.get("recall_dedup_same_text") and deduped_candidates:
+            before = len(deduped_candidates)
+            deduped_candidates = router.dedup_same_text(deduped_candidates)
+            if len(deduped_candidates) != before:
+                logger.info(f"Same-text dedup: {before} -> {len(deduped_candidates)} candidates")
 
         return router_result, deduped_candidates, protected_ids
 

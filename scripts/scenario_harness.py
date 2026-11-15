@@ -140,6 +140,83 @@ def _shutdown(engine, wait: bool = True) -> None:
             ex.shutdown(wait=wait, cancel_futures=not wait)
 
 
+class _EmbedCache:
+    """Disk cache of document embeddings (harness only): variant runs over the same scenarios
+    re-embed identical texts, which dominates their run time."""
+
+    def __init__(self, path: str):
+        import sqlite3
+        import threading
+        self._lock = threading.Lock()
+        self._db = sqlite3.connect(path, check_same_thread=False, timeout=120)
+        self._db.execute("CREATE TABLE IF NOT EXISTS emb (k TEXT PRIMARY KEY, v TEXT)")
+
+    def wrap(self, indexer) -> None:
+        import hashlib
+        original = indexer.get_embeddings_batch
+        model = f"{indexer.model_id}|{indexer.embedding_dim}"
+
+        def batch(texts):
+            keys = [hashlib.sha256((model + "\0" + (t or "")).encode()).hexdigest() for t in texts]
+            out = [None] * len(texts)
+            with self._lock:
+                for i, k in enumerate(keys):
+                    row = self._db.execute("SELECT v FROM emb WHERE k=?", (k,)).fetchone()
+                    if row:
+                        out[i] = json.loads(row[0])
+            todo = [i for i, v in enumerate(out) if v is None]
+            if todo:
+                got = original([texts[i] for i in todo])
+                with self._lock:
+                    for i, v in zip(todo, got):
+                        out[i] = v
+                        if v:
+                            self._db.execute("INSERT OR REPLACE INTO emb VALUES (?, ?)", (keys[i], json.dumps(v)))
+                    self._db.commit()
+            return out
+
+        indexer.get_embeddings_batch = batch
+
+
+_EMBED_CACHE: Optional[_EmbedCache] = None
+
+
+class _Clock:
+    """Event timestamps for scenarios with a ``timeline`` ([[message_index, offset_days], ...]):
+    the store stamps events with now(), so ingest runs under a shifted clock."""
+
+    def __init__(self):
+        self.now = None
+
+    def install(self, engine) -> None:
+        import datetime as _dt
+        mod = sys.modules[type(engine.store).__module__]
+        clock = self
+        real = _dt.datetime
+
+        class _DT(real):
+            @classmethod
+            def now(cls, tz=None):
+                return clock.now.astimezone(tz) if clock.now is not None else real.now(tz)
+
+        shim = type(sys)("datetime_shim")
+        shim.__dict__.update(_dt.__dict__)
+        shim.datetime = _DT
+        mod.datetime = shim
+
+    def set_for(self, timeline, index: int) -> None:
+        import datetime as _dt
+        if not timeline:
+            self.now = None
+            return
+        offset = 0
+        for start, days in timeline:
+            if index >= start:
+                offset = days
+        # seconds keep the original order inside a visit
+        self.now = _dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(days=offset, seconds=index - 600)
+
+
 def make_engine(workdir: str, db_path: str, session: str, context_window: int,
                 overrides: Dict[str, Any], embeddings: str):
     load_package()
@@ -154,14 +231,20 @@ def make_engine(workdir: str, db_path: str, session: str, context_window: int,
     if embeddings != "live":
         eng.indexer.get_embedding = lambda text: None
         eng.indexer.get_embeddings_batch = lambda texts: [None] * len(texts)
+    elif _EMBED_CACHE is not None:
+        _EMBED_CACHE.wrap(eng.indexer)
     eng.update_model("harness", context_window)
     eng.on_session_start(session)
     return eng
 
 
 def feed_session(engine, history: List[Dict[str, Any]], context_window: int,
-                 stride: int, tool_boundaries: bool) -> int:
+                 stride: int, tool_boundaries: bool, timeline=None) -> int:
     """Replay the session through the engine like a host. Returns the number of select_context calls."""
+    clock = None
+    if timeline:
+        clock = _Clock()
+        clock.install(engine)
     cuts = api_call_boundaries(history, tool_boundaries)
     user_cuts = [n for n in cuts if history[n - 1]["role"] == "user"]
     # stride applies to user-message boundaries; tool boundaries (if enabled) are all kept
@@ -176,9 +259,14 @@ def feed_session(engine, history: List[Dict[str, Any]], context_window: int,
             engine.on_turn_complete(copy.deepcopy(sub[:-1]), usage=None)
         first = False
         incoming = copy.deepcopy(sub[-1]) if is_user else None
+        if clock:
+            clock.set_for(timeline, n - 1)
         engine.select_context(_request_view(sub), conversation_messages=copy.deepcopy(sub),
                               incoming_message=incoming, budget_tokens=context_window)
         calls += 1
+    if clock:
+        _shutdown(engine)  # queued writes must still see the shifted clock
+        clock.now = None
     return calls
 
 
@@ -233,7 +321,7 @@ def run_scenario(scenario: Dict[str, Any], *, context_window: int = 40000,
         if not fresh_replay:
             t0 = time.perf_counter()
             eng = make_engine(workdir, base_db, name, context_window, cfg, embeddings)
-            feed_session(eng, history, context_window, ingest_stride, tool_boundaries)
+            feed_session(eng, history, context_window, ingest_stride, tool_boundaries, scenario.get("timeline"))
             _shutdown(eng)
             ingest_secs = time.perf_counter() - t0
         for qi, q in enumerate(questions):
@@ -243,7 +331,7 @@ def run_scenario(scenario: Dict[str, Any], *, context_window: int = 40000,
             t0 = time.perf_counter()
             if fresh_replay:
                 eng = make_engine(workdir, db, name, context_window, cfg, embeddings)
-                feed_session(eng, history, context_window, ingest_stride, tool_boundaries)
+                feed_session(eng, history, context_window, ingest_stride, tool_boundaries, scenario.get("timeline"))
             else:
                 _copy_db(base_db, db)
                 eng = make_engine(workdir, db, name, context_window, cfg, embeddings)
@@ -331,7 +419,11 @@ def main(argv=None) -> int:
     ap.add_argument("--fresh-replay", action="store_true")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--out")
+    ap.add_argument("--embed-cache", help="sqlite file caching document embeddings across runs")
     args = ap.parse_args(argv)
+    global _EMBED_CACHE
+    if args.embed_cache:
+        _EMBED_CACHE = _EmbedCache(args.embed_cache)
     logging.basicConfig(level=logging.ERROR)
     report = run(args.scenarios, only=args.only.split(",") if args.only else None,
                  context_window=args.context_window,

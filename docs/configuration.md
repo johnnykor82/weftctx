@@ -124,7 +124,7 @@ than 0, both reranker paths add `{<param>: reranker_top_k}` to the JSON body.
 The default `""` sends nothing; any other value is ignored with a warning.
 Related tunables: `reranker_search_pool` (40, candidates tool search sends to the
 reranker), `reranker_doc_chars` (2000, document prefix length) and
-`reranker_timeout_seconds` (10).
+`reranker_timeout_seconds` (45). The automatic router sends at most `reranker_max_docs` (300) candidates per call and stops calling the reranker for the rest of a request after `reranker_turn_budget_seconds` (60).
 
 If NVIDIA reports `extra_forbidden` for `top_k`, inspect the proxy deployment
 and the calling client. LiteLLM can translate another client's `top_n` into

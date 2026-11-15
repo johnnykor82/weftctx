@@ -63,6 +63,11 @@ class RetrievalCandidate:
     embedding_model_id: str = ""
     segment_id: str = ""
     dependency_bonus: float = 0.0
+    # Score components, kept so a reranker can replace relevance without losing the rest.
+    similarity: float = 0.0
+    recency: float = 0.0
+    type_weight: float = 0.0
+    weights: Dict[str, float] = field(default_factory=dict)
 
 @dataclass
 class RouterResult:
@@ -73,6 +78,71 @@ class RouterResult:
     candidates_selected: List[RetrievalCandidate]
     mode: str = "general"
     budget: Dict[str, Any] = field(default_factory=dict)
+
+_TS_RE = re.compile(r"\[(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) \d{4}-\d\d-\d\d \d\d:\d\d(?::\d\d)?(?: [A-Z]{2,5})?\]")
+_PROC_RE = re.compile(r"proc_[0-9a-f]{6,}")
+_WS_RE = re.compile(r"\s+")
+
+
+def text_key(text: str) -> str:
+    """Normalized text for "same content" checks: host timestamps, background
+    process ids and whitespace differences do not make two events different."""
+    t = _TS_RE.sub("", text or "")
+    t = _PROC_RE.sub("proc_X", t)
+    return _WS_RE.sub(" ", t).strip()
+
+
+def dedup_same_text(candidates: List["RetrievalCandidate"]) -> List["RetrievalCandidate"]:
+    """One candidate per identical (normalized) text: the newest copy survives and
+    carries the best score of its group, so a fact seen many times is shown once."""
+    groups: Dict[str, List["RetrievalCandidate"]] = {}
+    order: List[str] = []
+    for c in candidates:
+        k = text_key(str(c.content or ""))
+        if not k:
+            k = "\0" + c.event_id
+        if k not in groups:
+            groups[k] = []
+            order.append(k)
+        groups[k].append(c)
+    out = []
+    for k in order:
+        g = groups[k]
+        keep = max(g, key=lambda c: (str(c.timestamp or ""), c.event_id))
+        keep.score = max(c.score for c in g)
+        out.append(keep)
+    out.sort(key=lambda x: (-x.score, x.event_id))
+    return out
+
+
+def rank_recency_scores(items, plateau: float = 0.05, mid: float = 0.25,
+                        floor: float = 0.05, shape: str = "exp") -> Dict[str, float]:
+    """Recency by position, not by clock: items (event_id, timestamp) are ordered
+    newest first; the newest `plateau` share gets 1.0, then the value falls along a
+    curve that passes `mid` at the middle of the list and never goes below `floor`.
+    A pause in work therefore ages nothing; only newer matching events do."""
+    n = len(items)
+    if n == 0:
+        return {}
+    order = sorted(items, key=lambda it: (str(it[1] or ""), str(it[0])), reverse=True)
+    plateau = min(max(plateau, 0.0), 0.49)
+    floor = min(max(floor, 0.0), 0.99)
+    target = min(max((mid - floor) / (1.0 - floor), 1e-6), 0.999999)
+    span = 0.5 - plateau
+    out = {}
+    for i, (event_id, _ts) in enumerate(order):
+        x = i / (n - 1) if n > 1 else 0.0
+        if x <= plateau:
+            f = 1.0
+        elif shape == "power":
+            c = (target ** -0.5 - 1.0) / span
+            f = (1.0 + c * (x - plateau)) ** -2
+        else:
+            k = -math.log(target) / span
+            f = math.exp(-k * (x - plateau))
+        out[event_id] = floor + (1.0 - floor) * f
+    return out
+
 
 class ContextRouter:
     """Assembles context package for the next LLM call."""
@@ -86,6 +156,7 @@ class ContextRouter:
         self.segmenter = segmenter
         # Optional fixed "now" for recency scoring (datetime, tz-aware); None = wall clock.
         self.reference_time = None
+        self._rerank_spent = 0.0
         logger.info("ContextRouter initialized")
 
     def _cfg(self, key: str, default=None):
@@ -159,6 +230,8 @@ class ContextRouter:
                         f"Cross-segment fallback: +{len(added)} candidates "
                         f"(total {len(raw_candidates)}, min_required={min_candidates})"
                     )
+
+        raw_candidates = self._relevance_gate(raw_candidates)
 
         if not raw_candidates:
             logger.info("No candidates found.")
@@ -285,17 +358,10 @@ class ContextRouter:
                           mode: str = "general",
                           dep_bonuses: Optional[Dict[str, float]] = None) -> List[RetrievalCandidate]:
         """Apply scoring formula and rank."""
-        scored_list = []
-        weights = MODE_WEIGHTS.get(mode, MODE_WEIGHTS['general'])
-
+        weights = self._weights(mode)
+        rows = []
         for c in candidates:
             event_id = c.get("event_id")
-            similarity = c.get("similarity", 0.0)
-            embedding_model_id = c.get("embedding_model_id", "")
-            segment_id = c.get("segment_id", "")
-            type_ = c.get("type", "")
-
-            # Fetch event details from store for scoring
             try:
                 conn = self.store._get_connection()
                 row = conn.execute(
@@ -303,49 +369,87 @@ class ContextRouter:
                     (event_id,)
                 ).fetchone()
                 conn.close()
-                if not row:
-                    continue
-
-                content = row['content']
-                event_type = row['type']
-                timestamp = row['timestamp']
-
-                # Calculate recency score
-                recency = self._calculate_recency(timestamp)
-
-                # Calculate dependency score
-                dependency_score = self._calculate_dependency_score(event_id, inp, dep_bonuses)
-
-                # Get type weight
-                type_weight = TYPE_WEIGHTS.get(event_type, 0.5)
-
-                # Calculate final score
-                final_score = (
-                    weights['similarity'] * similarity +
-                    weights['recency'] * recency +
-                    weights['dependency'] * dependency_score +
-                    weights['type'] * type_weight
-                )
-
-                rc = RetrievalCandidate(
-                    event_id=event_id,
-                    score=final_score,
-                    content=content,
-                    type=event_type,
-                    timestamp=timestamp,
-                    embedding_model_id=embedding_model_id,
-                    segment_id=segment_id,
-                    dependency_bonus=dependency_score,
-                )
-                scored_list.append(rc)
-
+                if row:
+                    rows.append((c, row))
             except Exception as e:
                 logger.warning(f"Failed to fetch details for {event_id}: {e}")
+
+        rank_recency = None
+        if self._cfg("recency_mode") == "rank":
+            rank_recency = rank_recency_scores(
+                [(c.get("event_id"), row["timestamp"]) for c, row in rows],
+                plateau=float(self._cfg("recency_rank_plateau")),
+                mid=float(self._cfg("recency_rank_mid")),
+                floor=float(self._cfg("recency_rank_floor")),
+                shape=self._cfg("recency_rank_shape"),
+            )
+
+        scored_list = []
+        for c, row in rows:
+            event_id = c.get("event_id")
+            if rank_recency is not None:
+                recency = rank_recency.get(event_id, 0.0)
+            else:
+                recency = self._calculate_recency(row['timestamp'])
+            rc = RetrievalCandidate(
+                event_id=event_id,
+                score=0.0,
+                content=row['content'],
+                type=row['type'],
+                timestamp=row['timestamp'],
+                embedding_model_id=c.get("embedding_model_id", ""),
+                segment_id=c.get("segment_id", ""),
+                dependency_bonus=self._calculate_dependency_score(event_id, inp, dep_bonuses),
+                similarity=c.get("similarity", 0.0) or 0.0,
+                recency=recency,
+                type_weight=TYPE_WEIGHTS.get(row['type'], 0.5),
+                weights=weights,
+            )
+            rc.score = self._combine(rc, rc.similarity)
+            scored_list.append(rc)
 
         # Sort by score
         # Ties broken by event_id so equal scores never reorder between runs.
         scored_list.sort(key=lambda x: (-x.score, x.event_id))
         return scored_list
+
+    def _weights(self, mode: str) -> Dict[str, float]:
+        """Mode weights; `score_recency_weight` >= 0 moves weight between relevance and recency."""
+        weights = dict(MODE_WEIGHTS.get(mode, MODE_WEIGHTS['general']))
+        override = self._cfg("score_recency_weight")
+        if override is not None and float(override) >= 0:
+            pool = weights['similarity'] + weights['recency']
+            weights['recency'] = min(float(override), pool)
+            weights['similarity'] = pool - weights['recency']
+        return weights
+
+    def _combine(self, c: RetrievalCandidate, relevance: float) -> float:
+        """Final score from relevance (embedding similarity or normalized rerank score)
+        and the other components. `sum` is the historical weighted sum; `product`
+        lets recency only scale relevance, so a fresh but off-topic event cannot
+        outrank an old exact match."""
+        w = c.weights
+        if self._cfg("score_combine") == "product":
+            rest = w['similarity'] + w['dependency'] + w['type']
+            base = (w['similarity'] * relevance + w['dependency'] * c.dependency_bonus
+                    + w['type'] * c.type_weight) / (rest or 1.0)
+            a = float(self._cfg("score_product_base"))
+            return base * (a + (1.0 - a) * c.recency)
+        return (w['similarity'] * relevance + w['recency'] * c.recency
+                + w['dependency'] * c.dependency_bonus + w['type'] * c.type_weight)
+
+    def _relevance_gate(self, raw: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Keep only candidates close enough to the query, but never fewer than
+        `relevance_min_pool` (best by similarity) — sparse histories still fill."""
+        threshold = float(self._cfg("relevance_min_similarity") or 0)
+        if threshold <= 0 or not raw:
+            return raw
+        floor_n = int(self._cfg("relevance_min_pool") or 0)
+        by_sim = sorted(raw, key=lambda r: (-(r.get("similarity") or 0.0), str(r.get("event_id"))))
+        kept = [r for i, r in enumerate(by_sim) if (r.get("similarity") or 0.0) >= threshold or i < floor_n]
+        if len(kept) != len(raw):
+            logger.info(f"Relevance gate: kept {len(kept)} of {len(raw)} (sim>={threshold}, min_pool={floor_n})")
+        return kept
 
     def _get_retrieval_mode(self, inp: RouterInput) -> str:
         """Pick retrieval mode based on message + last_tool signals.
@@ -545,6 +649,11 @@ class ContextRouter:
             logger.warning("Memory-search reranker failed; retaining fused order: %s", exc)
             return results
 
+    def begin_turn(self) -> None:
+        """Start of one host request: the reranker time budget is per request, because one
+        request may run several retrieval passes (rebuild, turn recall, fallbacks)."""
+        self._rerank_spent = 0.0
+
     def _rerank(self, query: str, candidates: List[RetrievalCandidate]) -> List[RetrievalCandidate]:
         """Optional second-stage reranker.
 
@@ -555,6 +664,18 @@ class ContextRouter:
         endpoint = self._cfg("reranker_endpoint")
         if not endpoint or not candidates:
             return candidates
+        timeout = float(self._cfg("reranker_timeout_seconds"))
+        budget = float(self._cfg("reranker_turn_budget_seconds") or 0)
+        spent = getattr(self, "_rerank_spent", 0.0)
+        if budget > 0:
+            if spent >= budget:
+                logger.warning(f"Reranker skipped: {spent:.0f}s of the {budget:.0f}s per-request budget already spent")
+                return candidates
+            timeout = min(timeout, budget - spent)
+        max_docs = int(self._cfg("reranker_max_docs") or 0)
+        rest = []
+        if max_docs > 0 and len(candidates) > max_docs:
+            candidates, rest = list(candidates[:max_docs]), list(candidates[max_docs:])
         try:
             doc_chars = int(self._cfg("reranker_doc_chars"))
             documents = [c.content[:doc_chars] for c in candidates]
@@ -568,8 +689,12 @@ class ContextRouter:
             api_key = self._cfg("reranker_api_key")
             if api_key:
                 headers["Authorization"] = f"Bearer {api_key}"
-            r = requests.post(endpoint, json=payload, headers=headers,
-                              timeout=self._cfg("reranker_timeout_seconds"))
+            import time as _time
+            started = _time.monotonic()
+            try:
+                r = requests.post(endpoint, json=payload, headers=headers, timeout=timeout)
+            finally:
+                self._rerank_spent = spent + (_time.monotonic() - started)
             r.raise_for_status()
             data = r.json()
             # Accept multiple response shapes:
@@ -588,12 +713,35 @@ class ContextRouter:
                         new_scores[idx] = float(score)
             else:
                 logger.warning(f"Reranker returned unrecognized shape: {list(data)[:5]}")
-                return candidates
+                return candidates + rest
 
-            for c, ns in zip(candidates, new_scores):
-                if ns is not None:
-                    c.score = ns
+            if self._cfg("reranker_replaces_score"):
+                for c, ns in zip(candidates, new_scores):
+                    if ns is not None:
+                        c.score = ns
+            else:
+                # Rerank score replaces only the relevance part; recency, type and
+                # dependency stay. Normalized to 0..1 over this batch; events the
+                # reranker did not see rank below every reranked one.
+                valid = [ns for ns in new_scores if ns is not None]
+                lo, hi = (min(valid), max(valid)) if valid else (0.0, 0.0)
+                for c, ns in zip(candidates, new_scores):
+                    rel = (ns - lo) / (hi - lo) if ns is not None and hi > lo else (1.0 if ns is not None else 0.0)
+                    c.score = self._combine(c, rel) if c.weights else rel
+                for c in rest:
+                    c.score = self._combine(c, 0.0) if c.weights else 0.0
             candidates.sort(key=lambda x: (-x.score, x.event_id))
+            if rest:
+                # keep the unseen tail strictly below the reranked head: later
+                # stages re-sort by score
+                floor_score = min(c.score for c in candidates)
+                top_rest = max(c.score for c in rest)
+                if top_rest >= floor_score:
+                    scale = (floor_score * 0.999 / top_rest) if top_rest > 0 and floor_score > 0 else 0.0
+                    for c in rest:
+                        c.score = c.score * scale if scale else floor_score - 1.0 - (top_rest - c.score)
+                rest.sort(key=lambda x: (-x.score, x.event_id))
+                candidates = candidates + rest
 
             cap = self._cfg("reranker_top_k")
             try:
@@ -606,4 +754,4 @@ class ContextRouter:
             return candidates
         except Exception as e:
             logger.warning(f"Reranker failed: {e}. Keeping original order.")
-            return candidates
+            return candidates + rest

@@ -166,7 +166,22 @@ DEFAULT_CONFIG = {
     "reranker_request_limit_param": "",
     "reranker_search_pool": 40,              # Сколько кандидатов context_search отдаёт реранкеру
     "reranker_doc_chars": 2000,              # Сколько первых символов документа уходит реранкеру
-    "reranker_timeout_seconds": 10,          # Таймаут HTTP-запроса к реранкеру, с
+    "reranker_timeout_seconds": 45,          # Таймаут HTTP-запроса к реранкеру, с
+    "reranker_turn_budget_seconds": 60,      # всего на реранкер за один запрос, с; 0 = без лимита
+    "reranker_max_docs": 300,                # 0 = все кандидаты; N = только лучшие N идут на реранк
+    "reranker_replaces_score": False,        # True = оценка реранкера целиком заменяет нашу (до 0.6.2)
+    # Ranking of found memory (relevance gate, recency by rank, same-text dedup).
+    "recall_dedup_same_text": True,
+    "relevance_min_similarity": 0.0,         # 0 = без порога
+    "relevance_min_pool": 50,
+    "recency_mode": "rank",                  # clock | rank
+    "recency_rank_plateau": 0.05,
+    "recency_rank_mid": 0.25,
+    "recency_rank_floor": 0.05,
+    "recency_rank_shape": "power",           # exp | power
+    "score_combine": "product",              # sum | product
+    "score_recency_weight": -1.0,            # <0 = вес режима; иначе доля свежести
+    "score_product_base": 0.7,
 
     # Dependency propagation (Stage 7).
     # Боним кандидатам, лежащим в графе выполнения близко к точке отсчёта
@@ -282,6 +297,20 @@ KEY_PATHS: Dict[str, str] = {
     "reranker_search_pool": "retrieval.reranker.search_pool",
     "reranker_doc_chars": "retrieval.reranker.doc_chars",
     "reranker_timeout_seconds": "retrieval.reranker.timeout_seconds",
+    "reranker_turn_budget_seconds": "retrieval.reranker.turn_budget_seconds",
+    "reranker_max_docs": "retrieval.reranker.max_docs",
+    "reranker_replaces_score": "retrieval.reranker.replaces_score",
+    "recall_dedup_same_text": "retrieval.ranking.dedup_same_text",
+    "relevance_min_similarity": "retrieval.ranking.min_similarity",
+    "relevance_min_pool": "retrieval.ranking.min_pool",
+    "recency_mode": "retrieval.ranking.recency",
+    "recency_rank_plateau": "retrieval.ranking.recency_plateau",
+    "recency_rank_mid": "retrieval.ranking.recency_mid",
+    "recency_rank_floor": "retrieval.ranking.recency_floor",
+    "recency_rank_shape": "retrieval.ranking.recency_shape",
+    "score_combine": "retrieval.ranking.combine",
+    "score_recency_weight": "retrieval.ranking.recency_weight",
+    "score_product_base": "retrieval.ranking.product_base",
     "dependency_max_depth": "retrieval.dependency.max_depth",
     "dependency_decay": "retrieval.dependency.decay",
     "segmentation_enabled": "segmentation.enabled",
