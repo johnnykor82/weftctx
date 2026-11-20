@@ -1,0 +1,32 @@
+{
+ "server_process": [
+  {
+   "cwd": "/tmp/weftctx-spike/work-cc",
+   "env": {
+    "CLAUDE_CODE_ENTRYPOINT": "sdk-cli",
+    "CLAUDE_PROJECT_DIR": "/tmp/weftctx-spike/work-cc"
+   }
+  }
+ ],
+ "requests": [
+  {
+   "method": "initialize",
+   "params": {
+    "protocolVersion": "2025-11-25",
+    "capabilities": {
+     "roots": {},
+     "elicitation": {}
+    },
+    "clientInfo": {
+     "name": "claude-code",
+     "title": "Claude Code",
+     "version": "2.1.150",
+     "description": "Anthropic's agentic coding tool",
+     "websiteUrl": "https://claude.com/claude-code"
+    }
+   },
+   "jsonrpc": "2.0",
+   "id": 0
+  }
+ ]
+}

@@ -97,7 +97,9 @@ def test_rerank_search_preserves_provenance_and_bounds_unlimited(tmp_path, monke
     sent = []
     class Response:
         def raise_for_status(self): pass
-        def json(self): return {'results': [{'index': n, 'relevance_score': n} for n in range(40)]}
+        # §22.1 reads a score outside 0..1 as a raw logit; −20..19 keeps the
+        # order and does not saturate the sigmoid.
+        def json(self): return {'results': [{'index': n, 'relevance_score': n - 20} for n in range(40)]}
     monkeypatch.setattr(R.requests, 'post', lambda *args, **kwargs: sent.append(kwargs) or Response())
     out = router.rerank_search('query', rows)
     assert len(sent[0]['json']['documents']) == 40
@@ -105,7 +107,7 @@ def test_rerank_search_preserves_provenance_and_bounds_unlimited(tmp_path, monke
     assert [r['event_id'] for r in out[:2]] == ['39', '38']
     assert len(out) == 65
     assert out[0]['similarity'] == .8
-    assert out[0]['rerank_score'] == 39
+    assert out[0]['rerank_score'] == pytest.approx(R._sigmoid(19))
     assert 'rerank_score' not in rows[0]
 
 

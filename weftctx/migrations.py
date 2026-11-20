@@ -162,6 +162,32 @@ def _backup_locked_source(path, destination):
             target.close()
 
 
+def enable_wal(db_path, backup_path):
+    """Switch a database to WAL mode after taking an exclusive new backup.
+
+    Returns {"changed", "journal_mode", "backup_path"}. A database already in
+    WAL mode is left alone and no backup file is created.
+    """
+    path = Path(db_path).resolve()
+    conn = _connect(path)
+    try:
+        mode = str(conn.execute('PRAGMA journal_mode').fetchone()[0]).lower()
+        if mode == 'wal':
+            return {"changed": False, "journal_mode": "wal", "backup_path": None}
+        if Path(backup_path).resolve() == path:
+            raise ValueError('Backup destination must differ from database path')
+        conn.execute('BEGIN IMMEDIATE')
+        _backup_locked_source(path, backup_path)
+        conn.rollback()
+        mode = str(conn.execute('PRAGMA journal_mode=WAL').fetchone()[0]).lower()
+        if mode != 'wal':
+            raise RuntimeError(f'Failed to switch to WAL mode (got {mode!r})')
+        return {"changed": True, "journal_mode": "wal",
+                "backup_path": str(Path(backup_path).resolve())}
+    finally:
+        conn.close()
+
+
 def migrate_legacy_segments(db_path, *, apply=False, backup_path=None):
     """Return a read-only plan, or apply atomically after an exclusive new backup.
 

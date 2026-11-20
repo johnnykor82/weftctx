@@ -144,13 +144,13 @@ def test_query_cache_reuses_success_but_retries_failure(tmp_path, monkeypatch):
     monkeypatch.setattr(index, 'get_embedding', I.EmbeddingIndex.get_embedding.__get__(index))
     calls = []
     vector = [1.0] * 1024
-    monkeypatch.setattr(index, 'get_embeddings_batch', lambda texts: calls.append(texts) or [vector])
+    monkeypatch.setattr(index, 'get_embeddings_batch', lambda texts, **kw: calls.append(texts) or [vector])
     assert index.get_embedding('same') == vector
     # Caller mutation cannot corrupt the cached vector.
     index.get_embedding('same')[0] = 7.0
     assert index.get_embedding('same')[0] == 1.0
     assert len(calls) == 1
-    monkeypatch.setattr(index, 'get_embeddings_batch', lambda texts: calls.append(texts) or [None])
+    monkeypatch.setattr(index, 'get_embeddings_batch', lambda texts, **kw: calls.append(texts) or [None])
     assert index.get_embedding('failure') is None
     assert index.get_embedding('failure') is None
     assert len(calls) == 3

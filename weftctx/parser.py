@@ -2,6 +2,17 @@ import json
 import uuid
 from typing import List, Dict, Any
 
+def _arguments(raw):
+    """Parsed tool arguments; unreadable JSON is kept as text, never raised.
+
+    One bad line must not stop a whole session from being recorded.
+    """
+    try:
+        return json.loads(raw or "{}")
+    except (TypeError, ValueError):
+        return {"raw": str(raw)[:2000]}
+
+
 def parse_message_to_event(msg: Dict[str, Any], session_id: str, segment_id: str) -> List[Dict[str, Any]]:
     """
     Converts a single message dict (OpenAI format) into one or more events for the store.
@@ -41,7 +52,7 @@ def parse_message_to_event(msg: Dict[str, Any], session_id: str, segment_id: str
                     "role": "assistant",
                     "content": json.dumps(tc.get("function", {})), # Store function details
                     "tool_name": tc.get("function", {}).get("name"),
-                    "tool_input": json.loads(tc.get("function", {}).get("arguments", "{}")),
+                    "tool_input": _arguments(tc.get("function", {}).get("arguments", "{}")),
                     "tool_call_id": tc.get("id"),
                     # Estimate from the stored call itself: the assistant
                     # content is usually empty for tool calls (was 0 for ~36%

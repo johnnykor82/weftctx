@@ -19,6 +19,7 @@ import json
 import logging
 import re
 import requests
+from . import health as health_module
 from .config import DEFAULT_CONFIG, cfg_value
 from dataclasses import dataclass, field
 from typing import List, Dict, Any, Optional, Callable
@@ -62,7 +63,8 @@ class LLMEnricher:
     """Calls a chat-completion endpoint to extract enrichment signals."""
 
     def __init__(self, config, hermes_llm: Optional[Dict[str, str]] = None,
-                 host_llm_resolver: Optional[Callable[[], Optional[Callable[..., Any]]]] = None):
+                 host_llm_resolver: Optional[Callable[[], Optional[Callable[..., Any]]]] = None,
+                 health: Optional["health_module.ServiceHealth"] = None):
         self.config = config
         # Keep the caller's dict itself (even while empty): the engine fills it in
         # place on update_model(), after this enricher is created.
@@ -70,6 +72,8 @@ class LLMEnricher:
         # Returns the host's own LLM client (e.g. Hermes auxiliary_client.call_llm
         # bound to task="enrichment"), or None when the host has none.
         self.host_llm_resolver = host_llm_resolver or (lambda: None)
+        # Shared breaker per database; a standalone enricher keeps its own state.
+        self.health = health if health is not None else health_module.ServiceHealth(None)
 
     def _cfg(self, key, default=None):
         """Registry keys fall back to DEFAULT_CONFIG; `default` is for other keys."""
@@ -175,6 +179,8 @@ class LLMEnricher:
         url = cfg["endpoint"].rstrip("/")
         if not url.endswith("/chat/completions"):
             url = url + "/v1/chat/completions" if "/v1" not in url else url + "/chat/completions"
+        if not self.health.allow("enrichment", url):
+            return None
         headers = {"Content-Type": "application/json"}
         if isinstance(cfg.get("api_key"), str) and cfg["api_key"]:
             headers["Authorization"] = f"Bearer {cfg['api_key']}"
@@ -191,12 +197,16 @@ class LLMEnricher:
             "max_tokens": max_tokens,
         }
         try:
-            r = requests.post(url, json=payload, headers=headers, timeout=timeout)
+            r = requests.post(url, json=payload, headers=headers,
+                              timeout=(health_module.CONNECT_TIMEOUT, timeout))
             r.raise_for_status()
             data = r.json()
-            return data["choices"][0]["message"]["content"]
+            content = data["choices"][0]["message"]["content"]
+            self.health.success("enrichment", url)
+            return content
         except Exception as e:
             logger.warning(f"Enricher direct call failed ({url}): {e}")
+            self.health.failure("enrichment", url, e)
             return None
 
     def _call_via_auxiliary(self, messages: List[Dict[str, str]], timeout: int) -> Optional[str]:

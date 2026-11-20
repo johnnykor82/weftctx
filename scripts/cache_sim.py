@@ -28,7 +28,7 @@ import composition  # noqa: E402
 PRESETS = {
     # DeepSeek: automatic prefix cache, no breakpoints. Assumed 64-token cache units,
     # ~1024-token minimum, long TTL (hours-days, best effort), no cache-write field.
-    # Live probe 2026-11-13 (OpenRouter, docs/rework-notes.md): a new prefix was NOT
+    # Live probe 2026-11-13 (OpenRouter): a new prefix was NOT
     # readable 2 s later on 2 of 5 calls but always readable 20 s later -> build_delay;
     # still cached after a 6 min pause; cached length was a multiple of 64.
     "deepseek": {"unit": 64, "min_prefix": 1024, "ttl": 86400.0, "build_delay": 5.0,

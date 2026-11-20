@@ -11,7 +11,7 @@ This document provides a high-level overview of the Hermes Context Engine Plugin
   `embedding_index`, `execution_graph`.
 - **Key Logic**: Written synchronously in `engine.py` during `compress()`.
   `state_history` is appended after every `save_state` so the goal
-  trajectory is preserved (see Stage B in `DIVERGENCE.md`).
+  trajectory is preserved.
 
 ### 2. Embedding Index (`index.py`)
 - **Technology**: `sqlite-vec` (mandatory), Jina-compatible API (default: `jina-embeddings-v5-text-small-retrieval-mlx` on port 8000).
@@ -85,7 +85,7 @@ compress(messages) in engine.py
 - All queries filter by `session_id`.
 - Sessions table tracks `parent_id` for subagents and compression chains.
 - `session='current'` semantics in retrieval = **current session + all
-  compression ancestors** (Stage A in `DIVERGENCE.md`).
+  compression ancestors**.
 - Cross-session access is opt-in via `context_search(session='all')`.
 
 ## Known Limitations (v1)
@@ -94,10 +94,3 @@ compress(messages) in engine.py
 - **Execution Graph**: Edge writing not fully implemented in MVP.
 - **Delta Extraction**: Disabled by default.
 - **Cross-layer Conflict Resolver**: Not implemented.
-
-## Divergences from spec
-
-A point-by-point list of every place where the runtime code intentionally
-differs from `~/.hermes/projects/context_engine/docs/speca.txt` lives in
-[DIVERGENCE.md](DIVERGENCE.md). Reviewers should read it alongside the
-spec to understand current behaviour.

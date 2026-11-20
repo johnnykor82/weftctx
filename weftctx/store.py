@@ -17,6 +17,27 @@ except ImportError:
     sqlite_vec = None
     SQLITE_VEC_AVAILABLE = False
 
+
+def host_machine(host_meta: Any) -> str:
+    """The machine label stored inside ``sessions.host_meta``; "" when none.
+
+    Laptop sessions carry ``{"machine": "laptop"}`` (§20); sessions recorded
+    on the server carry nothing, so their label stays as it was.
+    """
+    value = host_meta
+    if isinstance(value, str):
+        if not value.strip():
+            return ""
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return ""
+    if not isinstance(value, dict):
+        return ""
+    machine = value.get("machine")
+    return machine.strip() if isinstance(machine, str) else ""
+
+
 class ContextStore:
     """Manages the SQLite database for the context engine plugin."""
 
@@ -28,7 +49,7 @@ class ContextStore:
         self._init_db()
 
     def _get_connection(self, load_vec: bool = False):
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=5.0)
         conn.row_factory = sqlite3.Row
         if load_vec and SQLITE_VEC_AVAILABLE:
             try:
@@ -57,6 +78,14 @@ class ContextStore:
             status TEXT NOT NULL DEFAULT 'active'
         )
         """)
+
+        columns = {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}
+        for column in ("agent", "cwd", "host_meta"):
+            if column not in columns:
+                conn.execute(f"ALTER TABLE sessions ADD COLUMN {column} TEXT")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_agent ON sessions(agent)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_cwd_active "
+                     "ON sessions(cwd,last_active)")
 
         # Session lineage — tracks compression chain (old_session → new_session)
         # When Hermes compresses, it creates a new session. This table lets us
@@ -205,7 +234,37 @@ class ContextStore:
         )
         """)
 
+        # Host lifecycle markers (compaction, clear, session_end, ...) emitted
+        # by non-Hermes writers; payload is JSON.
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS host_markers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            ts TEXT NOT NULL,
+            payload TEXT NULL
+        )
+        """)
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_host_markers_session "
+            "ON host_markers(session_id, ts)"
+        )
+
+        # Byte/line cursor for tailing a host inbox file.
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS inbox_progress (
+            inbox_file TEXT PRIMARY KEY,
+            byte_offset INTEGER NOT NULL DEFAULT 0,
+            lines_done INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL
+        )
+        """)
+
         conn.commit()
+        # WAL only for databases that never held events: switching a populated
+        # database is an explicit, backed-up operation (migrations.enable_wal).
+        if conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 0:
+            conn.execute("PRAGMA journal_mode=WAL")
         conn.close()
         print(f"Database initialized at {self.db_path}")
 
@@ -274,15 +333,54 @@ class ContextStore:
 
     # --- Session Methods ---
 
-    def create_session(self, session_id: str, interface: str, parent_id: Optional[str] = None):
+    def create_session(self, session_id: str, interface: str, parent_id: Optional[str] = None,
+                       agent: Optional[str] = None, cwd: Optional[str] = None,
+                       host_meta: Optional[Dict[str, Any]] = None):
         now = datetime.datetime.now(tz=datetime.timezone.utc).isoformat()
         conn = self._get_connection()
         conn.execute(
-            "INSERT OR IGNORE INTO sessions (session_id, parent_id, interface, created_at, last_active, status) VALUES (?, ?, ?, ?, ?, 'active')",
-            (session_id, parent_id, interface, now, now)
+            "INSERT OR IGNORE INTO sessions (session_id, parent_id, interface, created_at, last_active, status, agent, cwd, host_meta) "
+            "VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?)",
+            (session_id, parent_id, interface, now, now, agent, cwd,
+             json.dumps(host_meta, ensure_ascii=False) if isinstance(host_meta, dict) else host_meta)
         )
         conn.commit()
         conn.close()
+
+    def get_session_sources(self, session_ids) -> Dict[str, Dict[str, Any]]:
+        """Return {session_id: {'agent', 'cwd', 'interface'[, 'machine']}}.
+
+        Rows without an agent label predate multi-agent support and are
+        Hermes's. Unknown ids are simply absent from the result. ``machine`` is
+        present only for sessions recorded on a laptop (§20).
+        """
+        ids = [sid for sid in dict.fromkeys(session_ids or []) if sid]
+        if not ids:
+            return {}
+        sources: Dict[str, Dict[str, Any]] = {}
+        conn = self._get_connection()
+        try:
+            for start in range(0, len(ids), 500):
+                chunk = ids[start:start + 500]
+                placeholders = ",".join("?" * len(chunk))
+                rows = conn.execute(
+                    f"SELECT session_id, agent, cwd, interface, host_meta FROM sessions "
+                    f"WHERE session_id IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+                for row in rows:
+                    entry = {
+                        "agent": row["agent"] or "hermes",
+                        "cwd": row["cwd"],
+                        "interface": row["interface"],
+                    }
+                    machine = host_machine(row["host_meta"])
+                    if machine:
+                        entry["machine"] = machine
+                    sources[row["session_id"]] = entry
+        finally:
+            conn.close()
+        return sources
 
     # --- Event Methods ---
 
@@ -338,7 +436,7 @@ class ContextStore:
         conn = self._get_connection()
         row = conn.execute(
             "SELECT segment_id FROM events WHERE session_id = ? "
-            "ORDER BY timestamp DESC LIMIT 1",
+            "ORDER BY timestamp DESC, rowid DESC LIMIT 1",
             (session_id,)
         ).fetchone()
         conn.close()
@@ -455,30 +553,31 @@ class ContextStore:
             conn.close()
         return list(seen)
 
-    def find_last_active_session(self, exclude_session_id: Optional[str] = None) -> Optional[str]:
+    def find_last_active_session(self, exclude_session_id: Optional[str] = None,
+                                 agent: Optional[str] = None) -> Optional[str]:
         """Return the session_id of the most recently active session (status='active')
         whose id is not `exclude_session_id`. Used by drift recovery after a
         process restart: when the plugin starts cold (self.session_id is None)
         and Hermes hands it a brand-new session id, this lets us find the
         previous live session and reassign its events instead of orphaning them.
 
+        With `agent`, only sessions of that agent are considered ('hermes' for
+        unlabeled legacy rows) — a shared database must not hand another
+        agent's session to the caller.
+
         Returns None if no other active session exists.
         """
         conn = self._get_connection()
         try:
+            sql = "SELECT session_id FROM sessions WHERE status='active'"
+            params = []
             if exclude_session_id:
-                row = conn.execute(
-                    "SELECT session_id FROM sessions "
-                    "WHERE status='active' AND session_id != ? "
-                    "ORDER BY last_active DESC LIMIT 1",
-                    (exclude_session_id,),
-                ).fetchone()
-            else:
-                row = conn.execute(
-                    "SELECT session_id FROM sessions "
-                    "WHERE status='active' "
-                    "ORDER BY last_active DESC LIMIT 1"
-                ).fetchone()
+                sql += " AND session_id != ?"
+                params.append(exclude_session_id)
+            if agent is not None:
+                sql += " AND COALESCE(agent,'hermes') = ?"
+                params.append(agent)
+            row = conn.execute(sql + " ORDER BY last_active DESC LIMIT 1", params).fetchone()
             return row["session_id"] if row else None
         finally:
             conn.close()
@@ -531,13 +630,22 @@ class ContextStore:
     def add_event(self, session_id: str, segment_id: str, event_type: str, role: str,
                   content: str, tool_name: Optional[str] = None, tool_input: Optional[Dict] = None,
                   token_estimate: int = 0, event_id: Optional[str] = None,
-                  tool_call_id: Optional[str] = None) -> Tuple[str, bool]:
+                  tool_call_id: Optional[str] = None,
+                  session_meta: Optional[Dict[str, Any]] = None,
+                  timestamp: Optional[str] = None) -> Tuple[str, bool]:
         """Insert an event. If event_id is provided (deterministic), uses
         INSERT OR IGNORE and returns (event_id, inserted_flag) — inserted_flag
         is False when the row already existed (idempotent re-ingest).
 
         Without event_id, falls back to a fresh uuid4 (legacy behavior) and
-        always returns inserted_flag=True."""
+        always returns inserted_flag=True.
+
+        ``timestamp`` (ISO 8601) is the time of the host event behind this
+        row — a turn is ingested at its Stop, and history is imported long
+        after the fact, so "now" is only the fallback. The lazy `sessions`
+        row takes it for created_at/last_active; an existing row keeps its
+        created_at and only moves last_active forward.
+        """
         if event_id is None:
             event_id = str(uuid.uuid4())
             sql = """INSERT INTO events (id, session_id, segment_id, timestamp, type, role, content, tool_name, tool_input, token_estimate, tool_call_id)
@@ -546,6 +654,8 @@ class ContextStore:
             sql = """INSERT OR IGNORE INTO events (id, session_id, segment_id, timestamp, type, role, content, tool_name, tool_input, token_estimate, tool_call_id)
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""
         now = datetime.datetime.now(tz=datetime.timezone.utc).isoformat()
+        if isinstance(timestamp, str) and timestamp:
+            now = timestamp
 
         conn = self._get_connection()
         # Lazy session row: materialize sessions row in the SAME transaction as
@@ -553,16 +663,22 @@ class ContextStore:
         # least one event exists (or it is a compression rollover)".
         # Without this, callers that skipped create_session() would write events
         # whose session_id has no parent row.
+        meta = session_meta or {}
+        host_meta = meta.get("host_meta")
         conn.execute(
             "INSERT OR IGNORE INTO sessions "
-            "(session_id, parent_id, interface, created_at, last_active, status) "
-            "VALUES (?, NULL, 'unknown', ?, ?, 'active')",
-            (session_id, now, now),
+            "(session_id, parent_id, interface, created_at, last_active, status, agent, cwd, host_meta) "
+            "VALUES (?, NULL, ?, ?, ?, 'active', ?, ?, ?)",
+            (session_id, meta.get("interface") or "unknown", now, now, meta.get("agent"),
+             meta.get("cwd"),
+             json.dumps(host_meta, ensure_ascii=False) if isinstance(host_meta, dict) else host_meta),
         )
         # Refresh last_active on every event so resume picks the right tail.
+        # Never rewind: an imported event older than the row's last activity
+        # leaves it as is (max(last_active, event time)).
         conn.execute(
-            "UPDATE sessions SET last_active=? WHERE session_id=?",
-            (now, session_id),
+            "UPDATE sessions SET last_active=? WHERE session_id=? AND last_active<?",
+            (now, session_id, now),
         )
         cur = conn.execute(
             sql,
@@ -772,11 +888,18 @@ class ContextStore:
             now = datetime.datetime.now(tz=datetime.timezone.utc).isoformat()
             # Materialize sessions row for new_session_id FIRST so any FK-like
             # check or subsequent reader sees a consistent state.
+            inherited = conn.execute(
+                "SELECT agent, cwd, host_meta FROM sessions WHERE session_id = ?",
+                (old_session_id,),
+            ).fetchone()
             conn.execute(
                 "INSERT OR IGNORE INTO sessions "
-                "(session_id, parent_id, interface, created_at, last_active, status) "
-                "VALUES (?, ?, ?, ?, ?, 'active')",
-                (new_session_id, old_session_id, interface, now, now),
+                "(session_id, parent_id, interface, created_at, last_active, status, agent, cwd, host_meta) "
+                "VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?)",
+                (new_session_id, old_session_id, interface, now, now,
+                 inherited["agent"] if inherited else None,
+                 inherited["cwd"] if inherited else None,
+                 inherited["host_meta"] if inherited else None),
             )
             # Scope all metadata updates through the moved event IDs. A substring
             # match on metadata alone can rewrite a completely unrelated session.
@@ -861,7 +984,7 @@ class ContextStore:
             user_rows = conn.execute(
                 "SELECT id, timestamp FROM events "
                 "WHERE session_id = ? AND type = 'user_message' "
-                "ORDER BY timestamp DESC LIMIT ?",
+                "ORDER BY timestamp DESC, rowid DESC LIMIT ?",
                 (session_id, turns),
             ).fetchall()
             user_rows = list(reversed(user_rows))  # chronological order
@@ -877,14 +1000,14 @@ class ContextStore:
                     rows = conn.execute(
                         "SELECT id, type, role, content, tool_name, timestamp, segment_id "
                         "FROM events WHERE session_id = ? AND timestamp >= ? AND timestamp < ? "
-                        "ORDER BY timestamp ASC",
+                        "ORDER BY timestamp, rowid",
                         (session_id, start_ts, end_ts),
                     ).fetchall()
                 else:
                     rows = conn.execute(
                         "SELECT id, type, role, content, tool_name, timestamp, segment_id "
                         "FROM events WHERE session_id = ? AND timestamp >= ? "
-                        "ORDER BY timestamp ASC",
+                        "ORDER BY timestamp, rowid",
                         (session_id, start_ts),
                     ).fetchall()
                 events = []
@@ -917,7 +1040,7 @@ class ContextStore:
             """SELECT id, type, role, content, tool_name, timestamp
             FROM events
             WHERE session_id = ?
-            ORDER BY timestamp DESC LIMIT ?""",
+            ORDER BY timestamp DESC, rowid DESC LIMIT ?""",
             (session_id, limit)
         )
         rows = cursor.fetchall()
@@ -1025,6 +1148,92 @@ class ContextStore:
                 break
         return list(reversed(out))
 
+    # --- Host markers and inbox progress (universal memory) ---
+
+    def add_host_marker(self, session_id: str, kind: str, ts: str,
+                        payload: Optional[Dict[str, Any]] = None) -> None:
+        """Insert one lifecycle marker unless (session, kind, ts) already exists.
+
+        Replaying a queue file re-emits the same markers with the original
+        envelope timestamp, so the no-op branch keeps a retry idempotent.
+        """
+        data = None if payload is None else json.dumps(payload, ensure_ascii=False)
+        conn = self._get_connection()
+        try:
+            conn.execute(
+                "INSERT INTO host_markers (session_id, kind, ts, payload) "
+                "SELECT ?, ?, ?, ? WHERE NOT EXISTS ("
+                "  SELECT 1 FROM host_markers WHERE session_id=? AND kind=? AND ts=?)",
+                (session_id, kind, ts, data, session_id, kind, ts))
+            conn.commit()
+        finally:
+            conn.close()
+
+    def list_host_markers(self, session_id: str) -> List[Dict[str, Any]]:
+        """Markers of one session, oldest first."""
+        conn = self._get_connection()
+        try:
+            rows = conn.execute(
+                "SELECT kind, ts, payload FROM host_markers "
+                "WHERE session_id=? ORDER BY ts, id", (session_id,)).fetchall()
+        finally:
+            conn.close()
+        markers = []
+        for row in rows:
+            payload = row["payload"]
+            if isinstance(payload, str):
+                try:
+                    payload = json.loads(payload)
+                except ValueError:
+                    pass
+            markers.append({"kind": row["kind"], "ts": row["ts"], "payload": payload})
+        return markers
+
+    def set_session_status(self, session_id: str, status: str) -> None:
+        """Set the status of an existing session; unknown sessions are a no-op."""
+        conn = self._get_connection()
+        try:
+            conn.execute(
+                "UPDATE sessions SET status=?, last_active=? WHERE session_id=?",
+                (status, datetime.datetime.now(tz=datetime.timezone.utc).isoformat(), session_id))
+            conn.commit()
+        finally:
+            conn.close()
+
+    def get_inbox_progress(self, inbox_file: str) -> Dict[str, int]:
+        """Bytes and lines consumed from one queue file; zeros when never read."""
+        conn = self._get_connection()
+        try:
+            row = conn.execute(
+                "SELECT byte_offset, lines_done FROM inbox_progress WHERE inbox_file=?",
+                (inbox_file,)).fetchone()
+        finally:
+            conn.close()
+        if not row:
+            return {"byte_offset": 0, "lines_done": 0}
+        return {"byte_offset": int(row["byte_offset"]), "lines_done": int(row["lines_done"])}
+
+    def set_inbox_progress(self, inbox_file: str, byte_offset: int, lines_done: int) -> None:
+        conn = self._get_connection()
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO inbox_progress "
+                "(inbox_file, byte_offset, lines_done, updated_at) VALUES (?, ?, ?, ?)",
+                (inbox_file, int(byte_offset), int(lines_done),
+                 datetime.datetime.now(tz=datetime.timezone.utc).isoformat()))
+            conn.commit()
+        finally:
+            conn.close()
+
+    def delete_inbox_progress(self, inbox_file: str) -> None:
+        """Forget one queue file; used when its fully processed file is removed."""
+        conn = self._get_connection()
+        try:
+            conn.execute("DELETE FROM inbox_progress WHERE inbox_file=?", (inbox_file,))
+            conn.commit()
+        finally:
+            conn.close()
+
     # --- Segment manifest (used by list_segments tool) ---
 
     def list_segments(self, session_id: str, limit: int = 10) -> List[Dict[str, Any]]:
@@ -1063,12 +1272,12 @@ class ContextStore:
                 seg_id = r["segment_id"]
                 last_user = conn.execute(
                     "SELECT content FROM events WHERE session_id = ? AND segment_id = ? "
-                    "AND type = 'user_message' ORDER BY timestamp DESC LIMIT 1",
+                    "AND type = 'user_message' ORDER BY timestamp DESC, rowid DESC LIMIT 1",
                     (session_id, seg_id)
                 ).fetchone()
                 first_user = conn.execute(
                     "SELECT content FROM events WHERE session_id = ? AND segment_id = ? "
-                    "AND type = 'user_message' ORDER BY timestamp ASC LIMIT 1",
+                    "AND type = 'user_message' ORDER BY timestamp, rowid LIMIT 1",
                     (session_id, seg_id)
                 ).fetchone()
                 # Per-type breakdown for this segment.
@@ -1118,7 +1327,7 @@ class ContextStore:
             rows = conn.execute(
                 "SELECT id, type, role, content, tool_name, timestamp "
                 "FROM events WHERE session_id = ? AND segment_id = ? "
-                "ORDER BY timestamp ASC",
+                "ORDER BY timestamp, rowid",
                 (session_id, segment_id)
             ).fetchall()
         finally:

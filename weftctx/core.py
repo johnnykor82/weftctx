@@ -1,4 +1,5 @@
 import copy
+import datetime
 import json
 import logging
 import os
@@ -73,6 +74,9 @@ from . import segmenter
 from . import graph
 from . import compressor
 from . import enrichment
+from . import health
+from . import backfill
+from . import plan as plan_module
 
 from concurrent.futures import ThreadPoolExecutor as _ThreadPoolExecutor
 
@@ -80,6 +84,11 @@ logger = logging.getLogger(__name__)
 
 PLUGIN_DIR = config_module.PLUGIN_DIR
 DEFAULT_DB_PATH = os.path.join(PLUGIN_DIR, "db", "plugin.db")
+
+# One LIMITED-mode warning per process: a host creates several cores (plugin,
+# worker, one per MCP server) and the message is about the installation, not
+# about a core.
+LIMITED_MODE_WARNED = False
 
 # Per-session write locks (spec: Component 3 — per-session mutex).
 # `_session_locks_dict_lock` (A2) protects insertions into the dict so that
@@ -107,6 +116,60 @@ def _serialize_engine(method):
     return wrapped
 
 
+def _warn_limited_mode(config) -> None:
+    """One warning per process when a service the engine is designed to use is absent."""
+    global LIMITED_MODE_WARNED
+    if LIMITED_MODE_WARNED:
+        return
+    capabilities = list(config_module.cfg_value(config, "adapter_capabilities") or [])
+    missing = health.missing_services(config, memory_only=capabilities == ["memory"])
+    if not missing:
+        return
+    LIMITED_MODE_WARNED = True
+    logger.warning(
+        "WeftCtx runs in LIMITED mode — not configured: %s. The engine is designed "
+        "to run with all three services.", health.describe_missing(missing),
+    )
+
+
+# Private key the worker puts on every transcript message: the time of the
+# host event behind it. It is not message content and must never reach a
+# prompt or a stored event.
+MESSAGE_TS_KEY = "_weftctx_ts"
+
+
+def _iso_timestamp(value: Any) -> Optional[str]:
+    """The value back when it parses as ISO 8601, else None."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        datetime.datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return value
+
+
+def _split_message_timestamps(messages: List[Dict[str, Any]]):
+    """Drop MESSAGE_TS_KEY from messages and return it per message position.
+
+    The positions index into ``messages`` as given, which is what ingestion
+    uses (``msg_idx``) before it slices the batch. Without the key the very
+    same list comes back, so hosts that do not stamp messages are untouched.
+    """
+    stamps: Dict[int, str] = {}
+    cleaned: Optional[List[Dict[str, Any]]] = None
+    for index, message in enumerate(messages or []):
+        if not isinstance(message, dict) or MESSAGE_TS_KEY not in message:
+            continue
+        if cleaned is None:
+            cleaned = list(messages)
+        cleaned[index] = {key: value for key, value in message.items() if key != MESSAGE_TS_KEY}
+        stamp = _iso_timestamp(message.get(MESSAGE_TS_KEY))
+        if stamp:
+            stamps[index] = stamp
+    return (messages if cleaned is None else cleaned), stamps
+
+
 class WeftCore:
     """Host-agnostic WeftCtx engine: ingest, memory, retrieval, context assembly.
 
@@ -129,9 +192,12 @@ class WeftCore:
     protect_first_n: int = 3
     protect_last_n: int = 6
 
-    def __init__(self, db_path: str = DEFAULT_DB_PATH, config: config_module.PluginConfig = None):
+    def __init__(self, db_path: str = DEFAULT_DB_PATH, config: config_module.PluginConfig = None,
+                 agent: str = "hermes"):
         super().__init__()
         self._lifecycle_lock = threading.RLock()
+        self.agent = agent
+        self._session_meta = None
         self._replay_pending = False
         self._resume_replay_pending = False
         self._event_id_nonce = None
@@ -223,13 +289,17 @@ class WeftCore:
         self._hermes_llm: Dict[str, str] = {}
         self.sawtooth = sawtooth.SawtoothAssembler(self)
         self.enricher = enrichment.LLMEnricher(self.config, hermes_llm=self._hermes_llm,
-                                               host_llm_resolver=self._host_llm_call)
+                                               host_llm_resolver=self._host_llm_call,
+                                               health=health.for_db(db_path))
         # Memory-tool consecutive-call counter — drives [CHECKPOINT] injection.
         # Reset to 0 by any "useful" tool call (Edit/Write/Bash with side effects)
         # or by an assistant text response longer than ~200 tokens.
         self._consecutive_memory_calls = 0
         self._pending_checkpoint: Optional[str] = None
         self._last_enrichment_turn = -1
+        # Tool calls ingested since the last enrichment submission: the second
+        # trigger of the memory-only hosts, which see work only as tool calls.
+        self._tool_calls_since_enrichment = 0
         # Background embedding executor — moves Jina batch HTTP off the
         # synchronous compress() hot path. Single worker so we don't hammer
         # the local embedding server with parallel batches.
@@ -261,6 +331,10 @@ class WeftCore:
         # either re-embed everything or warn, depending on reindex_on_model_change.
         self._check_and_reindex_embeddings()
 
+        # §12: say plainly, once per process, when the engine has no embedding,
+        # reranker or enrichment service and therefore runs at reduced quality.
+        _warn_limited_mode(self.config)
+
     @property
     def current_segment_id(self):
         return self._current_segment_id
@@ -291,7 +365,7 @@ class WeftCore:
             rows = conn.execute(
                 "SELECT id,tool_call_id FROM events WHERE session_id=? AND type='tool_call' "
                 "AND NOT EXISTS (SELECT 1 FROM execution_graph g WHERE g.from_event_id=events.id "
-                "AND g.edge_type='tool_output') ORDER BY timestamp,id", (self.session_id,))
+                "AND g.edge_type='tool_output') ORDER BY timestamp,rowid", (self.session_id,))
             for row in rows:
                 if row["tool_call_id"]:
                     self._pending_tool_calls[row["tool_call_id"]] = row["id"]
@@ -302,7 +376,7 @@ class WeftCore:
                 "AND timestamp > COALESCE((SELECT MAX(timestamp) FROM events "
                 "WHERE session_id=? AND type='assistant_message'), '') "
                 "AND NOT EXISTS (SELECT 1 FROM execution_graph g WHERE g.from_event_id=events.id "
-                "AND g.edge_type='decision') ORDER BY timestamp,id",
+                "AND g.edge_type='decision') ORDER BY timestamp,rowid",
                 (self.session_id, self.session_id))
             self._last_tool_outputs = [row["id"] for row in outputs]
         finally:
@@ -351,7 +425,7 @@ class WeftCore:
         try:
             rows = conn.execute(
                 "SELECT id,role,type,content,tool_call_id FROM events WHERE session_id=? "
-                "ORDER BY timestamp,id", (self.session_id,)).fetchall()
+                "ORDER BY timestamp,rowid", (self.session_id,)).fetchall()
             # Only retained history at a lifecycle boundary is eligible.
             # Recovered legacy text is appended later, and compression can
             # reorder history, so chronology cannot align distinct payloads.
@@ -486,7 +560,13 @@ class WeftCore:
           configured model. Progress logged every 100 events.
         - Otherwise → log a warning that retrieval may degrade until the user
           either reindexes or reverts the model.
+
+        Without embeddings (§12 LIMITED mode) there is nothing to re-embed, so
+        the check returns at once: old vectors are dropped by `weftctx reindex`
+        or by the backfill once the service is back.
         """
+        if not self.indexer.embedding_enabled:
+            return
         configured_model = self.indexer.model_id
         try:
             conn = self.store._get_connection()
@@ -525,48 +605,22 @@ class WeftCore:
             logger.error(f"Reindex failed: {e}")
 
     def _reindex_under_model(self, target_model: str, stale_models: set) -> None:
-        """Drop embeddings for stale models and re-embed all events under target_model."""
+        """Drop embeddings for stale models and re-embed all events under target_model.
+
+        `stale_models` is everything but `target_model`; the deletion itself
+        lives in `backfill.drop_other_models`, shared with `weftctx reindex
+        --drop-old`.
+        """
+        removed = backfill.drop_other_models(self.indexer.db_path, target_model)
+        if removed:
+            logger.info(f"Reindex: dropped {removed} stale embeddings (models {sorted(stale_models)}).")
+
         conn = self.store._get_connection()
         try:
-            placeholders = ",".join("?" for _ in stale_models)
-            stale_list = list(stale_models)
-
-            cur = conn.execute(
-                f"SELECT event_id FROM embedding_index WHERE embedding_model_id IN ({placeholders})",
-                stale_list,
-            )
-            stale_event_ids = [r[0] for r in cur.fetchall()]
-
-            if stale_event_ids:
-                cur = conn.execute(
-                    f"SELECT rowid FROM vec_items_meta WHERE embedding_model_id IN ({placeholders})",
-                    stale_list,
-                )
-                stale_rowids = [r[0] for r in cur.fetchall()]
-                if stale_rowids:
-                    rid_placeholders = ",".join("?" for _ in stale_rowids)
-                    try:
-                        conn.execute(
-                            f"DELETE FROM vec_items WHERE rowid IN ({rid_placeholders})",
-                            stale_rowids,
-                        )
-                    except Exception as e:
-                        logger.warning(f"Reindex: vec_items delete failed: {e}")
-                    conn.execute(
-                        f"DELETE FROM vec_items_meta WHERE embedding_model_id IN ({placeholders})",
-                        stale_list,
-                    )
-                conn.execute(
-                    f"DELETE FROM embedding_index WHERE embedding_model_id IN ({placeholders})",
-                    stale_list,
-                )
-                conn.commit()
-                logger.info(f"Reindex: dropped {len(stale_event_ids)} stale embeddings.")
-
             cur = conn.execute(
                 "SELECT id, segment_id, content, type, token_estimate FROM events "
                 "WHERE content IS NOT NULL AND length(trim(content)) > 5 "
-                "ORDER BY timestamp ASC"
+                "ORDER BY timestamp, rowid"
             )
             events_to_embed = cur.fetchall()
         finally:
@@ -608,8 +662,10 @@ class WeftCore:
     def name(self) -> str:
         return "weftctx"
 
-    def _maybe_enrich(self, segment_changed: bool) -> None:
-        """Hybrid trigger: every N turns OR on segment boundary.
+    def _maybe_enrich(self, segment_changed: bool, force: bool = False,
+                      count_tool_calls: bool = False) -> None:
+        """Hybrid trigger: every N turns, on segment boundary, and for the
+        memory-only hosts (``count_tool_calls``) every M tool calls.
 
         Two-phase: (1) merge any finished background enrichment future into
         `_current_state`; (2) if due and no future is in flight, submit a new
@@ -641,24 +697,35 @@ class WeftCore:
             return
 
         every_n = int(self.config.get("enricher_every_n_turns") or config_module.DEFAULT_CONFIG["enricher_every_n_turns"])
+        every_n_calls = int(self.config.get("enricher_every_n_tool_calls") or 0)
         on_boundary = bool(self.config.get("enricher_on_segment_boundary"))
         turn = self._current_state.get("turn_count", 0)
+        calls = self._tool_calls_since_enrichment
 
         boundary_trigger = on_boundary and segment_changed
         every_n_trigger = every_n > 0 and (turn - max(self._last_enrichment_turn, 0)) >= every_n
+        calls_trigger = count_tool_calls and every_n_calls > 0 and calls >= every_n_calls
         if turn < 1:
             logger.info(f"Enricher: skip — turn_count={turn} (<1, nothing to enrich yet)")
             return
-        if not (boundary_trigger or every_n_trigger):
+        if not (force or boundary_trigger or every_n_trigger or calls_trigger):
             logger.info(
                 f"Enricher: skip — turn={turn}, last_run={self._last_enrichment_turn}, "
-                f"every_n={every_n}, segment_changed={segment_changed}"
+                f"every_n={every_n}, tool_calls={calls}/{every_n_calls}, "
+                f"segment_changed={segment_changed}"
             )
             return
+        if force:
+            trigger = "forced"
+        elif boundary_trigger:
+            trigger = "boundary"
+        elif every_n_trigger:
+            trigger = f"every_{every_n}"
+        else:
+            trigger = f"tool_calls_{calls}"
         logger.info(
             f"Enricher: SUBMITTING (bg) — endpoint={resolved.get('endpoint')!r} "
-            f"model={resolved.get('model')!r} turn={turn} "
-            f"trigger={'boundary' if boundary_trigger else f'every_{every_n}'}"
+            f"model={resolved.get('model')!r} turn={turn} trigger={trigger}"
         )
 
         max_turns = int(self.config.get("enricher_max_history_turns") or config_module.DEFAULT_CONFIG["enricher_max_history_turns"])
@@ -677,6 +744,7 @@ class WeftCore:
                 logger.warning(f"Enricher: bg enrich() raised: {e}")
                 return None
 
+        self._tool_calls_since_enrichment = 0
         try:
             self._enrichment_future = self._enrichment_executor.submit(_bg_enrich)
             self._enrichment_pending_turn = turn
@@ -1058,6 +1126,36 @@ class WeftCore:
         """Record a finished turn (host-neutral name for on_turn_complete)."""
         self.on_turn_complete(messages, usage=usage)
 
+    @_serialize_engine
+    def set_plan(self, plan: Dict[str, Any]) -> None:
+        """Record the plan the agent keeps for itself; its goal leads the state."""
+        try:
+            self._current_state["plan"] = plan
+            plan_goal = plan_module.goal(plan)
+            if plan_goal:
+                self._current_state["goal"] = plan_goal
+            if self.session_id:
+                self.store.commit_state(self.session_id, self._current_state)
+            logger.info(f"set_plan: goal={self._current_state.get('goal')!r}")
+        except Exception as e:
+            logger.warning(f"set_plan failed: {e}")
+
+    @_serialize_engine
+    def enrich_if_due(self, force: bool = False) -> None:
+        """Run the enrichment model now when one of its triggers fires."""
+        try:
+            self._maybe_enrich(False, force=force, count_tool_calls=True)
+        except Exception as e:
+            logger.warning(f"enrich_if_due failed: {e}")
+
+    @_serialize_engine
+    def collect_enrichment(self) -> None:
+        """Merge a finished background enrichment into the saved state."""
+        try:
+            self._collect_finished_enrichment()
+        except Exception as e:
+            logger.warning(f"collect_enrichment failed: {e}")
+
     def select_context(
         self,
         request_messages: List[Dict[str, Any]],
@@ -1195,6 +1293,7 @@ class WeftCore:
         3. Index embeddings
         4. Optionally assemble context package within token budget
         """
+        messages, message_timestamps = _split_message_timestamps(messages)
         logger.info(
             f"{caller} called: messages={len(messages)}, current_tokens={current_tokens}, "
             f"budget={self._budget_tokens}, assemble={assemble}"
@@ -1351,7 +1450,7 @@ class WeftCore:
                 if not effective_previous:
                     try:
                         effective_previous = self.store.find_last_active_session(
-                            exclude_session_id=hermes_sid
+                            exclude_session_id=hermes_sid, agent=self.agent
                         )
                         if effective_previous:
                             logger.info(
@@ -1484,6 +1583,7 @@ class WeftCore:
                 for offset, msg in enumerate(new_messages):
                     msg_idx = base_idx + offset
                     current_incoming = new_user_input and msg_idx == len(messages) - 1
+                    event_ts = message_timestamps.get(msg_idx)
                     # A replay must not re-run a hard topic switch before dedup.
                     preview = parser.parse_message_to_event(msg, self.session_id, self.current_segment_id)
                     replay_user = (not current_incoming and msg.get("role") == "user" and preview and
@@ -1530,6 +1630,8 @@ class WeftCore:
                             tool_name=ev["tool_name"], tool_input=ev["tool_input"],
                             token_estimate=ev["token_estimate"], event_id=det_id,
                             tool_call_id=ev.get("tool_call_id"),
+                            session_meta=self._session_meta,
+                            timestamp=event_ts,
                         )
                         if (self._active_turn_start_index is not None and
                                 msg_idx >= self._active_turn_start_index):
@@ -1541,19 +1643,21 @@ class WeftCore:
 
                         # Collect embedding work; one batched HTTP call later,
                         # then ship the persist step to a background thread
-                        # so compress() doesn't wait on Jina.
-                        text_for_embedding = ev["content"]
-                        if ev["type"] == "tool_output" and text_for_embedding:
-                            text_for_embedding = compressor.summarize_for_embedding(
-                                text_for_embedding,
-                                threshold_tokens=self.config.get("tool_output_compress_threshold_tokens"),
-                                summary_tokens=self.config.get("tool_output_summary_tokens"),
-                            )
-                        if text_for_embedding and len(text_for_embedding.strip()) > 5:
-                            pending_embeddings.append((
-                                event_id, ev["segment_id"], text_for_embedding,
-                                self.indexer.model_id, ev["token_estimate"], ev["type"],
-                            ))
+                        # so compress() doesn't wait on Jina. Without embeddings
+                        # (LIMITED mode) nothing is collected and no call is made.
+                        if self.indexer.embedding_enabled:
+                            text_for_embedding = ev["content"]
+                            if ev["type"] == "tool_output" and text_for_embedding:
+                                text_for_embedding = compressor.summarize_for_embedding(
+                                    text_for_embedding,
+                                    threshold_tokens=self.config.get("tool_output_compress_threshold_tokens"),
+                                    summary_tokens=self.config.get("tool_output_summary_tokens"),
+                                )
+                            if text_for_embedding and len(text_for_embedding.strip()) > 5:
+                                pending_embeddings.append((
+                                    event_id, ev["segment_id"], text_for_embedding,
+                                    self.indexer.model_id, ev["token_estimate"], ev["type"],
+                                ))
 
                         self._record_graph_edges(ev, event_id)
 
@@ -1890,8 +1994,10 @@ class WeftCore:
                 self._bootstrap_probe_done = True
                 try:
                     probe_k = int(self.config.get("bootstrap_probe_k") or config_module.DEFAULT_CONFIG["bootstrap_probe_k"])
+                    isolated = config_module.agent_settings(self.config, self.agent)["read"] == "isolated"
                     cross = self.indexer.search_global(
-                        current_user_message, top_k=probe_k
+                        current_user_message, top_k=probe_k,
+                        **({"agents": [self.agent]} if isolated else {}),
                     ) or []
                     cross = [
                         r for r in cross
@@ -2097,6 +2203,7 @@ class WeftCore:
                 self._current_state["current_step"] = content[:300]
         elif ev["type"] == "tool_call":
             self._current_state["last_tool"] = ev["tool_name"]
+            self._tool_calls_since_enrichment += 1
         elif ev["type"] == "tool_output":
             content = ev["content"]
             if content:
@@ -2136,6 +2243,12 @@ class WeftCore:
         old_session_id = str(kwargs.get("old_session_id") or "")
         previous_session_id = self.session_id
         interface = kwargs.get("platform", "unknown")
+        self._session_meta = {
+            "interface": kwargs.get("platform") or None,
+            "agent": kwargs.get("agent") or (None if self.agent == "hermes" else self.agent),
+            "cwd": kwargs.get("cwd") or None,
+            "host_meta": kwargs.get("host_meta") or None,
+        }
         # A5: cache for compress() fallback if hermes_logging thread-local is
         # missing. Set early so even an early return path leaves a usable hint.
         self._pending_session_id = session_id
@@ -2605,7 +2718,7 @@ class WeftCore:
             cursor = conn.execute(
                 "SELECT id, type, role, content, tool_name, tool_input, timestamp "
                 "FROM events WHERE session_id = ? AND type IN ('tool_call', 'tool_output') "
-                "ORDER BY timestamp ASC",
+                "ORDER BY timestamp, rowid",
                 (session_id,)
             )
             rows = cursor.fetchall()

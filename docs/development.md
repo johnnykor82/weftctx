@@ -6,8 +6,8 @@ This document explains how to set up the development environment, run tests, and
 
 1.  **Clone the repository** (if you haven't):
     ```bash
-    git clone https://github.com/johnnykor82/hermes-mneme.git
-    cd hermes-mneme
+    git clone https://github.com/johnnykor82/weftctx.git
+    cd weftctx
     ```
 
 2.  **Create a virtual environment**:

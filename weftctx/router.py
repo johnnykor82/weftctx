@@ -1,15 +1,23 @@
+import hashlib
 import json
 import logging
 import math
+import os
 import re
+import tempfile
+import threading
+import time
 import requests
-from typing import List, Dict, Any, Optional
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from typing import List, Dict, Any, Optional, Tuple
 from dataclasses import dataclass, field
 
 from . import classifier
 from . import index
 from . import store
 from . import graph
+from . import health
 from .config import DEFAULT_CONFIG, cfg_value
 
 logger = logging.getLogger(__name__)
@@ -144,6 +152,291 @@ def rank_recency_scores(items, plateau: float = 0.05, mid: float = 0.25,
     return out
 
 
+def rerank_slices(documents: List[str], max_chars: int) -> List[Tuple[int, int]]:
+    """Consecutive ``[(start, end), …]`` slices whose characters sum to ≤ max_chars.
+
+    ``max_chars <= 0`` (or a pool that fits) is one slice; a single document
+    longer than the limit goes alone. Each document lands in exactly one slice.
+    """
+    total = len(documents)
+    if total == 0:
+        return []
+    if not max_chars or max_chars <= 0:
+        return [(0, total)]
+    slices: List[Tuple[int, int]] = []
+    start = 0
+    size = 0
+    for index, document in enumerate(documents):
+        length = len(document)
+        if length > max_chars:
+            if start < index:
+                slices.append((start, index))
+            slices.append((index, index + 1))
+            start = index + 1
+            size = 0
+            continue
+        if start < index and size + length > max_chars:
+            slices.append((start, index))
+            start = index
+            size = 0
+        size += length
+    if start < total:
+        slices.append((start, total))
+    return slices
+
+
+# §22: the reranker's safety filter rejects some real texts from memory with a
+# 422 ("input rejected by content safety screening") — the free NVIDIA endpoint
+# and the OpenRouter fallback alike. A rejected text is remembered, so later
+# searches neither send it again nor repeat the split that found it.
+# §22.1: the memory is shared through `reranker-rejected.txt` next to the
+# database, one sha1 per line. The Hermes gateway and one MCP server per agent
+# session are separate processes, and without the file every new session would
+# pay for the same search again.
+REJECTION_MEMORY_SIZE = 2000
+REJECTION_FILE_NAME = "reranker-rejected.txt"
+# Rejected pieces split at once per round after the first (smallest first).
+REJECTION_SPLIT_FOCUS = 4
+
+
+class RejectionMemory:
+    """Fingerprints of the texts the reranker's filter refused, per database folder.
+
+    The in-process LRU is the cache; the file is what processes and restarts
+    share. A line is one `_rejection_key`. Nothing here raises: a missing or
+    unreadable file just leaves the in-process cache working.
+    """
+
+    def __init__(self, path: Optional[str] = None):
+        self.path = path or None
+        self._lock = threading.Lock()
+        self._keys: "OrderedDict[str, None]" = OrderedDict()
+        self._stamp: Optional[Tuple[int, int]] = None
+
+    def known(self, key: str) -> bool:
+        """True when this text was rejected before; counts as a fresh use (LRU)."""
+        with self._lock:
+            self._refresh_locked()
+            if key not in self._keys:
+                return False
+            self._keys.move_to_end(key)
+            return True
+
+    def remember(self, key: str) -> None:
+        """Remember one rejected text: in memory at once, then one line in the file."""
+        with self._lock:
+            self._refresh_locked()
+            self._keys[key] = None
+            self._keys.move_to_end(key)
+            self._trim_locked()
+            self._append_locked(key)
+
+    def count(self) -> int:
+        with self._lock:
+            self._refresh_locked()
+            return len(self._keys)
+
+    def forget(self) -> None:
+        """Drop the in-process memory; the file stays and is read again on the next look."""
+        with self._lock:
+            self._keys.clear()
+            self._stamp = None
+
+    # --- persistence -------------------------------------------------------
+
+    def _refresh_locked(self) -> None:
+        """Re-read the file only when its mtime (or size) changed since the last read."""
+        if not self.path:
+            return
+        try:
+            stat = os.stat(self.path)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            logger.debug("Rejected reranker texts %s: %s", self.path, exc)
+            return
+        stamp = (stat.st_mtime_ns, stat.st_size)
+        if stamp == self._stamp:
+            return
+        try:
+            with open(self.path, "r", encoding="utf-8", errors="replace") as handle:
+                lines = handle.read().splitlines()
+        except OSError as exc:
+            logger.debug("Rejected reranker texts %s: %s", self.path, exc)
+            return
+        for line in lines:
+            key = line.strip()
+            if key:
+                self._keys[key] = None
+                self._keys.move_to_end(key)
+        self._trim_locked()
+        self._stamp = stamp
+
+    def _trim_locked(self) -> None:
+        while len(self._keys) > REJECTION_MEMORY_SIZE:
+            self._keys.popitem(last=False)
+
+    def _append_locked(self, key: str) -> None:
+        """One line per rejection in a single append; a grown file is rewritten."""
+        if not self.path:
+            return
+        try:
+            with open(self.path, "a", encoding="utf-8") as handle:
+                handle.write(key + "\n")
+            # The file changed under us (another process may have written too):
+            # read it again on the next look rather than trust this process.
+            self._stamp = None
+            stat = os.stat(self.path)
+            # A line is 40 hex digits plus a newline, so the size is the line count.
+            if stat.st_size > 2 * REJECTION_MEMORY_SIZE * 41:
+                self._rewrite_locked()
+        except OSError as exc:
+            logger.debug("Rejected reranker texts %s: %s", self.path, exc)
+
+    def _rewrite_locked(self) -> None:
+        """Keep the newest REJECTION_MEMORY_SIZE lines: temp file plus os.replace."""
+        path = self.path
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as handle:
+                lines = [line.strip() for line in handle.read().splitlines() if line.strip()]
+            kept = lines[-REJECTION_MEMORY_SIZE:]
+            handle_fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(path) or ".",
+                                                   prefix=".reranker-rejected.", suffix=".tmp")
+            try:
+                with os.fdopen(handle_fd, "w", encoding="utf-8") as out:
+                    out.write("".join(key + "\n" for key in kept))
+                    out.flush()
+                    os.fsync(out.fileno())
+                os.replace(tmp_path, path)
+            except Exception:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                raise
+            stat = os.stat(path)
+            self._stamp = (stat.st_mtime_ns, stat.st_size)
+        except OSError as exc:
+            logger.debug("Rejected reranker texts %s: %s", path, exc)
+
+
+_memories: Dict[str, RejectionMemory] = {}
+_memories_lock = threading.Lock()
+
+
+def rejection_path_for_db(db_path: Optional[str]) -> Optional[str]:
+    """`reranker-rejected.txt` in the database folder; None for in-memory databases."""
+    if not db_path or db_path == ":memory:":
+        return None
+    return os.path.join(os.path.dirname(os.path.abspath(db_path)), REJECTION_FILE_NAME)
+
+
+def rejection_memory(path: Optional[str] = None) -> RejectionMemory:
+    """Process-wide instance per path — one memory object per database folder."""
+    key = path or "<memory>"
+    with _memories_lock:
+        instance = _memories.get(key)
+        if instance is None:
+            instance = RejectionMemory(path)
+            _memories[key] = instance
+        return instance
+
+
+def _rejection_key(endpoint: str, model: str, document: str) -> str:
+    """Fingerprint of one text as sent: its endpoint, model and the text itself."""
+    text = "\n".join((str(endpoint), str(model), str(document)))
+    return hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()
+
+
+def _rejection_known(endpoint: str, model: str, document: str,
+                     memory: Optional[RejectionMemory] = None) -> bool:
+    """True when this text was rejected before; counts as a fresh use (LRU)."""
+    key = _rejection_key(endpoint, model, document)
+    return (memory or rejection_memory()).known(key)
+
+
+def _remember_rejection(endpoint: str, model: str, document: str,
+                        memory: Optional[RejectionMemory] = None) -> None:
+    """Remember one rejected text: in memory and in the shared file."""
+    key = _rejection_key(endpoint, model, document)
+    (memory or rejection_memory()).remember(key)
+
+
+def _rejection_count(memory: Optional[RejectionMemory] = None) -> int:
+    return (memory or rejection_memory()).count()
+
+
+def _forget_rejections() -> None:
+    """Drop the in-process memory of every database (tests); the files stay."""
+    with _memories_lock:
+        instances = list(_memories.values())
+    for instance in instances:
+        instance.forget()
+
+
+# §22.1: one scale for every part. NVIDIA returns the model's raw logit; the
+# same model behind OpenRouter returns sigmoid(logit) in 0..1. Merged parts
+# from both providers would rank −2.2 below 0.02, so every answer that is
+# NVIDIA's (LiteLLM names the base in a header) or holds a score outside 0..1
+# has all its scores put through the same sigmoid. Inside one part the order
+# never changes; the callers see only 0..1.
+NVIDIA_BASE_MARK = "nvidia.com"
+
+
+def _sigmoid(value: float) -> float:
+    """1/(1+e^-x) without an overflowing exponent at either end."""
+    if value >= 0:
+        return 1.0 / (1.0 + math.exp(-value))
+    return math.exp(value) / (1.0 + math.exp(value))
+
+
+def _number(value: Any) -> Optional[float]:
+    """The value as a finite float, or None (booleans are not scores)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def _one_scale(data: Any, headers: Any) -> None:
+    """Put one answered part on the 0..1 scale, in place (the parsed json is ours)."""
+    if not isinstance(data, dict):
+        return
+    cells: List[Tuple[Any, Any]] = []
+    results = data.get("results")
+    if isinstance(results, list):
+        for item in results:
+            if not isinstance(item, dict):
+                continue
+            for name in ("relevance_score", "score"):
+                if name in item:
+                    cells.append((item, name))
+                    break
+    elif isinstance(data.get("scores"), list):
+        scores = data["scores"]
+        cells = [(scores, index) for index in range(len(scores))]
+    else:
+        return
+    values = [number for number in (_number(cell[key]) for cell, key in cells)
+              if number is not None]
+    if not values:
+        return
+    base = ""
+    if headers is not None:
+        try:
+            base = str(headers.get("x-litellm-model-api-base") or "")
+        except Exception:
+            base = ""
+    if NVIDIA_BASE_MARK not in base.lower() and all(0.0 <= value <= 1.0 for value in values):
+        return
+    for cell, key in cells:
+        number = _number(cell[key])
+        if number is not None:
+            cell[key] = _sigmoid(number)
+
+
 class ContextRouter:
     """Assembles context package for the next LLM call."""
 
@@ -158,6 +451,33 @@ class ContextRouter:
         self.reference_time = None
         self._rerank_spent = 0.0
         logger.info("ContextRouter initialized")
+
+    def _service_health(self) -> health.ServiceHealth:
+        """The shared breaker for the reranker.
+
+        Built lazily: the router is sometimes constructed without `__init__`
+        (tests) and the indexer may only appear after construction.
+        """
+        cached = getattr(self, "_health_instance", None)
+        if cached is None:
+            db_path = getattr(getattr(self, "indexer", None), "db_path", None)
+            cached = health.for_db(db_path) if db_path else health.ServiceHealth(None)
+            self._health_instance = cached
+        return cached
+
+    def _rejection_memory(self) -> RejectionMemory:
+        """The rejection memory of this router's database folder (§22.1).
+
+        Built lazily like `_service_health`: the router is sometimes built
+        without `__init__`, and without an indexer there is no database folder
+        — then the memory lives in the process only.
+        """
+        cached = getattr(self, "_rejection_memory_instance", None)
+        if cached is None:
+            db_path = getattr(getattr(self, "indexer", None), "db_path", None)
+            cached = rejection_memory(rejection_path_for_db(db_path))
+            self._rejection_memory_instance = cached
+        return cached
 
     def _cfg(self, key: str, default=None):
         """Registry keys fall back to DEFAULT_CONFIG; `default` is for other keys."""
@@ -599,6 +919,166 @@ class ContextRouter:
         if limit > 0:
             payload[param] = limit
 
+    def _post_rerank(self, endpoint: str, model: str, query: str, documents: List[str],
+                     headers: Dict[str, str], timeout: Tuple[float, Any],
+                     deadline: Optional[float]
+                     ) -> Tuple[List[Tuple[List[int], Any]], List[int], List[int], int, int]:
+        """POST the reranker one request per character-limited part of documents.
+
+        One part is a plain request in the calling thread (the old behaviour);
+        several go out in parallel, at most ``mcp.max_parallel`` at a time. A
+        part answered with an input rejection (a 422 from the safety filter) is
+        not a failure: it is split in two halves and re-sent, round by round,
+        until the rejected part is a single document — that document stays
+        unscored and is remembered. At most ``reranker_rejection_retries``
+        requests are spent on that after the first round; zero means no
+        splitting at all. Before every round the documents with an already
+        known text are dropped from the parts, so a copy of a text found in an
+        earlier round costs no request. Any other error fails the whole batch.
+
+        Returns ``(parts, rejected, unresolved, extra, known)``. ``parts`` is
+        ``(global document indexes, parsed json)`` per answered request, so
+        result index ``i`` of a request means ``indexes[i]``; ``rejected`` and
+        ``unresolved`` are global document indexes in document order;
+        ``extra`` counts the requests sent after the first round; ``known`` is
+        how many of the rejected documents the memory already held.
+        """
+        connect, read = timeout[0], timeout[1]
+        try:
+            limit = int(self._cfg("reranker_max_request_chars") or 0)
+        except (TypeError, ValueError):
+            limit = 0
+        try:
+            retries = int(self._cfg("reranker_rejection_retries") or 0)
+        except (TypeError, ValueError):
+            retries = 0
+
+        parts: List[Tuple[List[int], Any]] = []
+        rejected: List[int] = []
+        unresolved: List[int] = []
+        known = 0
+        memory = self._rejection_memory()
+        send: List[int] = []
+        for index, document in enumerate(documents):
+            if _rejection_known(endpoint, model, document, memory):
+                rejected.append(index)
+                known += 1
+            else:
+                send.append(index)
+        sending = [documents[index] for index in send]
+        pending = [[send[start + offset] for offset in range(end - start)]
+                   for start, end in rerank_slices(sending, limit)]
+        started = time.monotonic()
+        extra = 0
+        round_number = 0
+
+        def one(indexes: List[int]) -> Tuple[List[int], Any, Optional[Exception]]:
+            payload = {
+                "model": model,
+                "query": query,
+                "documents": [documents[index] for index in indexes],
+            }
+            self._add_limit_param(payload)
+            try:
+                response = requests.post(endpoint, json=payload, headers=headers,
+                                         timeout=(connect, read))
+                response.raise_for_status()
+                data = response.json()
+                # §22.1: parts from NVIDIA and OpenRouter come on two scales.
+                _one_scale(data, getattr(response, "headers", None))
+                return indexes, data, None
+            except Exception as exc:
+                return indexes, None, exc
+
+        def dispatch(batch: List[List[int]]) -> List[Tuple[List[int], Any, Optional[Exception]]]:
+            if len(batch) == 1:
+                return [one(batch[0])]
+            try:
+                parallel = int(self._cfg("mcp_max_parallel") or 0)
+            except (TypeError, ValueError):
+                parallel = 0
+            workers = min(len(batch), max(1, parallel))
+            with ThreadPoolExecutor(max_workers=workers,
+                                    thread_name_prefix="weftctx-rerank") as pool:
+                futures = [pool.submit(one, indexes) for indexes in batch]
+                return [future.result() for future in futures]
+
+        while pending:
+            # §22.1: a text found rejected by an earlier round — and any copy
+            # of it — leaves every pending part without its own request.
+            resend: List[List[int]] = []
+            for indexes in pending:
+                keep: List[int] = []
+                for index in indexes:
+                    if _rejection_known(endpoint, model, documents[index], memory):
+                        rejected.append(index)
+                    else:
+                        keep.append(index)
+                if keep:
+                    resend.append(keep)
+            pending = resend
+            if not pending:
+                break
+            now = time.monotonic()
+            if deadline is not None:
+                if now >= deadline:
+                    break
+                read = min(read, deadline - now)
+            batch = pending
+            waiting: List[List[int]] = []
+            if round_number:
+                allowed = max(0, retries - extra)
+                if not allowed:
+                    break
+                # §22.1: dig deep, not wide. Splitting every rejected part a level
+                # at a time spends the whole budget before any single text is
+                # isolated (live pool, 2026-11-19: 32 requests, nothing found, the
+                # same again every turn). The smallest pieces go first, a few at a
+                # time, so each pass ends with remembered texts and the next pass
+                # starts further on; the rest wait and stay unresolved if the
+                # budget runs out.
+                batch = sorted(pending, key=lambda indexes: (len(indexes), indexes[0]))
+                take = min(allowed, REJECTION_SPLIT_FOCUS)
+                batch, waiting = batch[:take], batch[take:]
+            next_round: List[List[int]] = []
+            for indexes, data, error in dispatch(batch):
+                if error is None:
+                    parts.append((indexes, data))
+                    continue
+                if not health.is_input_rejection(error):
+                    raise error
+                if len(indexes) == 1:
+                    _remember_rejection(endpoint, model, documents[indexes[0]], memory)
+                    rejected.append(indexes[0])
+                else:
+                    half = (len(indexes) + 1) // 2
+                    next_round.append(indexes[:half])
+                    next_round.append(indexes[half:])
+            if round_number:
+                extra += len(batch)
+            round_number += 1
+            pending = next_round + waiting
+        for indexes in pending:
+            unresolved.extend(indexes)
+
+        if round_number > 1 or len(parts) > 1:  # a plain single request logs nothing, as before
+            logger.info("Reranker: %d documents in %d answered parts, %d characters, "
+                        "%d extra requests, %.1f s",
+                        len(documents), len(parts), sum(len(document) for document in documents),
+                        extra, time.monotonic() - started)
+        return parts, sorted(set(rejected)), sorted(set(unresolved)), extra, known
+
+    def _log_rejections(self, event_ids: List[Any], rejected: List[int], unresolved: List[int],
+                        extra: int, known: int, seconds: float) -> None:
+        """§22: one line per reranking that lost documents to the input filter."""
+        lost = sorted(set(rejected) | set(unresolved))
+        shown = [str(event_ids[index]) for index in lost[:20]]
+        if len(lost) > len(shown):
+            shown.append("…")
+        logger.info("Reranker: %d documents rejected (%d already known), %d unresolved, "
+                    "%d extra requests, %.1f s: %s",
+                    len(rejected), known, len(unresolved), extra, seconds, ", ".join(shown))
+
     def rerank_search(self, query: str, results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Rerank a tool-search evidence pool without mixing score scales.
 
@@ -610,49 +1090,94 @@ class ContextRouter:
         endpoint = self._cfg("reranker_endpoint")
         if not self._cfg("reranker_enabled") or not endpoint or not results:
             return results
+        if not self._service_health().allow("reranker", endpoint):
+            return results
         pool = results[:int(self._cfg("reranker_search_pool"))]
+        started = time.monotonic()
         try:
             headers = {"Content-Type": "application/json"}
             api_key = self._cfg("reranker_api_key")
             if api_key:
                 headers["Authorization"] = f"Bearer {api_key}"
             doc_chars = int(self._cfg("reranker_doc_chars"))
-            payload = {
-                "model": self._cfg("reranker_model") or "rerank", "query": query,
-                "documents": [str(row.get("content") or "")[:doc_chars] for row in pool],
-            }
-            self._add_limit_param(payload)
-            response = requests.post(endpoint, json=payload, headers=headers,
-                                     timeout=self._cfg("reranker_timeout_seconds"))
-            response.raise_for_status()
-            data = response.json()
+            documents = [str(row.get("content") or "")[:doc_chars] for row in pool]
+            budget = float(self._cfg("reranker_turn_budget_seconds") or 0)
+            parts, rejected, unresolved, extra, known = self._post_rerank(
+                endpoint, self._cfg("reranker_model") or "rerank", query, documents, headers,
+                (health.CONNECT_TIMEOUT, self._cfg("reranker_timeout_seconds")),
+                started + budget if budget > 0 else None)
+            seconds = time.monotonic() - started
+            if rejected or unresolved:
+                self._log_rejections([row.get("event_id") for row in pool],
+                                     rejected, unresolved, extra, known, seconds)
+            if parts:
+                self._service_health().success("reranker", endpoint)
+            else:
+                # Nothing was scored — every document was rejected or left
+                # unresolved. That is an answer about the input, not an outage:
+                # keep the fused order and touch no breaker.
+                return results
+            if unresolved:
+                # §22.1: this pass could not work out every document, so its
+                # scores cannot rank the pool fairly — keep the fused order, as
+                # without a reranker; only the proven rejections sink to the end.
+                dropped = set(rejected)
+                return ([row for index, row in enumerate(pool) if index not in dropped]
+                        + [pool[index] for index in rejected] + results[len(pool):])
             scores = {}
-            if isinstance(data.get("results"), list):
-                for item in data["results"]:
-                    idx = item.get("index")
-                    value = item.get("relevance_score", item.get("score"))
-                    if (isinstance(idx, bool) or not isinstance(idx, int) or idx not in range(len(pool))
-                            or idx in scores or not isinstance(value, (int, float)) or not math.isfinite(value)):
-                        raise ValueError("invalid reranker results")
-                    scores[idx] = float(value)
-            elif isinstance(data.get("scores"), list):
-                for idx, value in enumerate(data["scores"]):
-                    if not isinstance(value, (int, float)) or not math.isfinite(value):
-                        raise ValueError("invalid reranker score")
-                    scores[idx] = float(value)
-            if set(scores) != set(range(len(pool))):
+            for indexes, data in parts:
+                length = len(indexes)
+                if isinstance(data.get("results"), list):
+                    for item in data["results"]:
+                        idx = item.get("index")
+                        value = item.get("relevance_score", item.get("score"))
+                        if (isinstance(idx, bool) or not isinstance(idx, int) or not 0 <= idx < length
+                                or indexes[idx] in scores or not isinstance(value, (int, float))
+                                or not math.isfinite(value)):
+                            raise ValueError("invalid reranker results")
+                        scores[indexes[idx]] = float(value)
+                elif isinstance(data.get("scores"), list):
+                    for idx, value in enumerate(data["scores"]):
+                        if idx >= length:
+                            continue
+                        if (indexes[idx] in scores or not isinstance(value, (int, float))
+                                or not math.isfinite(value)):
+                            raise ValueError("invalid reranker score")
+                        scores[indexes[idx]] = float(value)
+                else:
+                    raise ValueError("unrecognized reranker shape")
+            # Every document that reached a request must have exactly one score;
+            # rejected and unresolved ones have none and rank below the rest.
+            if set(scores) != set(range(len(pool))) - set(rejected) - set(unresolved):
                 raise ValueError("incomplete reranker scores")
-            order = sorted(range(len(pool)), key=lambda idx: (-scores[idx], idx))
+            order = sorted(scores, key=lambda idx: (-scores[idx], idx))
             ranked = [dict(pool[idx], rerank_score=scores[idx]) for idx in order]
+            ranked += [dict(pool[idx]) for idx in range(len(pool)) if idx not in scores]
             return ranked + results[len(pool):]
         except Exception as exc:
             logger.warning("Memory-search reranker failed; retaining fused order: %s", exc)
+            self._service_health().failure("reranker", endpoint, exc)
             return results
 
     def begin_turn(self) -> None:
         """Start of one host request: the reranker time budget is per request, because one
         request may run several retrieval passes (rebuild, turn recall, fallbacks)."""
         self._rerank_spent = 0.0
+
+    def _tail_below_head(self, head: List[RetrievalCandidate],
+                         tail: List[RetrievalCandidate]) -> List[RetrievalCandidate]:
+        """Keep the tail strictly below the head: later stages re-sort by score."""
+        if not tail:
+            return head
+        if head:
+            floor_score = min(c.score for c in head)
+            top_rest = max(c.score for c in tail)
+            if top_rest >= floor_score:
+                scale = (floor_score * 0.999 / top_rest) if top_rest > 0 and floor_score > 0 else 0.0
+                for c in tail:
+                    c.score = c.score * scale if scale else floor_score - 1.0 - (top_rest - c.score)
+        tail.sort(key=lambda x: (-x.score, x.event_id))
+        return head + tail
 
     def _rerank(self, query: str, candidates: List[RetrievalCandidate]) -> List[RetrievalCandidate]:
         """Optional second-stage reranker.
@@ -672,6 +1197,8 @@ class ContextRouter:
                 logger.warning(f"Reranker skipped: {spent:.0f}s of the {budget:.0f}s per-request budget already spent")
                 return candidates
             timeout = min(timeout, budget - spent)
+        if not self._service_health().allow("reranker", endpoint):
+            return candidates
         max_docs = int(self._cfg("reranker_max_docs") or 0)
         rest = []
         if max_docs > 0 and len(candidates) > max_docs:
@@ -679,41 +1206,69 @@ class ContextRouter:
         try:
             doc_chars = int(self._cfg("reranker_doc_chars"))
             documents = [c.content[:doc_chars] for c in candidates]
-            payload = {
-                "model": self._cfg("reranker_model") or "rerank",
-                "query": query,
-                "documents": documents,
-            }
-            self._add_limit_param(payload)
             headers = {"Content-Type": "application/json"}
             api_key = self._cfg("reranker_api_key")
             if api_key:
                 headers["Authorization"] = f"Bearer {api_key}"
-            import time as _time
-            started = _time.monotonic()
+            started = time.monotonic()
+            deadline = started + (budget - spent) if budget > 0 else None
             try:
-                r = requests.post(endpoint, json=payload, headers=headers, timeout=timeout)
+                parts, rejected, unresolved, extra, known = self._post_rerank(
+                    endpoint, self._cfg("reranker_model") or "rerank", query, documents,
+                    headers, (health.CONNECT_TIMEOUT, timeout), deadline)
             finally:
-                self._rerank_spent = spent + (_time.monotonic() - started)
-            r.raise_for_status()
-            data = r.json()
+                # §21: the budget grows by the wall time of the whole batch, not
+                # by the sum of the parallel slices.
+                seconds = time.monotonic() - started
+                self._rerank_spent = spent + seconds
+            if rejected or unresolved:
+                self._log_rejections([c.event_id for c in candidates],
+                                     rejected, unresolved, extra, known, seconds)
+            if not parts:
+                # Every document was rejected or left unresolved: an answer
+                # about the input, not an outage — keep the order, touch no
+                # breaker.
+                return candidates + rest
+            self._service_health().success("reranker", endpoint)
+            if unresolved:
+                # §22.1: this pass could not work out every document, so its
+                # scores would rank the rest unfairly — keep this pass's order
+                # and scores, with only the proven rejections strictly below
+                # the head. Like the no-reranker path, no top_k cap applies.
+                dropped = set(rejected)
+                head = [c for index, c in enumerate(candidates) if index not in dropped]
+                return self._tail_below_head(
+                    head, [candidates[index] for index in rejected] + rest)
             # Accept multiple response shapes:
             #   {results: [{index, relevance_score}, ...]}      (Cohere/BGE)
             #   {scores: [...]} aligned with documents          (Jina-style)
-            new_scores = [None] * len(candidates)
-            if isinstance(data.get("results"), list):
-                for item in data["results"]:
-                    idx = item.get("index")
-                    score = item.get("relevance_score", item.get("score"))
-                    if isinstance(idx, int) and 0 <= idx < len(new_scores) and score is not None:
-                        new_scores[idx] = float(score)
-            elif isinstance(data.get("scores"), list):
-                for idx, score in enumerate(data["scores"]):
-                    if idx < len(new_scores):
-                        new_scores[idx] = float(score)
-            else:
-                logger.warning(f"Reranker returned unrecognized shape: {list(data)[:5]}")
-                return candidates + rest
+            # Indexes are request-local; scores merge over the whole pool first.
+            new_scores: List[Optional[float]] = [None] * len(candidates)
+            for indexes, data in parts:
+                length = len(indexes)
+                if isinstance(data.get("results"), list):
+                    for item in data["results"]:
+                        idx = item.get("index")
+                        score = item.get("relevance_score", item.get("score"))
+                        if isinstance(idx, int) and 0 <= idx < length and score is not None:
+                            new_scores[indexes[idx]] = float(score)
+                elif isinstance(data.get("scores"), list):
+                    for idx, score in enumerate(data["scores"]):
+                        if idx < length:
+                            new_scores[indexes[idx]] = float(score)
+                else:
+                    logger.warning(f"Reranker returned unrecognized shape: {list(data)[:5]}")
+                    return candidates + rest
+
+            # Documents the reranker has no score for go to the tail before the
+            # normalisation: the rest logic below keeps them strictly below
+            # every reranked one, in both replaces_score modes.
+            unscored = set(rejected) | set(unresolved)
+            if unscored:
+                kept = [index for index in range(len(candidates)) if index not in unscored]
+                rest = [candidates[index] for index in sorted(unscored)] + rest
+                candidates = [candidates[index] for index in kept]
+                new_scores = [new_scores[index] for index in kept]
 
             if self._cfg("reranker_replaces_score"):
                 for c, ns in zip(candidates, new_scores):
@@ -731,17 +1286,7 @@ class ContextRouter:
                 for c in rest:
                     c.score = self._combine(c, 0.0) if c.weights else 0.0
             candidates.sort(key=lambda x: (-x.score, x.event_id))
-            if rest:
-                # keep the unseen tail strictly below the reranked head: later
-                # stages re-sort by score
-                floor_score = min(c.score for c in candidates)
-                top_rest = max(c.score for c in rest)
-                if top_rest >= floor_score:
-                    scale = (floor_score * 0.999 / top_rest) if top_rest > 0 and floor_score > 0 else 0.0
-                    for c in rest:
-                        c.score = c.score * scale if scale else floor_score - 1.0 - (top_rest - c.score)
-                rest.sort(key=lambda x: (-x.score, x.event_id))
-                candidates = candidates + rest
+            candidates = self._tail_below_head(candidates, rest)
 
             cap = self._cfg("reranker_top_k")
             try:
@@ -754,4 +1299,5 @@ class ContextRouter:
             return candidates
         except Exception as e:
             logger.warning(f"Reranker failed: {e}. Keeping original order.")
+            self._service_health().failure("reranker", endpoint, e)
             return candidates + rest

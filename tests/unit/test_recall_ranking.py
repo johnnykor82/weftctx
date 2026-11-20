@@ -137,9 +137,10 @@ def test_rerank_keeps_recency_when_not_replacing(monkeypatch):
 
 
 def test_rerank_legacy_replaces_score(monkeypatch):
-    monkeypatch.setattr(R.requests, "post", lambda url, **kw: _Resp([5.0, 1.0]))
+    # Inside 0..1 the score is the reranker's own (§22.1 normalises only logits).
+    monkeypatch.setattr(R.requests, "post", lambda url, **kw: _Resp([0.9, 0.2]))
     out = _rerank_router(reranker_replaces_score=True)._rerank("q", [_cand("a"), _cand("b")])
-    assert [(c.event_id, c.score) for c in out] == [("a", 5.0), ("b", 1.0)]
+    assert [(c.event_id, c.score) for c in out] == [("a", 0.9), ("b", 0.2)]
 
 
 def test_rerank_failure_returns_all_candidates(monkeypatch):
@@ -153,20 +154,21 @@ def test_rerank_failure_returns_all_candidates(monkeypatch):
 
 def test_rerank_per_request_budget_caps_total_wait(monkeypatch):
     timeouts = []
+    clock = [0.0]
 
     def slow(url, **kw):
         timeouts.append(kw["timeout"])
+        clock[0] += kw["timeout"][1]    # the request waits its whole read timeout
         raise TimeoutError("slow")
     monkeypatch.setattr(R.requests, "post", slow)
-    clock = iter([0.0, 45.0, 45.0, 60.0, 100.0, 100.0])
-    monkeypatch.setattr("time.monotonic", lambda: next(clock))
+    monkeypatch.setattr(R.time, "monotonic", lambda: clock[0])
     router = _rerank_router(reranker_timeout_seconds=45, reranker_turn_budget_seconds=60)
     router.begin_turn()
     cands = [_cand("a"), _cand("b")]
     router._rerank("q", cands)      # waits the full 45 s
     router._rerank("q", cands)      # only 15 s of the budget left
     router._rerank("q", cands)      # budget spent: skipped without a request
-    assert timeouts == [45, 15]
+    assert timeouts == [(3.0, 45), (3.0, 15)]
     router.begin_turn()
     router._rerank("q", cands)
-    assert timeouts[-1] == 45
+    assert timeouts[-1] == (3.0, 45)

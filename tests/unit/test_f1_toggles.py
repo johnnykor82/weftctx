@@ -352,7 +352,7 @@ def test_reranker_pool_doc_chars_and_timeout_are_configurable(monkeypatch):
     router._rerank("q", [R.RetrievalCandidate(str(i), 0, "abcdefghij", "user_message", "") for i in range(2)])
     assert [len(kw["json"]["documents"]) for kw in sent] == [2, 2]
     assert all(doc == "abcde" for kw in sent for doc in kw["json"]["documents"])
-    assert all(kw["timeout"] == 3 for kw in sent)
+    assert all(kw["timeout"] == (3.0, 3) for kw in sent)  # (connect, read): fast fail when down
 
 
 def test_reranker_defaults_are_the_old_literals(monkeypatch):
@@ -362,7 +362,7 @@ def test_reranker_defaults_are_the_old_literals(monkeypatch):
     router.rerank_search("q", [{"event_id": str(i), "content": "x" * 2500} for i in range(65)])
     assert len(sent[0]["json"]["documents"]) == 40
     assert len(sent[0]["json"]["documents"][0]) == 2000
-    assert sent[0]["timeout"] == 45  # owner decision 2026-11-14: slow rerankers must not be cut off
+    assert sent[0]["timeout"] == (3.0, 45)  # owner decision 2026-11-14: slow rerankers must not be cut off
 
 
 @pytest.fixture

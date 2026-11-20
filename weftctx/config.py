@@ -43,6 +43,7 @@ DEFAULT_CONFIG = {
 
     # Embedding
     # RU: Эмбеддинг-провайдер. Локальный Jina-совместимый сервер на 8000.
+    "embedding_enabled": True,               # false — смысловой поиск выключен, ищем только по словам
     "embedding_provider": "jina_compatible",
     "embedding_model": "jina-embeddings-v5-text-small-retrieval-mlx",
     "embedding_endpoint": "http://127.0.0.1:8000",
@@ -86,6 +87,7 @@ DEFAULT_CONFIG = {
     "enricher_model": "",                   # пусто → берём от Hermes
     "enricher_api_key": "",                 # пусто → берём от Hermes
     "enricher_every_n_turns": 5,            # вызывать каждые N turn-ов
+    "enricher_every_n_tool_calls": 50,      # и каждые N вызовов инструментов (0 = не запускать)
     "enricher_on_segment_boundary": True,   # дополнительно при смене сегмента
     "enricher_max_history_turns": 10,       # сколько последних turn-ов отдавать LLM
     "enricher_timeout_seconds": 30,         # таймаут запроса; при отвале — fallback на старое значение
@@ -169,6 +171,20 @@ DEFAULT_CONFIG = {
     "reranker_timeout_seconds": 45,          # Таймаут HTTP-запроса к реранкеру, с
     "reranker_turn_budget_seconds": 60,      # всего на реранкер за один запрос, с; 0 = без лимита
     "reranker_max_docs": 300,                # 0 = все кандидаты; N = только лучшие N идут на реранк
+    # RU: Сколько всего символов документов (после резки doc_chars) можно
+    #   отправить реранкеру одним запросом. Пул длиннее делится на части и
+    #   уходит параллельно; 0 — всегда один запрос.
+    "reranker_max_request_chars": 100000,
+    # RU: Сколько дополнительных запросов к реранкеру разрешено на обход отказов
+    #   фильтра безопасности (§22). Часть, отвергнутая с 422 (отказ по входу, не
+    #   5xx и не тайм-аут), делится пополам и отправляется снова, пока
+    #   отклонённый кусок не сократится до одного документа: он остаётся без
+    #   оценки и запоминается (общий файл отпечатков в папке базы). Пример из
+    #   §22: 50 документов в части и один «плохой» — около 12 дополнительных
+    #   запросов; при скоплениях плохих текстов несколько ходов подряд находят
+    #   новые. 0 — не дробить, поведение §21: одна отвергнутая часть лишает
+    #   сортировки пул.
+    "reranker_rejection_retries": 32,
     "reranker_replaces_score": False,        # True = оценка реранкера целиком заменяет нашу (до 0.6.2)
     # Ranking of found memory (relevance gate, recency by rank, same-text dedup).
     "recall_dedup_same_text": True,
@@ -211,11 +227,45 @@ DEFAULT_CONFIG = {
     "memory_access_hint_enabled": True,      # инжектить [MEMORY ACCESS] в system msg
     "goal_trail_size": 3,                    # сколько последних уникальных целей в [GOAL TRAIL]
     "checkpoint_after_n_memory_calls": 5,    # 0 = выкл; иначе подмешивать [CHECKPOINT]
+    # MCP-сервер памяти (weftctx mcp). RU: сколько вызовов инструментов памяти
+    #   одна сессия агента выполняет одновременно. У каждой сессии свой процесс
+    #   сервера, поэтому это предел не на всю машину. 1 — по одному, как раньше.
+    "mcp_max_parallel": 8,
     # RU: Что умеет хост: "memory" — запись, поиск, инструменты памяти;
     #   "assembly" — ядро подменяет сообщения запроса собранным контекстом.
     #   Без "assembly" (режим «только память») select_context лишь записывает
     #   ход и возвращает None — хост отправляет свои сообщения как есть.
     "adapter_capabilities": ["memory", "assembly"],
+
+    # Shared memory across agents (0.7). RU: см. группы agents, capture, brief.
+    "agent_hermes_read": "shared",               # shared — читает всю базу; isolated — только своё
+    "agent_claude_code_read": "shared",
+    "agent_claude_code_session_brief": True,     # справка в начале сессии и после сжатия
+    "agent_codex_read": "shared",
+    "agent_codex_session_brief": True,
+    "capture_max_tool_output_chars": 20000,      # длиннее — начало и конец, середина вырезается
+    "capture_subagents": "summary",              # summary | full
+    "capture_transcript_text": True,             # промежуточный текст ассистента из файла разговора
+    "brief_max_chars": 6000,
+    "brief_recent_sessions": 3,
+    # Laptop mode (§20). RU: одна память на два компьютера: база на сервере,
+    # ноутбук отправляет свою очередь по SSH. Пустой remote_ssh — этот
+    # компьютер и есть сервер.
+    "remote_ssh": "",                            # напр. user@my-server; пусто — память здесь
+    "remote_command": "~/.local/bin/weftctx",    # программа weftctx на сервере
+    # Имя машины в метках записей. На ноутбуке — имя ноутбука (пусто — короткое
+    # имя хоста). На главном компьютере — имя его собственных записей в метках
+    # (`claude_code@main`); задаётся без `remote.ssh`, чтобы это был не режим
+    # ноутбука. Пусто на главном — метки без `@имя`, как раньше.
+    "remote_machine": "",
+    "remote_ssh_options": [
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=5",
+        "-o", "ServerAliveInterval=15",
+        "-o", "ControlMaster=auto",
+        "-o", "ControlPath=~/.ssh/weftctx-%r@%h:%p",
+        "-o", "ControlPersist=10m",
+    ],
 
     # Sawtooth assembly (0.6). RU: см. config.yaml.example, группа assembly.
     "assembly_mode": "sawtooth",                 # sawtooth (0.6 default) | legacy (v0.5 behaviour)
@@ -273,6 +323,7 @@ KEY_PATHS: Dict[str, str] = {
     "retrieved_min_partial_tokens": "budget.retrieved_min_partial_tokens",
     "token_counter": "tokenizer.counter",
     "tokenizer_model": "tokenizer.model",
+    "embedding_enabled": "retrieval.embedding.enabled",
     "embedding_provider": "retrieval.embedding.provider",
     "embedding_model": "retrieval.embedding.model",
     "embedding_endpoint": "retrieval.embedding.endpoint",
@@ -299,6 +350,8 @@ KEY_PATHS: Dict[str, str] = {
     "reranker_timeout_seconds": "retrieval.reranker.timeout_seconds",
     "reranker_turn_budget_seconds": "retrieval.reranker.turn_budget_seconds",
     "reranker_max_docs": "retrieval.reranker.max_docs",
+    "reranker_max_request_chars": "retrieval.reranker.max_request_chars",
+    "reranker_rejection_retries": "retrieval.reranker.rejection_retries",
     "reranker_replaces_score": "retrieval.reranker.replaces_score",
     "recall_dedup_same_text": "retrieval.ranking.dedup_same_text",
     "relevance_min_similarity": "retrieval.ranking.min_similarity",
@@ -326,6 +379,7 @@ KEY_PATHS: Dict[str, str] = {
     "enricher_model": "enrichment.model",
     "enricher_api_key": "enrichment.api_key",
     "enricher_every_n_turns": "enrichment.every_n_turns",
+    "enricher_every_n_tool_calls": "enrichment.every_n_tool_calls",
     "enricher_on_segment_boundary": "enrichment.on_segment_boundary",
     "enricher_max_history_turns": "enrichment.max_history_turns",
     "enricher_timeout_seconds": "enrichment.timeout_seconds",
@@ -341,7 +395,22 @@ KEY_PATHS: Dict[str, str] = {
     "goal_trail_size": "tools.goal_trail_size",
     "checkpoint_after_n_memory_calls": "tools.checkpoint_after_n_memory_calls",
     "memory_tool_names": "tools.memory_tool_names",
+    "mcp_max_parallel": "mcp.max_parallel",
     "adapter_capabilities": "adapter.capabilities",
+    "agent_hermes_read": "agents.hermes.read",
+    "agent_claude_code_read": "agents.claude_code.read",
+    "agent_claude_code_session_brief": "agents.claude_code.session_brief",
+    "agent_codex_read": "agents.codex.read",
+    "agent_codex_session_brief": "agents.codex.session_brief",
+    "capture_max_tool_output_chars": "capture.max_tool_output_chars",
+    "capture_subagents": "capture.subagents",
+    "capture_transcript_text": "capture.transcript_text",
+    "brief_max_chars": "brief.max_chars",
+    "brief_recent_sessions": "brief.recent_sessions",
+    "remote_ssh": "remote.ssh",
+    "remote_command": "remote.command",
+    "remote_machine": "remote.machine",
+    "remote_ssh_options": "remote.ssh_options",
     "assembly_mode": "assembly.mode",
     "assembly_context_window_tokens": "assembly.context_window_tokens",
     "assembly_high_watermark_tokens": "assembly.high_watermark_tokens",
@@ -380,6 +449,10 @@ CHOICES: Dict[str, tuple] = {
     "assembly_resume_rebuild": ("always", "cold_cache_only", "never"),
     "layout_memory_stats": ("header", "rebuild_snapshot", "disabled"),
     "topic_early_rebuild": ("never", "threshold"),
+    "agent_hermes_read": ("shared", "isolated"),
+    "agent_claude_code_read": ("shared", "isolated"),
+    "agent_codex_read": ("shared", "isolated"),
+    "capture_subagents": ("summary", "full"),
 }
 PATH_KEYS: Dict[str, str] = {path: key for key, path in KEY_PATHS.items()}
 # Flat names accepted in config.yaml for backward compatibility (removal: v0.7).
@@ -398,6 +471,21 @@ def cfg_value(config: Any, key: str) -> Any:
     if hasattr(config, "get"):
         return config.get(key, default)
     return getattr(config, key, default)
+
+
+def agent_settings(config: Any, agent: str) -> Dict[str, Any]:
+    """Per-agent switches (group `agents`) with defaults for agents the registry lacks.
+
+    Hermes assembles its own context, so the hook brief never applies to it;
+    an unknown agent reads the shared base and gets the brief.
+    """
+    read_key = f"agent_{agent}_read"
+    brief_key = f"agent_{agent}_session_brief"
+    return {
+        "read": cfg_value(config, read_key) if read_key in DEFAULT_CONFIG else "shared",
+        "session_brief": (cfg_value(config, brief_key) if brief_key in DEFAULT_CONFIG
+                          else agent != "hermes"),
+    }
 
 
 # Data/config home: where config.yaml, db/ and trace.jsonl live. For the Hermes

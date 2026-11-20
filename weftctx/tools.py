@@ -1,7 +1,11 @@
 import json
 import logging
+import os
 import re
 from typing import List, Dict, Any
+
+from .brief import local_date
+from .config import agent_settings, cfg_value
 
 logger = logging.getLogger(__name__)
 
@@ -121,6 +125,65 @@ class ContextTools:
         self.graph = graph
         self.engine = engine  # back-reference for in-memory state fallback
 
+    def _reader_scope(self):
+        """(agent name, read mode) of the engine hosting this tool call."""
+        reader = getattr(self.engine, "agent", None) or "hermes"
+        settings = agent_settings(getattr(self.engine, "config", None), reader)
+        return reader, settings["read"]
+
+    def _allowed_agents(self, requested):
+        """Agent filter for one request: (agents, error); agents None means no filter."""
+        reader, mode = self._reader_scope()
+        if not isinstance(requested, str):
+            return None, {"error": "agent must be 'all', 'me' or an agent name"}
+        if mode == "isolated":
+            if requested in ("all", "me", reader):
+                return [reader], None
+            return None, {"error": f"Records of agent '{requested}' are not available: "
+                                   f"agent '{reader}' reads only its own records "
+                                   f"(agents.{reader}.read: isolated)"}
+        if requested == "all":
+            return None, None
+        if requested == "me":
+            return [reader], None
+        return [requested], None
+
+    @staticmethod
+    def _agent_kwargs(agents):
+        """Indexer calls stay unchanged when no agent filter was requested."""
+        return {"agents": agents} if agents is not None else {}
+
+    @staticmethod
+    def _session_agent(sources, session_id):
+        return (sources.get(session_id) or {}).get("agent") or "hermes"
+
+    def _main_machine(self):
+        """The main computer's configured name; "" when it did not name itself."""
+        value = cfg_value(getattr(self.engine, "config", None), "remote_machine")
+        return value.strip() if isinstance(value, str) else ""
+
+    def _source_label(self, timestamp, source):
+        """'{agent}[@{machine}] · {local time with UTC offset} · {place}' for one event.
+
+        A session without a machine was recorded on the main computer, so it
+        carries the name the main computer gave itself when one is configured.
+        """
+        source = source or {}
+        agent = source.get("agent") or "hermes"
+        machine = (source.get("machine") or "").strip() or self._main_machine()
+        name = f"{agent}@{machine}" if machine else agent
+        when = local_date(timestamp)
+        place = None
+        cwd = source.get("cwd")
+        if cwd:
+            home = os.path.expanduser("~")
+            if home and (cwd == home or cwd.startswith(home + os.sep)):
+                cwd = "~" + cwd[len(home):]
+            place = cwd
+        elif source.get("interface") and source["interface"] != "unknown":
+            place = source["interface"]
+        return f"{name} · {when} · {place}" if place else f"{name} · {when}"
+
     def _resolve_event_id(self, event_id: str):
         """Resolve a full event id or a unique displayed prefix."""
         if not event_id:
@@ -218,7 +281,8 @@ class ContextTools:
                                 "(use this for cross-session recall). "
                                 "Or a specific session_id, or list of ids."
                             ),
-                        }
+                        },
+                        "agent": {"type": "string", "default": "all", "description": "'all' = records of every agent you may read (default); 'me' = only your own records; or one agent name: 'hermes', 'claude_code', 'codex'."}
                     },
                     "required": ["query"]
                 }
@@ -397,6 +461,9 @@ class ContextTools:
             return json.dumps({"error": 'Use k, not top_k. Example: {"k": 30}.'})
         if k is not None and (isinstance(k, bool) or not isinstance(k, int) or k < 0):
             return json.dumps({"error": 'k must be a non-negative integer or null. Use a JSON number, not a string. Example: {"k": 30}.'})
+        agents, agent_error = self._allowed_agents(args.get("agent", "all"))
+        if agent_error:
+            return json.dumps(agent_error)
 
         if not query:
             # Fix C: surface the full args dict at WARNING level so an
@@ -496,23 +563,25 @@ class ContextTools:
                          if isinstance(search_session_id, list) else [search_session_id])
                 results = self.indexer.search_hybrid(
                     query, session_ids=scope, segment_id=search_segment,
-                    top_k=k, exclude_event_ids=current_ids,
+                    top_k=k, exclude_event_ids=current_ids, **self._agent_kwargs(agents),
                 )
                 results = self.router.rerank_search(query, results)
                 if k:
                     results = results[:k]
             elif cross_session:
-                results = self.indexer.search_global(query, top_k=k)
+                results = self.indexer.search_global(query, top_k=k, **self._agent_kwargs(agents))
             elif isinstance(search_session_id, list):
                 results = self.indexer.search_sessions(
-                    query, search_session_id, top_k=k, segment_id=search_segment
+                    query, search_session_id, top_k=k, segment_id=search_segment,
+                    **self._agent_kwargs(agents),
                 )
             else:
                 results = self.indexer.search(
-                    query, search_session_id, segment_id=search_segment, top_k=k
+                    query, search_session_id, segment_id=search_segment, top_k=k,
+                    **self._agent_kwargs(agents),
                 )
 
-            output = []
+            fetched = []
             for r in results:
                 event_id = r.get("event_id")
                 # Fetch session_id + content snippet for the agent.
@@ -522,8 +591,13 @@ class ContextTools:
                     (event_id,)
                 ).fetchone()
                 conn.close()
-                if not row:
-                    continue
+                if row:
+                    fetched.append((r, row))
+            sources = (self.store.get_session_sources([row["session_id"] for _, row in fetched])
+                       if fetched else {})
+            output = []
+            for r, row in fetched:
+                event_id = r.get("event_id")
                 content = row["content"] or ""
                 snippet, truncated = _search_excerpt(content, query)
                 output.append({
@@ -538,6 +612,7 @@ class ContextTools:
                     "tool_name": row["tool_name"],
                     "timestamp": row["timestamp"],
                     "source_session_id": row["session_id"],
+                    "source": self._source_label(row["timestamp"], sources.get(row["session_id"])),
                 })
             return json.dumps(output, ensure_ascii=False)
         except Exception as e:
@@ -557,6 +632,12 @@ class ContextTools:
         if not row:
             return json.dumps({"error": "Event not found"})
         payload = dict(row)
+        sources = self.store.get_session_sources([payload.get("session_id")])
+        source = sources.get(payload.get("session_id"))
+        reader, mode = self._reader_scope()
+        if mode == "isolated" and self._session_agent(sources, payload.get("session_id")) != reader:
+            return json.dumps({"error": "Event not available: this agent reads only its own records (isolated mode)"})
+        payload["source"] = self._source_label(payload.get("timestamp"), source)
         content = payload.get("content") or ""
         # Default cap: ~1000 tokens ≈ 4000 chars. Cheap heuristic, no tokenizer
         # dependency. Pass full=true for the original.
@@ -573,6 +654,7 @@ class ContextTools:
         mode = (args.get("mode") or "neighbors").lower()
         seed_event_id = args.get("seed_event_id")
         segment_id = args.get("segment_id")
+        reader, read_mode = self._reader_scope()
 
         if mode == "segment":
             if seed_event_id:
@@ -582,7 +664,7 @@ class ContextTools:
                 conn = self.store._get_connection()
                 try:
                     row = conn.execute(
-                        "SELECT segment_id, session_id FROM events WHERE id = ?",
+                        "SELECT segment_id, session_id, timestamp FROM events WHERE id = ?",
                         (seed_event_id,)
                     ).fetchone()
                 finally:
@@ -593,6 +675,7 @@ class ContextTools:
                     return json.dumps({"error": "seed_event_id and segment_id refer to different segments"})
                 segment_id = row["segment_id"]
                 seed_session = row["session_id"]
+                seed_ts = row["timestamp"]
             else:
                 if not segment_id:
                     return json.dumps({"error": "segment mode requires segment_id or seed_event_id"})
@@ -609,6 +692,10 @@ class ContextTools:
                 if len(owners) > 1:
                     return json.dumps({"error": "Ambiguous segment_id; supply seed_event_id to select its source session"})
                 seed_session = owners[0]["session_id"]
+                seed_ts = None
+            sources = self.store.get_session_sources([seed_session])
+            if read_mode == "isolated" and self._session_agent(sources, seed_session) != reader:
+                return json.dumps({"error": "Event not available: this agent reads only its own records (isolated mode)"})
             try:
                 skeleton = self.store.get_segment_skeleton(seed_session, segment_id, max_events=15)
                 if seed_event_id and not any(
@@ -641,6 +728,7 @@ class ContextTools:
                     ).fetchone()
                 finally:
                     conn.close()
+                latest_ts = skeleton[-1].get("timestamp") if skeleton else seed_ts
                 return json.dumps({
                     "segment_id": segment_id,
                     "session_id": seed_session,
@@ -649,6 +737,7 @@ class ContextTools:
                     "returned_events": len(skeleton),
                     "is_partial": len(skeleton) < coverage["total"] or (coverage["longest"] or 0) > 200,
                     "preview_only": True,
+                    "source": self._source_label(latest_ts, sources.get(seed_session)),
                 }, ensure_ascii=False)
             except Exception as e:
                 return json.dumps({"error": f"segment skeleton failed: {e}"})
@@ -662,22 +751,42 @@ class ContextTools:
 
         try:
             neighbors = self.graph.get_neighbors(seed_event_id, depth=depth)
-            results = []
+            conn = self.store._get_connection()
+            try:
+                seed_row = conn.execute(
+                    "SELECT id, session_id FROM events WHERE id = ?",
+                    (seed_event_id,)
+                ).fetchone()
+            finally:
+                conn.close()
+            if not seed_row:
+                return json.dumps({"error": "Event not found"})
+            rows = []
             for n in neighbors:
                 conn = self.store._get_connection()
                 row = conn.execute(
-                    "SELECT id, type, content, timestamp FROM events WHERE id = ?",
+                    "SELECT id, type, content, timestamp, session_id FROM events WHERE id = ?",
                     (n["event_id"],)
                 ).fetchone()
                 conn.close()
                 if row:
-                    results.append({
-                        "event_id": row["id"],
-                        "type": row["type"],
-                        "content": (row["content"] or "")[:200],
-                        "timestamp": row["timestamp"],
-                        "edge_type": n["edge_type"],
-                    })
+                    rows.append((n, row))
+            sources = self.store.get_session_sources(
+                [seed_row["session_id"]] + [row["session_id"] for _, row in rows])
+            if read_mode == "isolated" and self._session_agent(sources, seed_row["session_id"]) != reader:
+                return json.dumps({"error": "Event not available: this agent reads only its own records (isolated mode)"})
+            results = []
+            for n, row in rows:
+                if read_mode == "isolated" and self._session_agent(sources, row["session_id"]) != reader:
+                    continue
+                results.append({
+                    "event_id": row["id"],
+                    "type": row["type"],
+                    "content": (row["content"] or "")[:200],
+                    "timestamp": row["timestamp"],
+                    "edge_type": n["edge_type"],
+                    "source": self._source_label(row["timestamp"], sources.get(row["session_id"])),
+                })
             return json.dumps(results, ensure_ascii=False)
         except Exception as e:
             return json.dumps({"error": f"expand_context failed: {e}"})
@@ -742,8 +851,9 @@ class ContextTools:
             logger.warning(f"get_execution_state lineage walk failed: {e}")
 
         # 3. In-memory fallback — engine has the live state object even before
-        # the first save_state() write of the session.
-        if self.engine is not None:
+        # the first save_state() write of the session. Only the engine that
+        # owns this session id may answer: a read-only core has no session.
+        if self.engine is not None and getattr(self.engine, "session_id", None) == session_id:
             live = getattr(self.engine, "_current_state", None)
             if live:
                 payload = dict(live)

@@ -21,7 +21,7 @@ class _EngineStub:
 
 
 @pytest.mark.parametrize("name, properties, required", [
-    ("context_search", {"query": "string", "k": "integer", "segment": "string", "session": ["string", "array"]}, ["query"]),
+    ("context_search", {"query": "string", "k": "integer", "segment": "string", "session": ["string", "array"], "agent": "string"}, ["query"]),
     ("fetch_event", {"event_id": "string", "full": "boolean"}, ["event_id"]),
     ("expand_context", {"seed_event_id": "string", "segment_id": "string", "mode": "string", "depth": "integer"}, []),
     ("get_execution_state", {}, []),

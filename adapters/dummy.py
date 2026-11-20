@@ -15,6 +15,7 @@ A host's duties, as WeftCore expects them:
 from __future__ import annotations
 
 import copy
+import json
 from typing import Any, Callable, Dict, List, Optional
 
 
@@ -75,3 +76,24 @@ class DummyHost:
     def ask(self, transcript: List[Dict[str, Any]], question: str) -> List[Dict[str, Any]]:
         """Send a new user question after ``transcript``; returns the prompt the model gets."""
         return self.call(list(transcript) + [{"role": "user", "content": question}])
+
+
+class DummyHookHost:
+    """Plays host events through the real hook entry point, then lets a worker record them."""
+
+    def __init__(self, home: Any, worker: Any):
+        self.home = str(home)
+        self.worker = worker
+
+    def send(self, event: str, payload: Dict[str, Any]) -> int:
+        from weftctx import inbox
+
+        return inbox.hook_main("dummy", event, json.dumps(payload), self.home)
+
+    def process(self) -> Dict[str, Any]:
+        return self.worker.run_once()
+
+    def play(self, events: List[tuple]) -> Dict[str, Any]:
+        for event, payload in events:
+            self.send(event, payload)
+        return self.process()

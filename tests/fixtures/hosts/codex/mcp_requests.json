@@ -1,0 +1,83 @@
+[
+ {
+  "jsonrpc": "2.0",
+  "id": 0,
+  "method": "initialize",
+  "params": {
+   "protocolVersion": "2025-06-18",
+   "capabilities": {
+    "experimental": {
+     "codex/auth-change": {}
+    },
+    "elicitation": {
+     "form": {},
+     "url": {}
+    }
+   },
+   "clientInfo": {
+    "name": "codex-mcp-client",
+    "title": "Codex",
+    "version": "0.167.0-alpha.4.1"
+   }
+  }
+ },
+ {
+  "jsonrpc": "2.0",
+  "id": 2,
+  "method": "tools/call",
+  "params": {
+   "_meta": {
+    "callId": "exec-287e8528-f6a4-4892-bb67-cb8df4b36e47",
+    "x-codex-turn-metadata": {
+     "session_id": "01a1e512-50de-7941-ad6b-c3e3cdfe7b11",
+     "thread_id": "01a1e512-50de-7941-ad6b-c3e3cdfe7b11",
+     "reasoning_effort": "low",
+     "turn_id": "01a1e512-5af6-7490-8149-4f063e400842",
+     "model": "gpt-6-luna",
+     "thread_source": "user",
+     "turn_trigger": "exec",
+     "sandbox": "seatbelt",
+     "sandbox_mode": "workspace-write",
+     "auto_review_enabled": false,
+     "node_repl_auto_review_required": false,
+     "node_repl_disabled": false,
+     "turn_started_at_unix_ms": 1794844547832,
+     "codex_version": "0.167.0-alpha.4.1"
+    },
+    "threadId": "01a1e512-50de-7941-ad6b-c3e3cdfe7b11",
+    "sessionId": "01a1e512-50de-7941-ad6b-c3e3cdfe7b11",
+    "windowId": "01a1e512-50de-7941-ad6b-c3e3cdfe7b11:0",
+    "itemId": "ctc_0448e34b71cadfab016afb2796a51c87d2a1403222837c981f",
+    "progressToken": 1
+   },
+   "name": "context_search",
+   "arguments": {
+    "query": "порт",
+    "_session": "01a1e512-50de-7941-ad6b-c3e3cdfe7b11",
+    "_cwd": "/tmp/weftctx-spike/work-codex"
+   }
+  }
+ },
+ {
+  "jsonrpc": "2.0",
+  "id": 0,
+  "method": "initialize",
+  "params": {
+   "protocolVersion": "2025-06-18",
+   "capabilities": {
+    "experimental": {
+     "codex/auth-change": {}
+    },
+    "elicitation": {
+     "form": {},
+     "url": {}
+    }
+   },
+   "clientInfo": {
+    "name": "codex-mcp-client",
+    "title": "Codex",
+    "version": "0.167.0-alpha.4.1"
+   }
+  }
+ }
+]

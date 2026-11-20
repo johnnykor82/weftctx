@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "weftctx"
-version = "0.6.2"
+version = "0.7.0"
 description = "WeftCtx — host-agnostic memory and cache-first context assembly engine for LLM agents (Hermes adapter included)."
 readme = "README.md"
 license = {text = "Apache-2.0"}
@@ -29,11 +29,11 @@ Homepage = "https://github.com/johnnykor82/weftctx"
 Repository = "https://github.com/johnnykor82/weftctx"
 "Bug Tracker" = "https://github.com/johnnykor82/weftctx/issues"
 
-[tool.setuptools]
-# Flat layout — all .py files live at the package root, plugin is discovered
-# by Hermes via the directory location and `register(ctx)` entry-point.
-py-modules = [
-    "engine", "store", "index", "router", "classifier", "parser",
-    "prompt_builder", "compressor", "enrichment", "segmenter",
-    "graph", "observability", "tools", "config", "migrations",
-]
+[project.scripts]
+weftctx = "weftctx.cli:main"
+
+# The installed package is the host-independent core plus the `weftctx` command.
+# Hermes does not install it this way: it loads the repository root as a plugin
+# directory (see __init__.py, install.sh).
+[tool.setuptools.packages.find]
+include = ["weftctx", "weftctx.*"]

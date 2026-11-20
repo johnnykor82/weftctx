@@ -30,10 +30,12 @@ def test_reranker_omits_remote_limits_and_uses_returned_scores(monkeypatch, mode
                 for i, text in enumerate(['first', 'second'])]
         result = router._rerank('query', rows)
         assert [row.event_id for row in result] == ['1']
-        assert result[0].score == 9
+        # §22.1: a part with a score outside 0..1 is a raw logit and comes
+        # back on the sigmoid scale; the order is the same.
+        assert result[0].score == pytest.approx(R._sigmoid(9))
     else:
         rows = [{'event_id': str(i), 'content': text} for i, text in enumerate(['first', 'second'])]
         result = router.rerank_search('query', rows)
         assert [row['event_id'] for row in result] == ['1', '0']
-        assert result[0]['rerank_score'] == 9
+        assert result[0]['rerank_score'] == pytest.approx(R._sigmoid(9))
     assert len(sent) == 1

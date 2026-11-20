@@ -1,21 +1,21 @@
 # Configuration Reference
 
-Selected configuration options for Hermes-Mneme **0.5.3**. The complete schema and shipped defaults are in [`config.py`](../config.py); examples below are illustrative, not deployment-specific settings.
+Selected configuration options of the Hermes plugin. Every key with a plain-language description is in [`config.yaml.example`](../config.yaml.example), shipped defaults in [`weftctx/config.py`](../weftctx/config.py); examples below are illustrative, not deployment-specific settings.
 
 ## Configuration Sources (Priority Order)
 
 Highest to lowest priority:
 
 1. **Explicit constructor values** (`PluginConfig(config_dict=...)`).
-2. **Environment variables** prefixed with `HERMES_CTX_`.
-3. **Plugin YAML**: `~/.hermes/plugins/hermes-mneme/config.yaml`.
-4. **Shipped defaults**: `DEFAULT_CONFIG` in `config.py`.
+2. **Environment variables** prefixed with `WEFTCTX_` (the old `HERMES_CTX_` prefix still works).
+3. **Plugin YAML**: `~/.hermes/plugins/weftctx/config.yaml`.
+4. **Shipped defaults**: `DEFAULT_CONFIG` in `weftctx/config.py`.
 
 Invalid known setting values are ignored with a diagnostic; environment settings override YAML. Numeric lists such as `drift_weights` and string lists such as `memory_tool_names` accept comma-separated environment values.
 
 ## Environment Variables
 
-All plugin settings can be set via environment variables prefixed with `HERMES_CTX_`.
+All plugin settings can be set via environment variables prefixed with `WEFTCTX_` (or the old `HERMES_CTX_`).
 
 | Variable | Description | Default | Type |
 |----------|-------------|---------|------|
@@ -48,7 +48,7 @@ All plugin settings can be set via environment variables prefixed with `HERMES_C
 
 ## YAML Config Example
 
-Create `~/.hermes/plugins/hermes-mneme/config.yaml`:
+Create `~/.hermes/plugins/weftctx/config.yaml`:
 
 ```yaml
 active_window_tokens: 16000
@@ -101,7 +101,7 @@ In `~/.hermes/config.yaml`, activate the plugin:
 
 ```yaml
 context:
-  engine: hermes-mneme
+  engine: weftctx
 ```
 
 ## Retrieval and provider settings

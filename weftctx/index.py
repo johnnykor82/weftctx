@@ -3,7 +3,6 @@ import logging
 import sqlite3
 import struct
 import math
-import time
 import heapq
 import re
 import threading
@@ -12,8 +11,10 @@ from typing import List, Optional, Dict, Any
 
 try:
     from .config import DEFAULT_CONFIG, cfg_value
+    from . import health
 except ImportError:  # imported as a top-level module (tests/integration/test_store.py)
     from config import DEFAULT_CONFIG, cfg_value
+    import health
 
 try:
     import sqlite_vec
@@ -25,6 +26,17 @@ except Exception as _e:
     _SQLITE_VEC_IMPORT_ERROR = _e
 
 logger = logging.getLogger(__name__)
+
+
+# Read timeouts: one query text (search, topic drift) must not hold an agent
+# for a minute when the service hangs; a batch of long texts may need it.
+QUERY_READ_TIMEOUT = 10
+BATCH_READ_TIMEOUT = 60
+
+
+def _text(value) -> str:
+    return str(value).strip() if value is not None else ""
+
 
 # Jina Configuration
 JINA_API_URL = DEFAULT_CONFIG["embedding_endpoint"].rstrip("/") + "/v1/embeddings"
@@ -42,9 +54,23 @@ class EmbeddingIndex:
         self.model_id = cfg_value(config, "embedding_model")
         self.embedding_model = self.model_id
         self.embedding_api_key = cfg_value(config, "embedding_api_key")
-        endpoint = cfg_value(config, "embedding_endpoint").rstrip("/")
+        endpoint = _text(cfg_value(config, "embedding_endpoint")).rstrip("/")
         self.embedding_endpoint = (endpoint if endpoint.endswith("/embeddings") else
                                    endpoint + ("/embeddings" if endpoint.endswith("/v1") else "/v1/embeddings"))
+        # `enabled: false` (or no endpoint) is the LIMITED mode of §12: events are
+        # stored without vectors and retrieval runs on keywords only.
+        self.embedding_enabled = bool(cfg_value(config, "embedding_enabled")) and bool(endpoint)
+        # One breaker per database, shared with the worker and the MCP servers
+        # through service_health.json next to the database.
+        self.health = health.for_db(db_path)
+        # True when the last batch request got a usable HTTP answer from the
+        # service (a bad payload still counts as an answer). The backfill uses
+        # it to tell a dead endpoint from a text the service keeps rejecting.
+        self.last_batch_answered = False
+        # True when the last hybrid search got a query vector; the MCP server
+        # tells the agent when it did not (keyword-only answer). Per thread:
+        # parallel tool calls each read their own search's verdict (§21).
+        self._query_local = threading.local()
         self._embedding_cache = OrderedDict()
         self._embedding_cache_lock = threading.RLock()
         self._lexical_ready = False
@@ -52,21 +78,28 @@ class EmbeddingIndex:
         self._vec_dim = None
         self._vec_available = False
         self._init_vec_extension()
-        # A10: simple circuit breaker for the Jina HTTP endpoint. After N
-        # consecutive failures (timeouts, connection errors, non-2xx) we
-        # short-circuit get_embedding() for `cooldown_seconds`. Events still
-        # land in the events table — only embedding indexing is skipped, and
-        # retrieval falls back on keyword/recency until the breaker resets.
-        # Tunable via PluginConfig but lives here so index.py is the single
-        # owner of the policy.
-        self._cb_failure_threshold = 3
-        self._cb_cooldown_seconds = 300
-        self._cb_consecutive_failures = 0
-        self._cb_open_until_ts = 0.0
-        self._cb_logged_disabled = False
+
+    @property
+    def last_query_semantic(self) -> bool:
+        """True when *this thread's* last hybrid search got a query vector.
+
+        A property over ``threading.local`` so the parallel tool calls of the
+        MCP server (§21) cannot overwrite each other's verdict; the attribute
+        API stays the same. Defaults to True before any search in the thread.
+        """
+        local = getattr(self, "_query_local", None)
+        return getattr(local, "last_query_semantic", True) if local is not None else True
+
+    @last_query_semantic.setter
+    def last_query_semantic(self, value: bool) -> None:
+        local = getattr(self, "_query_local", None)
+        if local is None:
+            local = threading.local()
+            self._query_local = local
+        local.last_query_semantic = bool(value)
 
     def _get_connection(self):
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=5.0)
         if self._vec_available:
             try:
                 conn.enable_load_extension(True)
@@ -102,25 +135,6 @@ class EmbeddingIndex:
         except Exception as e:
             logger.error(f"sqlite-vec load failed: {e}. Falling back to Python cosine.")
 
-    def _circuit_breaker_record_success(self) -> None:
-        if self._cb_consecutive_failures or self._cb_open_until_ts:
-            logger.info("Embedding circuit breaker reset (success).")
-        self._cb_consecutive_failures = 0
-        self._cb_open_until_ts = 0.0
-        self._cb_logged_disabled = False
-
-    def _circuit_breaker_record_failure(self, err: Exception) -> None:
-        self._cb_consecutive_failures += 1
-        if self._cb_consecutive_failures >= self._cb_failure_threshold:
-            self._cb_open_until_ts = time.time() + self._cb_cooldown_seconds
-            if not self._cb_logged_disabled:
-                logger.warning(
-                    f"Embedding endpoint disabled for {self._cb_cooldown_seconds}s after "
-                    f"{self._cb_consecutive_failures} consecutive failures (last: {err}). "
-                    f"Events will continue to be stored; retrieval falls back to keyword/recency."
-                )
-                self._cb_logged_disabled = True
-
     def get_embedding(self, text: str) -> Optional[List[float]]:
         """Reuse successful same-model query vectors across segmentation/retrieval.
 
@@ -134,7 +148,7 @@ class EmbeddingIndex:
             if cached is not None:
                 self._embedding_cache.move_to_end(key)
                 return list(cached)
-            results = self.get_embeddings_batch([text])
+            results = self.get_embeddings_batch([text], read_timeout=QUERY_READ_TIMEOUT)
             embedding = results[0] if results else None
             if self._valid_embedding(embedding) and text and len(text) <= 64000:
                 self._embedding_cache[key] = tuple(embedding)
@@ -142,41 +156,51 @@ class EmbeddingIndex:
                     self._embedding_cache.popitem(last=False)
             return embedding
 
-    def get_embeddings_batch(self, texts: List[str]) -> List[Optional[List[float]]]:
+    def get_embeddings_batch(self, texts: List[str],
+                             read_timeout: float = BATCH_READ_TIMEOUT) -> List[Optional[List[float]]]:
         """Batch-embed via one Jina POST. Returns same-length list with None for
-        empty/whitespace inputs or when the circuit breaker is open. Jina's
-        OpenAI-compatible API accepts a list in `input`."""
+        empty/whitespace inputs, when embeddings are switched off (LIMITED mode)
+        or while the shared breaker holds the service down. Jina's
+        OpenAI-compatible API accepts a list in `input`.
+
+        `last_batch_answered` says whether the service itself answered this
+        request; a rejected payload (wrong count, bad dimension) still counts,
+        a dead endpoint does not.
+        """
         n = len(texts)
         if n == 0:
             return []
+        out: List[Optional[List[float]]] = [None] * n
+        self.last_batch_answered = False
+        if not self.embedding_enabled:
+            return out
         idx_to_pos: List[int] = []
         clean: List[str] = []
         for i, t in enumerate(texts):
             if t and t.strip():
                 idx_to_pos.append(i)
                 clean.append(t)
-        out: List[Optional[List[float]]] = [None] * n
         if not clean:
             return out
-        if self._cb_open_until_ts and time.time() < self._cb_open_until_ts:
+        if not self.health.allow("embedding", self.embedding_endpoint):
             return out
-        if self._cb_open_until_ts and time.time() >= self._cb_open_until_ts:
-            logger.info("Embedding circuit breaker entering half-open (cooldown elapsed).")
-            self._cb_open_until_ts = 0.0
-            self._cb_consecutive_failures = 0
-            self._cb_logged_disabled = False
         try:
             headers = {
                 "Authorization": f"Bearer {self.embedding_api_key}",
                 "Content-Type": "application/json",
             }
             payload = {"input": clean, "model": self.model_id}
-            response = requests.post(self.embedding_endpoint, json=payload, headers=headers, timeout=60)
+            # Fast fail while the service is down; a slow but working service
+            # keeps the full read timeout.
+            response = requests.post(self.embedding_endpoint, json=payload, headers=headers,
+                                     timeout=(health.CONNECT_TIMEOUT, read_timeout))
             response.raise_for_status()
             items = (response.json() or {}).get("data") or []
+            self.last_batch_answered = True
             if len(items) != len(clean):
                 logger.error(f"Jina batch returned {len(items)}/{len(clean)} embeddings")
-                self._circuit_breaker_record_failure(RuntimeError("count mismatch"))
+                self.health.failure("embedding", self.embedding_endpoint,
+                                    RuntimeError("count mismatch"))
                 return out
             seen = set()
             for fallback_index, item in enumerate(items):
@@ -188,11 +212,15 @@ class EmbeddingIndex:
                 if not self._valid_embedding(emb):
                     raise ValueError("embedding dimension or values do not match configuration")
                 out[idx_to_pos[item_index]] = emb
-            self._circuit_breaker_record_success()
+            self.health.success("embedding", self.embedding_endpoint)
             return out
         except Exception as e:
             logger.error(f"Failed to batch-embed from Jina: {e}")
-            self._circuit_breaker_record_failure(e)
+            # A rejected text is an answer: the backfill then isolates and skips
+            # that text instead of retrying it as if the service were down.
+            if health.is_input_rejection(e):
+                self.last_batch_answered = True
+            self.health.failure("embedding", self.embedding_endpoint, e)
             return out
 
     def add_embedding(self, event_id: str, segment_id: str, text_to_embed: str,
@@ -261,7 +289,8 @@ class EmbeddingIndex:
             conn.close()
         return stored
 
-    def search(self, query_text: str, session_id: str, segment_id: str = None, top_k: Optional[int] = 20) -> List[Dict[str, Any]]:
+    def search(self, query_text: str, session_id: str, segment_id: str = None, top_k: Optional[int] = 20,
+               agents=None) -> List[Dict[str, Any]]:
         """Search for similar embeddings. Uses vec0 KNN if available, else Python cosine.
         top_k=None or 0 → unlimited (return everything semantically close)."""
         query_emb = self.get_embedding(query_text)
@@ -269,22 +298,22 @@ class EmbeddingIndex:
             return []
 
         if self._vec_available:
-            return self._search_vec0(query_emb, session_id, segment_id, top_k)
+            return self._search_vec0(query_emb, session_id, segment_id, top_k, agents)
         else:
-            return self._search_python(query_emb, session_id, segment_id, top_k)
+            return self._search_python(query_emb, session_id, segment_id, top_k, agents)
 
-    def search_global(self, query_text: str, top_k: Optional[int] = 20) -> List[Dict[str, Any]]:
+    def search_global(self, query_text: str, top_k: Optional[int] = 20, agents=None) -> List[Dict[str, Any]]:
         """Cross-session semantic search — no session filter applied.
         top_k=None/0 → unlimited."""
         query_emb = self.get_embedding(query_text)
         if not query_emb:
             return []
         if self._vec_available:
-            return self._search_vec0_multi(query_emb, session_ids=None, segment_id=None, top_k=top_k)
-        return self._search_python_multi(query_emb, session_ids=None, segment_id=None, top_k=top_k)
+            return self._search_vec0_multi(query_emb, session_ids=None, segment_id=None, top_k=top_k, agents=agents)
+        return self._search_python_multi(query_emb, session_ids=None, segment_id=None, top_k=top_k, agents=agents)
 
     def search_sessions(self, query_text: str, session_ids: List[str], top_k: Optional[int] = 20,
-                        segment_id: Optional[str] = None) -> List[Dict[str, Any]]:
+                        segment_id: Optional[str] = None, agents=None) -> List[Dict[str, Any]]:
         """Multi-session semantic search — filters to events belonging to any of session_ids.
         top_k=None/0 → unlimited."""
         if not session_ids:
@@ -293,8 +322,8 @@ class EmbeddingIndex:
         if not query_emb:
             return []
         if self._vec_available:
-            return self._search_vec0_multi(query_emb, session_ids=session_ids, segment_id=segment_id, top_k=top_k)
-        return self._search_python_multi(query_emb, session_ids=session_ids, segment_id=segment_id, top_k=top_k)
+            return self._search_vec0_multi(query_emb, session_ids=session_ids, segment_id=segment_id, top_k=top_k, agents=agents)
+        return self._search_python_multi(query_emb, session_ids=session_ids, segment_id=segment_id, top_k=top_k, agents=agents)
 
     def _ensure_lexical_index(self):
         """Build a derived FTS index lazily; original events remain untouched."""
@@ -331,11 +360,15 @@ class EmbeddingIndex:
         return " OR ".join('"' + word + '"' for word in terms)
 
     @staticmethod
-    def _scope_sql(session_ids, segment_id, exclude_event_ids):
+    def _scope_sql(session_ids, segment_id, exclude_event_ids, agents=None):
         clauses, params = [], []
         if session_ids is not None:
             clauses.append("e.session_id IN (" + ",".join("?" for _ in session_ids) + ")")
             params.extend(session_ids)
+        if agents is not None:
+            clauses.append("COALESCE((SELECT s.agent FROM sessions s WHERE s.session_id = e.session_id), 'hermes') "
+                           "IN (" + ",".join("?" for _ in agents) + ")")
+            params.extend(agents)
         if segment_id and segment_id != "all":
             clauses.append("e.segment_id=?")
             params.append(segment_id)
@@ -345,7 +378,7 @@ class EmbeddingIndex:
         return (" AND " + " AND ".join(clauses) if clauses else ""), params
 
     def search_hybrid(self, query_text, session_ids=None, segment_id=None, top_k=5,
-                      exclude_event_ids=None):
+                      exclude_event_ids=None, agents=None):
         """Return a bounded evidence pool, before reranking/public top-k.
 
         DEV comparison on an immutable real corpus selected semantic60 plus
@@ -353,7 +386,7 @@ class EmbeddingIndex:
         results; the router still bounds its reranker request to40 documents.
         Lexical facts do not require a completed embedding job.
         """
-        if session_ids == []:
+        if session_ids == [] or (agents is not None and not agents):
             return []
         if isinstance(session_ids, str):
             session_ids = [session_ids]
@@ -363,16 +396,17 @@ class EmbeddingIndex:
         candidate_limit = max(60, top_k) if top_k else None
         pool_limit = max(40, top_k) if top_k else None
         query_emb = self.get_embedding(query_text)
+        self.last_query_semantic = bool(query_emb)
         semantic = []
         if query_emb:
             semantic = self._search_vec0_multi(query_emb, session_ids, segment_id,
-                                                candidate_limit, excluded)
+                                                candidate_limit, excluded, agents)
         lexical = []
         match = self._lexical_query(query_text)
         if match and self._ensure_lexical_index():
             conn = self._get_connection()
             try:
-                scope, params = self._scope_sql(session_ids, segment_id, excluded)
+                scope, params = self._scope_sql(session_ids, segment_id, excluded, agents)
                 sql = "SELECT e.id FROM events_fts JOIN events e ON e.rowid=events_fts.rowid WHERE events_fts MATCH ?" + scope
                 sql += " ORDER BY bm25(events_fts), e.id"
                 params = [match] + params
@@ -421,15 +455,17 @@ class EmbeddingIndex:
         return (isinstance(embedding, (list, tuple)) and len(embedding) == self.embedding_dim
                 and all(isinstance(value, (int, float)) and math.isfinite(value) for value in embedding))
 
-    def _search_vec0_multi(self, query_emb, session_ids, segment_id, top_k, exclude_event_ids=None):
+    def _search_vec0_multi(self, query_emb, session_ids, segment_id, top_k, exclude_event_ids=None,
+                           agents=None):
         """Exact sqlite-vec cosine over SQL-scoped canonical vectors before top-k.
 
         Scalar distance has no global KNN candidate limit, so filtering cannot
         discard the requested session. Python remains the exhaustive oracle.
         """
         if not self._vec_available:
-            return self._search_python_multi(query_emb, session_ids, segment_id, top_k, exclude_event_ids)
-        if session_ids == [] or not self._valid_embedding(query_emb) or not any(query_emb):
+            return self._search_python_multi(query_emb, session_ids, segment_id, top_k,
+                                             exclude_event_ids, agents)
+        if session_ids == [] or (agents is not None and not agents) or not self._valid_embedding(query_emb) or not any(query_emb):
             return []
         if top_k is not None and (not isinstance(top_k, int) or top_k < 0):
             raise ValueError("top_k must be a non-negative integer or None")
@@ -444,6 +480,10 @@ class EmbeddingIndex:
             if session_ids is not None:
                 sql += " AND e.session_id IN (" + ",".join("?" for _ in session_ids) + ")"
                 params.extend(session_ids)
+            if agents is not None:
+                sql += (" AND COALESCE((SELECT s.agent FROM sessions s WHERE s.session_id = e.session_id), 'hermes')"
+                        " IN (" + ",".join("?" for _ in agents) + ")")
+                params.extend(agents)
             if segment_id and segment_id != "all":
                 sql += " AND e.segment_id=?"
                 params.append(segment_id)
@@ -459,13 +499,15 @@ class EmbeddingIndex:
                     for row in conn.execute(sql, params)]
         except Exception as exc:
             logger.warning("Scoped sqlite-vec cosine failed; using Python: %s", exc)
-            return self._search_python_multi(query_emb, session_ids, segment_id, top_k, exclude_event_ids)
+            return self._search_python_multi(query_emb, session_ids, segment_id, top_k,
+                                             exclude_event_ids, agents)
         finally:
             conn.close()
 
     def _search_python_multi(self, query_emb: List[float], session_ids: Optional[List[str]],
-                             segment_id: Optional[str], top_k: Optional[int], exclude_event_ids=None) -> List[Dict[str, Any]]:
-        if session_ids == [] or not self._valid_embedding(query_emb):
+                             segment_id: Optional[str], top_k: Optional[int], exclude_event_ids=None,
+                             agents=None) -> List[Dict[str, Any]]:
+        if session_ids == [] or (agents is not None and not agents) or not self._valid_embedding(query_emb):
             return []
         if top_k is not None and (not isinstance(top_k, int) or top_k < 0):
             raise ValueError("top_k must be a non-negative integer or None")
@@ -481,6 +523,10 @@ class EmbeddingIndex:
             if session_ids is not None:
                 sql += " AND e.session_id IN (" + ",".join("?" for _ in session_ids) + ")"
                 params.extend(session_ids)
+            if agents is not None:
+                sql += (" AND COALESCE((SELECT s.agent FROM sessions s WHERE s.session_id = e.session_id), 'hermes')"
+                        " IN (" + ",".join("?" for _ in agents) + ")")
+                params.extend(agents)
             if segment_id and segment_id != "all":
                 sql += " AND e.segment_id=?"
                 params.append(segment_id)
@@ -513,8 +559,8 @@ class EmbeddingIndex:
         finally:
             conn.close()
 
-    def _search_vec0(self, query_emb, session_id, segment_id=None, top_k=20):
-        return self._search_vec0_multi(query_emb, [session_id], segment_id, top_k)
+    def _search_vec0(self, query_emb, session_id, segment_id=None, top_k=20, agents=None):
+        return self._search_vec0_multi(query_emb, [session_id], segment_id, top_k, None, agents)
 
-    def _search_python(self, query_emb, session_id, segment_id=None, top_k=20):
-        return self._search_python_multi(query_emb, [session_id], segment_id, top_k)
+    def _search_python(self, query_emb, session_id, segment_id=None, top_k=20, agents=None):
+        return self._search_python_multi(query_emb, [session_id], segment_id, top_k, None, agents)
