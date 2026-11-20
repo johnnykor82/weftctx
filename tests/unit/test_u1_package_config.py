@@ -5,7 +5,8 @@ import os
 import pathlib
 import subprocess
 import sys
-import tomllib
+
+import pytest
 
 from hermes_mneme import config as C
 
@@ -129,6 +130,7 @@ def test_cli_sets_default_home_for_later_imports(tmp_path, monkeypatch):
 
 
 def test_pyproject_declares_package_and_command():
+    tomllib = pytest.importorskip("tomllib")  # Python 3.10 has none: the check is skipped
     with open(ROOT / "pyproject.toml", "rb") as f:
         data = tomllib.load(f)
     assert data["project"]["scripts"]["weftctx"] == "weftctx.cli:main"
