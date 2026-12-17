@@ -3,7 +3,7 @@ import struct
 from types import SimpleNamespace
 
 import pytest
-from hermes_mneme.segmenter import SessionSegmenter
+from weftctx_plugin.segmenter import SessionSegmenter
 
 
 @pytest.fixture

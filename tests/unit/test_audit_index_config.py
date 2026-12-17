@@ -5,7 +5,7 @@ import struct
 
 import pytest
 
-from hermes_mneme import config as C, index as I, store as S
+from weftctx_plugin import config as C, index as I, store as S
 
 
 def fixture_index(tmp_path, monkeypatch, **config):

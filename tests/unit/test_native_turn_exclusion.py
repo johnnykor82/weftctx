@@ -1,8 +1,8 @@
 """Logical-turn exclusion uses native incoming identity, not the latest user row."""
 import copy
 import pytest
-from hermes_mneme.engine import CustomRouterContextEngine
-from hermes_mneme.config import PluginConfig
+from weftctx_plugin.engine import CustomRouterContextEngine
+from weftctx_plugin.config import PluginConfig
 
 
 @pytest.fixture

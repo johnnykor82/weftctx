@@ -1,4 +1,4 @@
-"""Standalone repro for orphan-session / lineage-loss bugs in hermes-mneme.
+"""Standalone repro for orphan-session / lineage-loss bugs in WeftCtx.
 
 Why this exists
 ---------------
@@ -24,7 +24,7 @@ What it does NOT cover
 
 How to run
 ----------
-    cd ~/.hermes/plugins/hermes-mneme
+    cd ~/.hermes/plugins/weftctx
     python3 -m tests.diagnostic.reproduce_lineage_loss
 
 It prints to stdout, exits non-zero if any invariant fails.
@@ -93,7 +93,7 @@ def _install_hermes_stubs() -> Any:
 
 # Ensure the plugin package is importable regardless of CWD.
 PLUGIN_DIR = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(PLUGIN_DIR.parent))  # parent of `hermes-mneme/`
+sys.path.insert(0, str(PLUGIN_DIR.parent))  # parent of the plugin directory
 
 _SCTX = _install_hermes_stubs()
 
@@ -103,7 +103,7 @@ _SCTX = _install_hermes_stubs()
 import importlib
 import importlib.util
 
-_pkg_name = "hermes_mneme"
+_pkg_name = "weftctx_plugin"
 if _pkg_name not in sys.modules:
     spec = importlib.util.spec_from_file_location(
         _pkg_name,
@@ -115,8 +115,8 @@ if _pkg_name not in sys.modules:
     spec.loader.exec_module(mod)
 
 # Now use the engine module via the alias.
-engine_module = importlib.import_module("hermes_mneme.engine")
-config_module = importlib.import_module("hermes_mneme.config")
+engine_module = importlib.import_module("weftctx_plugin.engine")
+config_module = importlib.import_module("weftctx_plugin.config")
 CustomRouterContextEngine = engine_module.CustomRouterContextEngine
 
 
@@ -456,7 +456,7 @@ def scenario_E_replay_observed_chain(db_path: str) -> None:
 
 def main() -> int:
     print(textwrap.dedent("""
-        hermes-mneme: orphan-session / lineage-loss reproducer
+        weftctx: orphan-session / lineage-loss reproducer
         Each scenario runs on a fresh temporary SQLite DB.
         Failing invariants are summarised at the end.
     """).strip())

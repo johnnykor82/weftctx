@@ -5,8 +5,8 @@ from __future__ import annotations
 import sqlite3
 
 from agent.context_engine import ContextEngine
-from hermes_mneme.config import PluginConfig
-from hermes_mneme.engine import CustomRouterContextEngine
+from weftctx_plugin.config import PluginConfig
+from weftctx_plugin.engine import CustomRouterContextEngine
 
 
 def _engine(tmp_path, *, budget=100_000):

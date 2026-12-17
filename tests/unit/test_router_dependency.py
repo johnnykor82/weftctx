@@ -5,9 +5,9 @@ import sys
 import tempfile
 import pytest
 
-from hermes_mneme import router as R
-from hermes_mneme import store as S
-from hermes_mneme import graph as G  # noqa: F401
+from weftctx_plugin import router as R
+from weftctx_plugin import store as S
+from weftctx_plugin import graph as G  # noqa: F401
 
 
 class _FakeIndexer:

@@ -49,13 +49,13 @@ ZONES = ("system", "memory", "tail", "current")
 
 
 def load_package():
-    """Import the plugin directory as package ``hermes_mneme`` (directory name has a hyphen).
+    """Import the plugin directory as package ``weftctx_plugin`` (the plugin directory name may differ from the package alias).
 
     Reuses scripts/replay_session.py's loader; under pytest the conftest has already
     registered the package (and the host-class stubs), so this is a no-op there.
     """
-    if "hermes_mneme" in sys.modules:
-        return sys.modules["hermes_mneme"]
+    if "weftctx_plugin" in sys.modules:
+        return sys.modules["weftctx_plugin"]
     spec = importlib.util.spec_from_file_location("replay_session_script", REPO / "scripts" / "replay_session.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -220,9 +220,9 @@ class _Clock:
 def make_engine(workdir: str, db_path: str, session: str, context_window: int,
                 overrides: Dict[str, Any], embeddings: str):
     load_package()
-    from hermes_mneme.config import PluginConfig
-    from hermes_mneme.engine import CustomRouterContextEngine
-    from hermes_mneme.observability import Observability
+    from weftctx_plugin.config import PluginConfig
+    from weftctx_plugin.engine import CustomRouterContextEngine
+    from weftctx_plugin.observability import Observability
 
     cfg = PluginConfig(overrides)
     with contextlib.redirect_stdout(io.StringIO()):  # store prints "Database initialized ..."

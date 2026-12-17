@@ -2,10 +2,10 @@
 import json
 import math
 
-from hermes_mneme.adapters.dummy import DummyHost
-from hermes_mneme.config import PluginConfig
-from hermes_mneme.observability import Observability
-from hermes_mneme.weftctx.core import WeftCore
+from weftctx_plugin.adapters.dummy import DummyHost
+from weftctx_plugin.config import PluginConfig
+from weftctx_plugin.observability import Observability
+from weftctx_plugin.weftctx.core import WeftCore
 
 DIM = 1024
 TOPICS = {"рыбалк": 0, "микроконтроллер": 1, "бюджет": 2}
@@ -163,6 +163,6 @@ def test_early_rebuild_on_topic_switch_when_enabled(tmp_path):
 
 def test_calibration_constant_documented():
     # the threshold must stay a valid cosine and match the documented default
-    from hermes_mneme.config import DEFAULT_CONFIG
+    from weftctx_plugin.config import DEFAULT_CONFIG
     assert 0 < DEFAULT_CONFIG["topic_similarity_threshold"] < 1
     assert not math.isnan(DEFAULT_CONFIG["topic_similarity_threshold"])

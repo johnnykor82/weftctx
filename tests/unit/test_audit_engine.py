@@ -3,8 +3,8 @@ import copy
 import json
 from unittest.mock import Mock
 import pytest
-from hermes_mneme.engine import CustomRouterContextEngine
-from hermes_mneme.config import PluginConfig
+from weftctx_plugin.engine import CustomRouterContextEngine
+from weftctx_plugin.config import PluginConfig
 
 @pytest.fixture
 def eng(tmp_path, monkeypatch):
@@ -139,7 +139,7 @@ def test_rollover_replay_does_not_duplicate_logical_events(eng):
 
 
 def test_native_budget_is_honored_and_overflow_explicit(eng):
-    from hermes_mneme.prompt_builder import PromptBudgetExceeded
+    from weftctx_plugin.prompt_builder import PromptBudgetExceeded
     eng.on_session_start('A')
     message = {'role': 'user', 'content': 'huge mandatory request ' * 500}
     previous = eng._budget_tokens

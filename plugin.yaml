@@ -1,4 +1,4 @@
-name: hermes-mneme
+name: weftctx
 version: 0.8.0
 description: "WeftCtx context engine for Hermes — persistent event memory, retrieval and context assembly (formerly Hermes-Mneme)."
 author: "johnnykor82"

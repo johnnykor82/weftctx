@@ -3,7 +3,7 @@ import logging
 
 import pytest
 
-from hermes_mneme import config as C
+from weftctx_plugin import config as C
 
 
 def _load(tmp_path, monkeypatch, text):

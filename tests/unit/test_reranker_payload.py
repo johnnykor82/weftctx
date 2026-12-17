@@ -1,7 +1,7 @@
 """Reranker limits stay local, including behind a LiteLLM model alias."""
 import pytest
 
-from hermes_mneme import router as R
+from weftctx_plugin import router as R
 
 
 @pytest.mark.parametrize('model', ['rerank', 'nvidia_nim/nvidia/llama-nemotron-rerank-vl-1b-v2', 'cohere/rerank-v3.5'])

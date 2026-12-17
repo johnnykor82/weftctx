@@ -57,7 +57,7 @@ def _make_fake_post(call_counter, batch_sizes):
 def patched_jina(monkeypatch):
     counter = {"n": 0}
     batch_sizes: list[int] = []
-    import hermes_mneme.index as idx_mod  # set up by conftest
+    import weftctx_plugin.index as idx_mod  # set up by conftest
     monkeypatch.setattr(idx_mod.requests, "post", _make_fake_post(counter, batch_sizes))
     return counter, batch_sizes
 
@@ -66,8 +66,8 @@ def patched_jina(monkeypatch):
 def indexer(tmp_path):
     """Real EmbeddingIndex backed by a fresh sqlite DB. We only need the
     embedding pipeline; vec0 extension is optional and skipped if unavailable."""
-    import hermes_mneme.index as idx_mod
-    from hermes_mneme.store import ContextStore
+    import weftctx_plugin.index as idx_mod
+    from weftctx_plugin.store import ContextStore
 
     db_path = str(tmp_path / "plugin.db")
     # ContextStore creates the schema (embedding_index, events tables).

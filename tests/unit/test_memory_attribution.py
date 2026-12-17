@@ -3,8 +3,8 @@
 import json
 from unittest.mock import Mock
 
-from hermes_mneme.store import ContextStore
-from hermes_mneme.tools import ContextTools
+from weftctx_plugin.store import ContextStore
+from weftctx_plugin.tools import ContextTools
 
 
 def test_search_and_fetch_preserve_source_role_scope_and_truncation(tmp_path):
@@ -103,7 +103,7 @@ def test_tool_guidance_exposes_attribution_and_search_policy():
 
 
 def test_native_and_legacy_host_pins_receive_attribution_guidance():
-    from hermes_mneme.engine import CustomRouterContextEngine
+    from weftctx_plugin.engine import CustomRouterContextEngine
 
     schemas = ContextTools(None, None, None, None).get_tool_schemas()
     other = {'type': 'function', 'function': {'name': 'other', 'description': 'Keep me'}}

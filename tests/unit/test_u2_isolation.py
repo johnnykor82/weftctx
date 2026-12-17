@@ -5,8 +5,8 @@ import struct
 
 import pytest
 
-from hermes_mneme import graph as G, index as I, store as S
-from hermes_mneme.tools import ContextTools
+from weftctx_plugin import graph as G, index as I, store as S
+from weftctx_plugin.tools import ContextTools
 
 HOME = os.path.expanduser("~")
 QUERY = "quasarprime"
@@ -286,8 +286,8 @@ def test_find_last_active_session_ignores_other_agents(tmp_path):
 
 @pytest.mark.parametrize("mode, expected", [("shared", {}), ("isolated", {"agents": ["hermes"]})])
 def test_bootstrap_probe_respects_isolation(tmp_path, mode, expected):
-    from hermes_mneme.config import PluginConfig
-    from hermes_mneme.weftctx.core import WeftCore
+    from weftctx_plugin.config import PluginConfig
+    from weftctx_plugin.weftctx.core import WeftCore
     values = {"pass_through_overhead_initial": 0, "llm_enrichment_enabled": False,
               "reranker_enabled": False, "bootstrap_probe_enabled": True,
               "agent_hermes_read": mode}

@@ -11,12 +11,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from hermes_mneme import router as R
-from hermes_mneme.config import DEFAULT_CONFIG, PluginConfig
-from hermes_mneme.engine import CustomRouterContextEngine
-from hermes_mneme.observability import Observability
-from hermes_mneme.prompt_builder import PromptBuilder
-from hermes_mneme.segmenter import SessionSegmenter
+from weftctx_plugin import router as R
+from weftctx_plugin.config import DEFAULT_CONFIG, PluginConfig
+from weftctx_plugin.engine import CustomRouterContextEngine
+from weftctx_plugin.observability import Observability
+from weftctx_plugin.prompt_builder import PromptBuilder
+from weftctx_plugin.segmenter import SessionSegmenter
 
 
 # --- helpers ----------------------------------------------------------------------

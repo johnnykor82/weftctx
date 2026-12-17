@@ -1,7 +1,7 @@
 """#11 / INV-3: dedup against the tail must not lose events when the tail is trimmed."""
 import json
 
-from hermes_mneme import router
+from weftctx_plugin import router
 from tests.unit.test_f0_observability import _engine, _history, _records, _shutdown
 
 

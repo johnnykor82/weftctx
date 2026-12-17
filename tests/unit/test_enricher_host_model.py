@@ -47,7 +47,7 @@ def test_auxiliary_when_conversation_model_fails(monkeypatch):
 
 
 def test_engine_enricher_follows_update_model(tmp_path):
-    from hermes_mneme.weftctx.core import WeftCore
+    from weftctx_plugin.weftctx.core import WeftCore
     eng = WeftCore(db_path=str(tmp_path / "p.db"), config=PluginConfig({"reranker_enabled": False}))
     eng.update_model("m1", 200000, base_url="http://a/v1", api_key="k1", provider="custom")
     assert eng.enricher._resolve_endpoint()["model"] == "m1"

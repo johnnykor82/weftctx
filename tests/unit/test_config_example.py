@@ -5,8 +5,8 @@ import os
 import pytest
 import yaml
 
-from hermes_mneme import config as C
-from hermes_mneme import config_docs as D
+from weftctx_plugin import config as C
+from weftctx_plugin import config_docs as D
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 EXAMPLE = os.path.join(ROOT, "config.yaml.example")

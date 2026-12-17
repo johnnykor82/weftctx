@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hermes_mneme import router as R
+from weftctx_plugin import router as R
 
 ENDPOINT = "http://rerank.rejections.test:4000/v1/rerank"
 MODEL = "rerank"

@@ -502,7 +502,7 @@ class ContextStore:
         `session_id` — i.e. follow `session_lineage` backwards to the root
         AND forwards to the tip, then return the unique set as a list.
 
-        Why this exists: after a long conversation hermes-mneme accumulates
+        Why this exists: after a long conversation WeftCtx accumulates
         a chain S0 → S1 → ... → Sn where reassign_session has moved all
         events forward. `self.session_id` may point at any middle node
         (e.g. immediately after a compression boundary, before the next

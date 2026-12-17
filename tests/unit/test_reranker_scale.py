@@ -11,7 +11,7 @@ logits and no header.
 """
 import pytest
 
-from hermes_mneme import router as R
+from weftctx_plugin import router as R
 
 ENDPOINT = "http://rerank.scale.test:4000/v1/rerank"
 MODEL = "rerank"

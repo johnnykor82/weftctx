@@ -24,7 +24,7 @@ import os
 import sys
 from typing import Any, Dict, List
 
-# Make `hermes_mneme` importable when running as a script.
+# Make `weftctx_plugin` importable when running as a script.
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _PLUGIN_DIR = os.path.dirname(os.path.dirname(_HERE))
 if _PLUGIN_DIR not in sys.path:
@@ -33,22 +33,22 @@ if _PLUGIN_DIR not in sys.path:
 import importlib.util
 import pathlib
 
-if "hermes_mneme" not in sys.modules:
+if "weftctx_plugin" not in sys.modules:
     spec = importlib.util.spec_from_file_location(
-        "hermes_mneme",
+        "weftctx_plugin",
         pathlib.Path(_PLUGIN_DIR) / "__init__.py",
         submodule_search_locations=[_PLUGIN_DIR],
     )
     pkg = importlib.util.module_from_spec(spec)
-    sys.modules["hermes_mneme"] = pkg
+    sys.modules["weftctx_plugin"] = pkg
     spec.loader.exec_module(pkg)
 
-from hermes_mneme import config as config_module  # noqa: E402
-from hermes_mneme import index as index_mod  # noqa: E402
-from hermes_mneme import prompt_builder as pb_mod  # noqa: E402
-from hermes_mneme import router as router_mod  # noqa: E402
-from hermes_mneme import segmenter as seg_mod  # noqa: E402
-from hermes_mneme import store as store_mod  # noqa: E402
+from weftctx_plugin import config as config_module  # noqa: E402
+from weftctx_plugin import index as index_mod  # noqa: E402
+from weftctx_plugin import prompt_builder as pb_mod  # noqa: E402
+from weftctx_plugin import router as router_mod  # noqa: E402
+from weftctx_plugin import segmenter as seg_mod  # noqa: E402
+from weftctx_plugin import store as store_mod  # noqa: E402
 
 DEFAULT_DB = os.path.join(_PLUGIN_DIR, "db", "plugin.db")
 DEFAULT_SESSION = "20260509_120657_097868"

@@ -4,7 +4,7 @@ import struct
 
 import pytest
 
-from hermes_mneme import index as I, router as R, store as S
+from weftctx_plugin import index as I, router as R, store as S
 
 
 def fixture(tmp_path, monkeypatch):

@@ -1,7 +1,7 @@
 """Ф0: cache metrics, final composition, token estimates (#12, #16-18)."""
 import json
 
-from hermes_mneme import composition, parser
+from weftctx_plugin import composition, parser
 
 
 def _tok(text):
@@ -108,9 +108,9 @@ def test_tool_call_events_get_nonzero_estimate():
 # --- engine trace = fact (#12, #16, #17) ----------------------------------------
 
 def _engine(tmp_path, budget):
-    from hermes_mneme.config import PluginConfig
-    from hermes_mneme.engine import CustomRouterContextEngine
-    from hermes_mneme.observability import Observability
+    from weftctx_plugin.config import PluginConfig
+    from weftctx_plugin.engine import CustomRouterContextEngine
+    from weftctx_plugin.observability import Observability
 
     cfg_values = {"active_window_tokens": budget, "pass_through_overhead_initial": 0,
                   "llm_enrichment_enabled": False, "reranker_enabled": False}

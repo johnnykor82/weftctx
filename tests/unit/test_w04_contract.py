@@ -3,8 +3,8 @@ import inspect
 import json
 from unittest.mock import Mock
 
-from hermes_mneme import config as config_module
-from hermes_mneme.engine import CustomRouterContextEngine
+from weftctx_plugin import config as config_module
+from weftctx_plugin.engine import CustomRouterContextEngine
 
 
 def _build_engine(tmp_path, **overrides):

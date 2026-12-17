@@ -1,4 +1,4 @@
-"""Reproducers for four observable bugs in hermes-mneme that surfaced after
+"""Reproducers for four observable bugs in WeftCtx that surfaced after
 the lineage-loss fix landed. Each scenario runs against a fresh temporary
 SQLite DB, replays a small slice of the Hermes hook sequence, and asserts
 a specific invariant.
@@ -88,7 +88,7 @@ PLUGIN_DIR = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PLUGIN_DIR.parent))
 _SCTX = _install_hermes_stubs()
 
-_pkg_name = "hermes_mneme"
+_pkg_name = "weftctx_plugin"
 if _pkg_name not in sys.modules:
     spec = importlib.util.spec_from_file_location(
         _pkg_name,
@@ -99,8 +99,8 @@ if _pkg_name not in sys.modules:
     sys.modules[_pkg_name] = mod
     spec.loader.exec_module(mod)
 
-engine_module = importlib.import_module("hermes_mneme.engine")
-config_module = importlib.import_module("hermes_mneme.config")
+engine_module = importlib.import_module("weftctx_plugin.engine")
+config_module = importlib.import_module("weftctx_plugin.config")
 CustomRouterContextEngine = engine_module.CustomRouterContextEngine
 
 
@@ -362,7 +362,7 @@ def scenario_D_lineage_cycles(db_path: str) -> None:
 # --- Scenario E — context_search(session='current') must search lineage chain
 
 def scenario_E_current_session_lineage(db_path: str) -> None:
-    """In a long conversation, hermes-mneme creates many compression hops:
+    """In a long conversation, WeftCtx creates many compression hops:
         S0 → S1 → S2 → ... → Sn
     reassign_session migrates all events to the latest node, so old nodes
     have 0 events. ``self.session_id`` (and therefore tools.session_id) is
@@ -464,7 +464,7 @@ def scenario_F_truncated_json(db_path: str) -> None:
     Invariant: _safe_parse_json must recover at least a usable
     intent_label from a truncated-at-string JSON like the one above.
     """
-    enrichment_mod = importlib.import_module("hermes_mneme.enrichment")
+    enrichment_mod = importlib.import_module("weftctx_plugin.enrichment")
     truncated = '{"intent_label": "Запрос на глубокий стратегический анализ рын'
     parsed = enrichment_mod.LLMEnricher._safe_parse_json(truncated)
     print(f"  parsed: {parsed!r}")
@@ -618,7 +618,7 @@ def scenario_H_resume_context_fill(db_path: str) -> None:
 
 def main() -> int:
     print(textwrap.dedent("""
-        hermes-mneme: state-tracking bug reproducer
+        weftctx: state-tracking bug reproducer
         Each scenario runs on a fresh temporary SQLite DB.
     """).strip())
 

@@ -21,11 +21,11 @@ WIDTH = 78
 SECRET_KEYS = {"embedding_api_key", "reranker_api_key", "enricher_api_key"}
 
 HEADER = """\
-Справочник настроек WeftCtx — плагин hermes-mneme для Hermes (файл создан автоматически).
+Справочник настроек WeftCtx — плагин weftctx для Hermes (файл создан автоматически).
 
 Как пользоваться:
   1. Скопируйте этот файл в config.yaml рядом с плагином
-     (~/.hermes/plugins/hermes-mneme/config.yaml).
+     (~/.hermes/plugins/weftctx/config.yaml).
   2. Оставьте в config.yaml ТОЛЬКО те строки, которые хотите изменить.
      Всё, чего в config.yaml нет, берётся из встроенных значений.
   3. Значения ниже — это и есть значения по умолчанию.

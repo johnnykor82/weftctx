@@ -3,8 +3,8 @@ import json
 
 import pytest
 
-from hermes_mneme.store import ContextStore
-from hermes_mneme.tools import ContextTools
+from weftctx_plugin.store import ContextStore
+from weftctx_plugin.tools import ContextTools
 
 
 @pytest.fixture

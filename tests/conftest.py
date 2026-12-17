@@ -1,10 +1,11 @@
 """Pytest bootstrap.
 
-Plugin directory has a hyphen (`hermes-mneme`) which isn't a valid Python
-identifier, but internal modules use relative imports (`from . import store`).
-We register the plugin directory under the alias `hermes_mneme` in sys.modules
-so tests can do `from hermes_mneme import classifier`. Hermes itself loads
-the plugin through its own discovery — this shim is test-only.
+The plugin directory name (``weftctx`` in installs, or a release checkout
+directory such as ``release-0.8.0``) is not always a valid Python package
+name, while internal modules use relative imports (`from . import store`).
+We register the plugin directory under the alias `weftctx_plugin` in
+sys.modules so tests can do `from weftctx_plugin import classifier`. Hermes
+itself loads the plugin through its own discovery — this shim is test-only.
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ _PLUGIN_DIR = pathlib.Path(__file__).resolve().parent.parent
 # Pre-0.6 tests describe the legacy assembly; sawtooth tests set the mode explicitly
 # (explicit config beats the environment).
 os.environ.setdefault("WEFTCTX_ASSEMBLY_MODE", "legacy")
-_PKG_NAME = "hermes_mneme"
+_PKG_NAME = "weftctx_plugin"
 
 
 def _ensure_hermes_test_stubs() -> None:
@@ -77,7 +78,7 @@ def _ensure_hermes_test_stubs() -> None:
 _ensure_hermes_test_stubs()
 
 # Also keep raw plugin dir on sys.path for any legacy `import classifier`
-# style imports, but the canonical way is `from hermes_mneme import X`.
+# style imports, but the canonical way is `from weftctx_plugin import X`.
 plugin_path = str(_PLUGIN_DIR)
 if plugin_path not in sys.path:
     sys.path.insert(0, plugin_path)

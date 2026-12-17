@@ -11,7 +11,7 @@ the database is copied to a temporary directory first (APFS clone on macOS).
 
 Usage:
     python scripts/replay_session.py --state-db ~/mneme-diag/home/state.db \\
-        --plugin-db ~/mneme-diag/home/plugins/hermes-mneme/db/plugin.db \\
+        --plugin-db ~/mneme-diag/home/plugins/weftctx/db/plugin.db \\
         --session <id> [--calls 6] [--context-window 1000000] \\
         [--system-file system.txt] [--requests-out requests.jsonl] [--json]
 
@@ -44,16 +44,16 @@ PLACEHOLDER_SYSTEM = "HOST SYSTEM PROMPT (placeholder, identical on every call).
 
 
 def load_package():
-    """Import the plugin directory as package ``hermes_mneme`` (directory name has a hyphen)."""
-    if "hermes_mneme" in sys.modules:
-        return sys.modules["hermes_mneme"]
+    """Import the plugin directory as package ``weftctx_plugin`` (the plugin directory name may differ from the package alias)."""
+    if "weftctx_plugin" in sys.modules:
+        return sys.modules["weftctx_plugin"]
     hermes_agent = pathlib.Path.home() / ".hermes" / "hermes-agent"
     if hermes_agent.is_dir() and str(hermes_agent) not in sys.path:
         sys.path.append(str(hermes_agent))  # agent.context_engine base class (import only)
-    spec = importlib.util.spec_from_file_location("hermes_mneme", REPO / "__init__.py",
+    spec = importlib.util.spec_from_file_location("weftctx_plugin", REPO / "__init__.py",
                                                   submodule_search_locations=[str(REPO)])
     pkg = importlib.util.module_from_spec(spec)
-    sys.modules["hermes_mneme"] = pkg
+    sys.modules["weftctx_plugin"] = pkg
     spec.loader.exec_module(pkg)
     return pkg
 
@@ -131,10 +131,10 @@ def common_prefix(a: str, b: str) -> int:
 def replay(state_db: str, plugin_db: str, session_id: str, calls: int, context_window: int,
            system_prompt: str, config_overrides: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     pkg = load_package()
-    from hermes_mneme import composition  # noqa: E402
-    from hermes_mneme.config import PluginConfig  # noqa: E402
-    from hermes_mneme.engine import CustomRouterContextEngine  # noqa: E402
-    from hermes_mneme.observability import Observability  # noqa: E402
+    from weftctx_plugin import composition  # noqa: E402
+    from weftctx_plugin.config import PluginConfig  # noqa: E402
+    from weftctx_plugin.engine import CustomRouterContextEngine  # noqa: E402
+    from weftctx_plugin.observability import Observability  # noqa: E402
     del pkg
 
     messages = load_messages(state_db, session_id)

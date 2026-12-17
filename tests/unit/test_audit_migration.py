@@ -2,7 +2,7 @@ import json
 import sqlite3
 
 import pytest
-from hermes_mneme import migrations
+from weftctx_plugin import migrations
 
 
 @pytest.fixture

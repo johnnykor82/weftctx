@@ -2,8 +2,8 @@ import pytest
 import os
 import sys
 
-from hermes_mneme.store import ContextStore  # import path only (0.6: modules live in weftctx/)
-from hermes_mneme.index import EmbeddingIndex
+from weftctx_plugin.store import ContextStore  # import path only (0.6: modules live in weftctx/)
+from weftctx_plugin.index import EmbeddingIndex
 
 @pytest.fixture
 def store():

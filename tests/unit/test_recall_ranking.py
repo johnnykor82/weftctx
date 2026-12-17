@@ -1,7 +1,7 @@
 """Ranking of found memory: relevance gate, recency by rank, same-text dedup, reranker pool."""
 import pytest
 
-from hermes_mneme import router as R
+from weftctx_plugin import router as R
 
 
 def _cand(eid, score=0.5, ts="2026-11-01T00:00:00", content=None, sim=0.5, recency=0.0, type_weight=0.6):

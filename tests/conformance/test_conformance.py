@@ -6,18 +6,18 @@ import re
 
 import pytest
 
-from hermes_mneme.adapters.dummy import DummyHost
-from hermes_mneme.config import PluginConfig
-from hermes_mneme.prompt_builder import PromptBudgetExceeded
+from weftctx_plugin.adapters.dummy import DummyHost
+from weftctx_plugin.config import PluginConfig
+from weftctx_plugin.prompt_builder import PromptBudgetExceeded
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 
 
 def _engine_cls(kind):
     if kind == "hermes":
-        from hermes_mneme.engine import CustomRouterContextEngine
+        from weftctx_plugin.engine import CustomRouterContextEngine
         return CustomRouterContextEngine
-    from hermes_mneme.weftctx.core import WeftCore
+    from weftctx_plugin.weftctx.core import WeftCore
     return WeftCore
 
 

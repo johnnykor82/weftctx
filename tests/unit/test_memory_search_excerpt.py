@@ -2,12 +2,12 @@
 import pytest
 import json
 
-from hermes_mneme.tools import _search_excerpt
+from weftctx_plugin.tools import _search_excerpt
 
 
 def test_json_record_discovery_stops_after_bounded_work():
     import sys
-    from hermes_mneme.tools import _structured_search_excerpt
+    from weftctx_plugin.tools import _structured_search_excerpt
     calls = []
     def observe(frame, event, arg):
         if event == 'call' and frame.f_code.co_name == 'find_records':
@@ -111,8 +111,8 @@ def test_unrecognized_wrapper_is_not_removed():
 
 def test_search_result_identifies_truncated_source_and_real_segment(tmp_path):
     import json
-    from hermes_mneme.store import ContextStore
-    from hermes_mneme.tools import ContextTools
+    from weftctx_plugin.store import ContextStore
+    from weftctx_plugin.tools import ContextTools
     store = ContextStore(str(tmp_path / 'memory.db'))
     store.create_session('old-session', 'tui')
     content = 'Вступление. ' * 100 + 'Комиссия составляет 12 процентов от заказа.'
@@ -134,8 +134,8 @@ def test_search_result_identifies_truncated_source_and_real_segment(tmp_path):
 @pytest.mark.parametrize("native", [True, False])
 def test_tool_search_reranks_before_k_and_excludes_inflight_turn(tmp_path, native):
     import json
-    from hermes_mneme.store import ContextStore
-    from hermes_mneme.tools import ContextTools
+    from weftctx_plugin.store import ContextStore
+    from weftctx_plugin.tools import ContextTools
     store = ContextStore(str(tmp_path / 'memory.db'))
     store.create_session('S', 'tui')
     def add(kind, role, text):

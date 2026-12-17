@@ -8,7 +8,7 @@ import sys
 
 import pytest
 
-from hermes_mneme import config as C
+from weftctx_plugin import config as C
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 

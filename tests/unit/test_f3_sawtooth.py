@@ -3,9 +3,9 @@ import json
 
 import pytest
 
-from hermes_mneme.adapters.dummy import DummyHost
-from hermes_mneme.config import PluginConfig
-from hermes_mneme.weftctx.core import WeftCore
+from weftctx_plugin.adapters.dummy import DummyHost
+from weftctx_plugin.config import PluginConfig
+from weftctx_plugin.weftctx.core import WeftCore
 
 WINDOW = 20_000  # H = 14 000, L = 11 200, hard max = 17 000 (default ratios)
 
@@ -75,7 +75,7 @@ def _modes(engine):
 
 @pytest.fixture
 def host(tmp_path):
-    from hermes_mneme.observability import Observability
+    from weftctx_plugin.observability import Observability
     clock = Clock()
     h = _host(tmp_path / "p.db", clock)
     h.engine.observability = Observability(trace_path=str(tmp_path / "trace.jsonl"))
@@ -158,7 +158,7 @@ def test_inv7_tool_groups_stay_whole(tmp_path):
 
 
 def test_inv8_restart_continues_cycle_without_rebuild(tmp_path):
-    from hermes_mneme.observability import Observability
+    from weftctx_plugin.observability import Observability
     clock = Clock()
     db = tmp_path / "r.db"
     h1 = _host(db, clock)
@@ -176,7 +176,7 @@ def test_inv8_restart_continues_cycle_without_rebuild(tmp_path):
 
 
 def test_resume_with_cold_cache_rebuilds(tmp_path):
-    from hermes_mneme.observability import Observability
+    from weftctx_plugin.observability import Observability
     clock = Clock()
     db = tmp_path / "c.db"
     knobs = {"assembly_cache_cold_after_seconds": 3600, "assembly_idle_min_savings_ratio": 0.0}

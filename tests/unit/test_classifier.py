@@ -2,7 +2,7 @@
 
 import pytest
 
-from hermes_mneme import classifier as C
+from weftctx_plugin import classifier as C
 
 
 # --- is_question -----------------------------------------------------------

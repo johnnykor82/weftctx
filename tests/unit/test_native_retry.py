@@ -5,7 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from hermes_mneme import index, observability
+from weftctx_plugin import index, observability
 from test_native_hooks import _engine, _shutdown
 
 

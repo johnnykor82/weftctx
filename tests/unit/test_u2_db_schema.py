@@ -4,10 +4,10 @@ import sqlite3
 
 import pytest
 
-from hermes_mneme import migrations
-from hermes_mneme.config import PluginConfig
-from hermes_mneme.store import ContextStore
-from hermes_mneme.weftctx.core import WeftCore
+from weftctx_plugin import migrations
+from weftctx_plugin.config import PluginConfig
+from weftctx_plugin.store import ContextStore
+from weftctx_plugin.weftctx.core import WeftCore
 
 OLD_SCHEMA = """
 CREATE TABLE sessions (

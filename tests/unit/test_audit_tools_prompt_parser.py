@@ -5,11 +5,11 @@ from unittest.mock import Mock
 
 import pytest
 
-from hermes_mneme.parser import parse_message_to_event
-from hermes_mneme.prompt_builder import PromptBuilder
-from hermes_mneme.prompt_builder import PromptBudgetExceeded
-from hermes_mneme.store import ContextStore
-from hermes_mneme.tools import ContextTools
+from weftctx_plugin.parser import parse_message_to_event
+from weftctx_plugin.prompt_builder import PromptBuilder
+from weftctx_plugin.prompt_builder import PromptBudgetExceeded
+from weftctx_plugin.store import ContextStore
+from weftctx_plugin.tools import ContextTools
 
 
 def test_current_segment_search_uses_engine_topic(tmp_path):
