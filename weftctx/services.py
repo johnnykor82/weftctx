@@ -147,7 +147,10 @@ def probe_reranker(endpoint: Any, model: Any, api_key: Any,
 
 def probe_llm(endpoint: Any, model: Any, api_key: Any,
               timeout: Tuple[float, float] = PROBE_TIMEOUT) -> ProbeResult:
-    """One user message, a five-token answer: is this a working chat endpoint?"""
+    """One user message, a short answer: is this a working chat endpoint?
+
+    512 tokens gives reasoning models room to spend budget before content.
+    """
     url = chat_completions_url(endpoint)
     if not url:
         return ProbeResult(False, "адрес не указан")
@@ -155,7 +158,7 @@ def probe_llm(endpoint: Any, model: Any, api_key: Any,
         "model": text(model),
         "messages": [{"role": "user", "content": "Reply with one word: ok"}],
         "temperature": 0,
-        "max_tokens": 5,
+        "max_tokens": 512,
     }
     return _ask("enrichment", url, payload, api_key, timeout, _chat_shape)
 
