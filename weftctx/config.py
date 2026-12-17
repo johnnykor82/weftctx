@@ -559,7 +559,8 @@ class PluginConfig:
                         raise ValueError("out of bounds")
                 elif isinstance(default, float):
                     value = float(value)
-                    if not math.isfinite(value) or value < 0:
+                    # score_recency_weight uses <0 as the documented "mode weight" sentinel.
+                    if not math.isfinite(value) or (value < 0 and key != "score_recency_weight"):
                         raise ValueError("out of bounds")
                     if key.endswith("ratio") or key in ("context_window_usage_percent", "dependency_decay"):
                         if value > 1:
