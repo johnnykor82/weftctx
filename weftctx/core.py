@@ -2508,8 +2508,13 @@ class WeftCore:
         status["budget_overflow"] = getattr(self, "_last_budget_overflow", None)
         return status
 
-    def bind_session_state(self, *, session_db=None, session_id=None):
-        """Repair legacy schemas and refresh memory guidance in host tool pins."""
+    def bind_session_state(self, session_db=None, session_id="", *, persistence=None):
+        """Repair legacy schemas and refresh memory guidance in host tool pins.
+
+        Signature follows the Hermes 0.23.6 contract
+        (agent/context_compressor.py: positional session_db/session_id,
+        keyword-only persistence); persistence is accepted and ignored.
+        """
         if session_db is None or not session_id:
             return
         getter = getattr(session_db, "get_session", None)
