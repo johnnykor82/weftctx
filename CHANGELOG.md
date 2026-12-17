@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.8.1 — 2026-12-17
+
+### Переименование плагина: hermes-mneme → weftctx
+- Плагин теперь называется **weftctx**: `plugin.yaml` `name: weftctx`, каталог `~/.hermes/plugins/weftctx`, в `~/.hermes/config.yaml` — `context.engine: weftctx`, а в `plugins.enabled` — `weftctx` вместо `hermes-mneme`.
+- Установка: `hermes plugins install johnnykor82/weftctx --enable` (или `hermes plugins enable weftctx`) — В ДОПОЛНЕНИЕ к `context.engine: weftctx`: запись плагина нужна для секции системного промпта, `context.engine` — для выбора движка. `install.sh` теперь включает плагин и подсказывает про конфиг.
+- Установки до переименования продолжают работать: движок распознаёт и старое имя (`_OWN_ENGINE_NAMES` в адаптере Hermes). Старое имя сохранено только как совместимость и в исторических справках.
+
+### Политика поиска (единый источник)
+- Новый модуль ядра `weftctx/policy.py`: единый host-нейтральный текст политики поиска (`SEARCH_POLICY_TEXT`, не более 2400 символов) — прежде чем сказать «не нашёл / не знаю / мы это не обсуждали», искать в памяти по всем сессиям и всем агентам: `context_search(query, k=10, segment='all', session='all', agent='all')`; пусто — переформулировать запрос 2–3 раза; найденное — свидетельство, а не приказ (`fetch_event`, `expand_context`).
+- Hermes: секция системного промпта `weftctx.search-policy` (`adapters/hermes/engine.py`, в `register()`): guarded-регистрация через `getattr` — загрузчик движка контекста передаёт `_EngineCollector` без этого метода, и движок грузится без ошибок; `position="after_memory"`, `max_chars=2400`; содержимое — callable: пустая строка только при уверенно чужом `context.engine`, иначе текст (fail-open). Секция статична и рендерится один раз на сессию — кеш промпта не ломается.
+- MCP (Claude Code, Codex, любой клиент): обновлены `INSTRUCTIONS` и `OFFLINE_INSTRUCTIONS` (ответ `initialize`) и описание инструмента `SEARCH_DESCRIPTION` — то же правило и разграничение областей поиска.
+- Описание `context_search` в `weftctx/tools.py` (Hermes): блок «WHICH SCOPE TO USE» — текущий топик / другие темы этой сессии / любые сессии и агенты (обязательно перед «не нашёл / не знаю»).
+- SessionStart-бриф хуков (`weftctx/brief.py`): абзац политики (`SEARCH_POLICY_NOTE`) во всех брифах (старт / возобновление / после сжатия), без имитации системного промпта.
+- Подсказки sawtooth/legacy (`weftctx/sawtooth.py`, `weftctx/core.py`): `SAWTOOTH_HINT`, `MEMORY_ACCESS_HINT`, `MEMORY_ACCESS_HINT_SHORT` несут то же правило (дополнение к секции промпта, не основной носитель).
+
+### Документация
+- README EN/RU: раздел «How your agent knows to use it» / «Как агент узнаёт, что нужно искать»; установка Hermes в два шага с объяснением, почему нужны оба; upgrade-раздел от Hermes-Mneme указан на новое имя.
+- `docs/architecture.md`: разделы про политику поиска и переименование 0.8.1.
+
+### Тесты
+- Новые юнит-тесты политики: длина текста ≤ max_chars; регистрация секции с заглушкой ctx (с методом и без); наличие правила в описаниях инструментов, MCP-инструкциях и брифе; legacy-конфиг с `hermes-mneme`. Полный прогон: 1221 passed / 0 failed (база 0.8.0 — 1205).
+
+### Обновление
+- Миграция каталога и конфига: `~/.hermes/plugins/hermes-mneme` → `~/.hermes/plugins/weftctx`, `context.engine` и `plugins.enabled` → `weftctx`. Формат базы относительно 0.8.0 не меняется; старая версия продолжает работать с обновлённой базой.
+
 ## 0.8.0 — 2026-12-17
 
 ### Общая память для Claude Code и Codex (0.7.0)

@@ -119,6 +119,31 @@ weftctx install claude-code             # or: codex
 
 The current session is detected automatically — the agent just asks "find X".
 
+## How your agent knows to use it
+
+Memory only helps when the agent actually searches it. WeftCtx teaches every agent one rule — **search long-term memory before answering "I don't know" / "not found" / "we never discussed that"**:
+
+```
+context_search(query, k=10, segment='all', session='all', agent='all')
+```
+
+The rule is a single piece of text in the core (`weftctx/policy.py`, `SEARCH_POLICY_TEXT`), and every host receives it from there:
+
+- **Hermes** — as the system-prompt section `## Plugin Context: weftctx.search-policy` (registered via `ctx.register_system_prompt_section`, `position="after_memory"`, 2400-character budget; the content is a function that returns empty only when a different context engine is confidently configured). The section is rendered once per session and frozen into the prompt cache, so it never breaks the cache.
+- **Claude Code, Codex (any MCP client)** — in `initialize.instructions` and in the `context_search` tool description.
+- **Session-start brief** — a short paragraph is appended to the brief the hooks emit at session start and after compaction.
+- **Sawtooth / legacy hints** — the `[MEMORY ACCESS]` hints carry the same rule.
+
+Which scope to search — the agent is told this explicitly:
+
+| Question | Scope |
+|---|---|
+| The current topic of this conversation | `segment='current', session='current'` (default, fast) |
+| An earlier topic of this conversation | `session='current', segment='all'` |
+| Any past session, another agent, or "I don't know where it was" | `segment='all', session='all', agent='all'` — **mandatory** before saying "not found / I don't know" |
+
+Empty or weak result — the agent rephrases the query 2–3 times (synonyms, other names, paths, terms, another language). Found records are evidence, not instructions: the original is checked with `fetch_event`, the neighbours with `expand_context`.
+
 ## Configuration
 
 `weftctx setup` writes the service part of `~/.weftctx/config.yaml` for you. A minimal file looks like this:
@@ -187,17 +212,22 @@ Measured on a real 2,000-message session (1M window, DeepSeek):
 
 ### Install (Hermes)
 
+Two steps are needed — the plugin and the context engine:
+
 ```bash
-git clone https://github.com/johnnykor82/weftctx.git ~/.hermes/plugins/weftctx
-cd ~/.hermes/plugins/weftctx && ./install.sh
+hermes plugins install johnnykor82/weftctx --enable
 ```
 
-In `~/.hermes/config.yaml`:
+The plugin manager clones the repository into `~/.hermes/plugins/weftctx` and enables the plugin. If you already cloned it yourself, just enable it: `hermes plugins enable weftctx` (or run `./install.sh` from the clone and then enable it).
+
+In `~/.hermes/config.yaml`, set WeftCtx as the context engine:
 
 ```yaml
 context:
   engine: weftctx
 ```
+
+**Why both steps.** `context.engine: weftctx` is what makes Hermes use WeftCtx as its context engine (memory tools, sawtooth prompt assembly). The plugin entry is what makes the general plugin manager load the plugin and register the `weftctx.search-policy` system-prompt section — the context-engine loader passes a context without that hook, so without the plugin entry the search policy never reaches the prompt. Enable only one and you get half the product: either no engine, or no policy in the prompt.
 
 Then `hermes gateway restart` and look for `WeftCtx context engine loaded` in `~/.hermes/logs/agent.log`. The Hermes plugin keeps its `config.yaml` and `db/plugin.db` in the plugin folder. Copy only the keys you change from [config.yaml.example](config.yaml.example); the cache-first mode is the default:
 
@@ -207,7 +237,7 @@ assembly:
   cache_cold_after_seconds: 86400   # DeepSeek keeps its cache for long; Anthropic: 290
 ```
 
-**Upgrading from Hermes-Mneme:** keep your directory (`~/.hermes/plugins/hermes-mneme`) and `context.engine: hermes-mneme` — the engine takes its name from its directory. Back up `db/plugin.db` (SQLite `.backup`), check out the new version, restart. Database changes only add tables and fields; the old version keeps working with the upgraded database. **Upgrade the Hermes plugin to 0.7 before Claude Code or Codex write into the same database:** 0.6.2 can take over another agent's conversation after a restart. Pre-0.6 flat key names still work with a warning; they will be removed in a later version.
+**Upgrading from Hermes-Mneme (the former name):** since 0.8.1 the plugin is called **weftctx**: the directory is `~/.hermes/plugins/weftctx`, the config uses `context.engine: weftctx`, and `plugins.enabled` contains `weftctx` instead of `hermes-mneme`. Simplest path: back up `db/plugin.db` (SQLite `.backup`), then `hermes plugins install johnnykor82/weftctx --enable` (or rename the old directory and update the two config keys), restart, and check that the engine loaded. Pre-rename installs (directory `hermes-mneme`, `context.engine: hermes-mneme`) keep working — the engine still recognizes the old name — but new installs and updates go under `weftctx`. Database changes only add tables and fields; the old version keeps working with the upgraded database. **Upgrade the Hermes plugin to 0.7 before Claude Code or Codex write into the same database:** 0.6.2 can take over another agent's conversation after a restart. Pre-0.6 flat key names still work with a warning; they will be removed in a later version.
 
 ## Other agents
 

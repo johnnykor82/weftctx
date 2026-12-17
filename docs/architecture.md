@@ -88,6 +88,60 @@ compress(messages) in engine.py
   compression ancestors**.
 - Cross-session access is opt-in via `context_search(session='all')`.
 
+## Search Policy (`policy.py`, since 0.8.1)
+
+The search rule — *search long-term memory across all sessions and agents
+before answering "I don't know" / "not found"* — lives in exactly one
+place: `weftctx/policy.py` (`SEARCH_POLICY_TEXT`, budget
+`SEARCH_POLICY_MAX_CHARS = 2400`). The text is host-neutral (CON-081-01):
+it never names host-internal memory tools and carries no time- or
+counter-dependent dynamics.
+
+Surfaces that render the rule — all derive from the same policy:
+
+| Surface | Where | How |
+|---|---|---|
+| Hermes system prompt | `adapters/hermes/engine.py` `register()` | section `weftctx.search-policy` via `ctx.register_system_prompt_section(..., position="after_memory", max_chars=2400)` |
+| MCP hosts (Claude Code, Codex) | `weftctx/mcp_server.py` | `INSTRUCTIONS` / `OFFLINE_INSTRUCTIONS` in the `initialize` response, `SEARCH_DESCRIPTION` on the tool |
+| Hermes tool schema | `weftctx/tools.py` | `context_search` description, "WHICH SCOPE TO USE" block |
+| SessionStart brief | `weftctx/brief.py` | `SEARCH_POLICY_NOTE` appended to every brief (startup / resume / after compaction) |
+| Sawtooth / legacy hints | `weftctx/sawtooth.py`, `weftctx/core.py` | `SAWTOOTH_HINT`, `MEMORY_ACCESS_HINT`, `MEMORY_ACCESS_HINT_SHORT` |
+
+The Hermes section content is a **callable**
+(`search_policy_section_content`): it returns `""` only when
+`$HERMES_HOME/config.yaml` *confidently* names a different `context.engine`
+(WeftCtx is then not the active memory and the policy would mislead); an
+unreadable or ambiguous config shows the policy (fail open,
+SPEC-WEFTCTX-02 §5 decision 1).
+
+**Cache safety:** Hermes renders the section once per session and freezes
+it into the cached prompt prefix, so the rendered bytes must be static —
+hence the no-dynamics rule for the policy text (no clocks, no counters).
+
+**Guard for `_EngineCollector`:** the plugin loads through two paths. The
+general plugin manager passes a `PluginContext`, which offers
+`register_system_prompt_section`; the context-engine loader passes an
+`_EngineCollector` (a `NoopPluginContext` subclass) which does not.
+`register()` therefore fetches the method via
+`getattr(ctx, "register_system_prompt_section", None)` and silently skips
+it when absent, so the engine still loads in the collector path, and a
+section failure can never break plugin loading.
+
+## The 0.8.1 rename: `hermes-mneme` → `weftctx`
+
+- `plugin.yaml` `name: weftctx`; the plugin directory is
+  `~/.hermes/plugins/weftctx`; `~/.hermes/config.yaml` uses
+  `context.engine: weftctx` and lists `weftctx` in `plugins.enabled`.
+- Fresh install: `hermes plugins install johnnykor82/weftctx --enable`
+  **plus** `context.engine: weftctx` — the plugin entry registers the
+  search-policy section, `context.engine` selects the engine (see
+  README, "Install (Hermes)").
+- Pre-rename installs keep working: `ENGINE_NAME` is taken from the
+  directory name, and `_OWN_ENGINE_NAMES = {"weftctx", "hermes-mneme"}`
+  lets the search-policy section render under either name. The old name
+  survives only as legacy compatibility and in historical docs
+  (CHANGELOG, README upgrade note).
+
 ## Known Limitations (v1)
 
 - **Segmentation**: Simplified (hard triggers only).
