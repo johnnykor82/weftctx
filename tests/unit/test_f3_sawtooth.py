@@ -163,12 +163,14 @@ def test_inv8_restart_continues_cycle_without_rebuild(tmp_path):
     db = tmp_path / "r.db"
     h1 = _host(db, clock)
     chat = []
-    sent = _calls(h1, clock, 0, 60, chat)
+    # 59 turns size the conversation just below the high watermark with the
+    # current [MEMORY ACCESS] hint (0.8.1: the hint grew, the old 60 crossed H).
+    sent = _calls(h1, clock, 0, 59, chat)
     cycle = h1.engine.sawtooth.cycle["cycle_id"]
     _shutdown(h1)
     h2 = _host(db, clock)  # restart: same DB, resume of an existing session, hot cache
     h2.engine.observability = Observability(trace_path=str(tmp_path / "r.jsonl"))
-    more = _calls(h2, clock, 60, 1, chat, step=60.0)
+    more = _calls(h2, clock, 59, 1, chat, step=60.0)
     assert h2.engine.sawtooth.cycle["cycle_id"] == cycle
     assert more[0][:len(sent[-1])] == sent[-1]
     assert _modes(h2.engine) == ["sawtooth_reuse"]
@@ -235,7 +237,9 @@ def test_host_drift_forces_rebuild(host):
 
 def test_overflow_truncates_only_newest_message(host):
     chat = []
-    sent = _calls(host, host.clock, 0, 60, chat)
+    # 59 turns: the conversation stays below H with the current hint, so the
+    # oversized newest message is truncated instead of forcing a rebuild.
+    sent = _calls(host, host.clock, 0, 59, chat)
     prev = sent[-1]
     chat.append({"role": "assistant", "content": "", "tool_calls": [
         {"id": "big", "type": "function", "function": {"name": "terminal", "arguments": "{}"}}]})

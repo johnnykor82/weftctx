@@ -197,7 +197,9 @@ def test_startup_without_history_shows_the_header_only(tmp_path):
                         f"чтение: общее — видны записи всех агентов.")
     assert lines[1] == f"Эта сессия в памяти: {KEY}."
     assert lines[2].startswith("Поиск: context_search(query)")
-    assert lines[-1] == "Прошлых сессий claude_code в памяти пока нет."
+    assert "Прошлых сессий claude_code в памяти пока нет." in text
+    # The search-policy note rides at the end of every brief (REQ-081-06).
+    assert text.endswith(brief.SEARCH_POLICY_NOTE)
     assert not os.path.exists(os.path.join(home, "db", "plugin.db"))
 
 
@@ -277,7 +279,8 @@ def test_resume_after_a_short_pause_shows_only_the_header(make_case):
 
     text = case.build("resume") or ""
 
-    assert text.count("\n") == 4
+    # The header (5 lines) plus the search-policy note paragraph (REQ-081-06).
+    assert text.count("\n") == 6
     assert text.startswith(HEADER_FIRST)
     assert "Прошлые сессии" not in text and "paused here" not in text
 
@@ -443,7 +446,11 @@ def test_the_brief_never_exceeds_its_limit(make_case, limit):
         assert len(text) <= limit
         assert text.startswith(HEADER_FIRST)
         assert f"Эта сессия в памяти: {KEY}." in text
-    assert "Цель сессии:" in case.build("compact")
+        # The policy note is mandatory and never clipped (REQ-081-06).
+        assert brief.SEARCH_POLICY_NOTE in text
+    if limit >= 2000:
+        # Below the note's own size the body yields room to it.
+        assert "Цель сессии:" in case.build("compact")
 
 
 # --------------------------------------------------------------- switches

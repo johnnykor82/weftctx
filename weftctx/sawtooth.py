@@ -35,7 +35,10 @@ SAWTOOTH_HINT = """[MEMORY ACCESS]
 не переспрашивай и не повторяй работу, а достань это инструментами памяти:
 context_search(query, segment='all', session='all'), expand_context,
 fetch_event(id), list_segments, get_goal_history, get_execution_state,
-recall_recent(turns). Блоки [WEFTCTX MEMORY] и строки [WEFTCTX TURN …] — это
+recall_recent(turns). Перед ответом «не нашёл» или «не знаю» сначала
+широкий поиск по всем сессиям и агентам: context_search(query,
+segment='all', session='all', agent='all'); если пусто — переформулируй
+запрос 2–3 раза. Блоки [WEFTCTX MEMORY] и строки [WEFTCTX TURN …] — это
 служебная память, а не реплики пользователя. Самое свежее состояние задачи —
 в последней строке [WEFTCTX TURN …]."""
 

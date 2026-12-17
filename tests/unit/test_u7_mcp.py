@@ -241,7 +241,8 @@ def test_tools_list_carries_the_host_metadata(make_home):
                             "recall_recent", "memory_brief"}
     for tool in tools:
         assert tool["title"]
-        assert len(tool["description"]) <= 2048
+        # context_search carries the scope-split block (REQ-081-04); the rest stay lean.
+        assert len(tool["description"]) <= (3072 if tool["name"] == "context_search" else 2048)
         assert tool["inputSchema"]["type"] == "object"
         assert tool["annotations"] == {"readOnlyHint": True}
         assert tool["_meta"]["anthropic/searchHint"]
