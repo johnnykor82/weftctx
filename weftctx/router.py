@@ -18,6 +18,7 @@ from . import index
 from . import store
 from . import graph
 from . import health
+from . import slots
 from .config import DEFAULT_CONFIG, cfg_value
 
 logger = logging.getLogger(__name__)
@@ -479,6 +480,22 @@ class ContextRouter:
             self._rejection_memory_instance = cached
         return cached
 
+    def _rerank_slots(self):
+        """The machine-wide rerank slot manager for this router's database.
+
+        SPEC-WEFTCTX-03: built per call — the limit is read per request, and
+        a router built without an indexer has no database folder, so the
+        limit is off there (existing parallelism measurements stay as they
+        were). The slot folder lives next to the database, so every WeftCtx
+        process on this machine shares it.
+        """
+        db_path = getattr(getattr(self, "indexer", None), "db_path", None)
+        try:
+            limit = int(self._cfg("reranker_global_max_parallel") or 0)
+        except (TypeError, ValueError):
+            limit = 0
+        return slots.RerankSlots(slots.slot_dir_for_db(db_path), limit)
+
     def _cfg(self, key: str, default=None):
         """Registry keys fall back to DEFAULT_CONFIG; `default` is for other keys."""
         if key in DEFAULT_CONFIG:
@@ -926,7 +943,11 @@ class ContextRouter:
         """POST the reranker one request per character-limited part of documents.
 
         One part is a plain request in the calling thread (the old behaviour);
-        several go out in parallel, at most ``mcp.max_parallel`` at a time. A
+        several go out in parallel, at most ``mcp.max_parallel`` at a time and
+        at most ``reranker_global_max_parallel`` machine-wide at a time
+        (SPEC-WEFTCTX-03: a part waits for a global slot before its request
+        and leaves it in ``finally``; a part without a slot by the deadline
+        stays unresolved instead of raising). A
         part answered with an input rejection (a 422 from the safety filter) is
         not a failure: it is split in two halves and re-sent, round by round,
         until the rejected part is a single document — that document stays
@@ -952,6 +973,14 @@ class ContextRouter:
             retries = int(self._cfg("reranker_rejection_retries") or 0)
         except (TypeError, ValueError):
             retries = 0
+
+        # SPEC-WEFTCTX-03: the machine-wide cap. The slot files live next to
+        # the database, so every WeftCtx process on this machine shares them;
+        # 0 — or no database — leaves the limit off (per-process
+        # mcp.max_parallel stays the only cap then).
+        slot_manager = self._rerank_slots()
+        slot_stats = {"waited": 0.0, "exhausted": 0, "exhausted_waited": 0.0}
+        slot_lock = threading.Lock()
 
         parts: List[Tuple[List[int], Any]] = []
         rejected: List[int] = []
@@ -979,6 +1008,26 @@ class ContextRouter:
                 "documents": [documents[index] for index in indexes],
             }
             self._add_limit_param(payload)
+            slot = None
+            if slot_manager.enabled:
+                # The slot wait is bounded like the HTTP read: the turn
+                # deadline when there is one, otherwise the per-request
+                # timeout (§4: no branch waits forever).
+                slot_deadline = deadline
+                if slot_deadline is None:
+                    try:
+                        slot_deadline = time.monotonic() + float(read)
+                    except (TypeError, ValueError):
+                        slot_deadline = None
+                try:
+                    slot = slot_manager.acquire(slot_deadline)
+                except slots.SlotDeadlineExceeded as exc:
+                    # No slot within the deadline: this part stays unscored
+                    # and the rest plays out — no exception escapes (§4).
+                    return indexes, None, exc
+                if slot is not None:
+                    with slot_lock:
+                        slot_stats["waited"] += slot.waited
             try:
                 response = requests.post(endpoint, json=payload, headers=headers,
                                          timeout=(connect, read))
@@ -989,6 +1038,10 @@ class ContextRouter:
                 return indexes, data, None
             except Exception as exc:
                 return indexes, None, exc
+            finally:
+                # The slot is held for exactly one request — also on error,
+                # 422 and timeout: a failed request cannot eat a slot (§5).
+                slots.release(slot)
 
         def dispatch(batch: List[List[int]]) -> List[Tuple[List[int], Any, Optional[Exception]]]:
             if len(batch) == 1:
@@ -1045,6 +1098,16 @@ class ContextRouter:
                 if error is None:
                     parts.append((indexes, data))
                     continue
+                if isinstance(error, slots.SlotDeadlineExceeded):
+                    # §R: the machine was busy past the deadline — this part
+                    # stays unscored, the rest plays out; degradation keeps
+                    # the order (unresolved), no exception escapes (§4).
+                    unresolved.extend(indexes)
+                    with slot_lock:
+                        slot_stats["exhausted"] += 1
+                        slot_stats["exhausted_waited"] = max(
+                            slot_stats["exhausted_waited"], error.waited)
+                    continue
                 if not health.is_input_rejection(error):
                     raise error
                 if len(indexes) == 1:
@@ -1060,6 +1123,17 @@ class ContextRouter:
             pending = next_round + waiting
         for indexes in pending:
             unresolved.extend(indexes)
+
+        # SPEC-WEFTCTX-03 §4: one line per batch when the slots cost more than
+        # a second in total, and one when the deadline ran out — degradation
+        # is visible in the log, but never an exception.
+        if slot_stats["waited"] > 1.0:
+            logger.info("Reranker: waited %.1f s for a global slot (limit %d)",
+                        slot_stats["waited"], slot_manager.limit)
+        if slot_stats["exhausted"]:
+            logger.warning("Reranker: global slot not acquired within %.1f s; "
+                           "%d parts left unresolved",
+                           slot_stats["exhausted_waited"], slot_stats["exhausted"])
 
         if round_number > 1 or len(parts) > 1:  # a plain single request logs nothing, as before
             logger.info("Reranker: %d documents in %d answered parts, %d characters, "
