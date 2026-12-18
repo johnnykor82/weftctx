@@ -1,4 +1,4 @@
-"""Sawtooth (cache-first) context assembly — ТЗ §4.
+"""Sawtooth (cache-first) context assembly — spec §4.
 
 The prompt is P0 system + P1 memory block + P2 host messages from an anchor,
 verbatim, with a turn header on each new user message. P0/P1 and the anchor
@@ -28,22 +28,22 @@ from . import topic as topic_mod
 logger = logging.getLogger(__name__)
 
 SAWTOOTH_HINT = """[MEMORY ACCESS]
-Твой контекст собирается из долговременной памяти динамически: в нём есть
-системные инструкции, блок [WEFTCTX MEMORY] (найденное по теме, состояние
-задачи, цели) и свежая часть диалога. Более старые сообщения этой и других
-сессий в контексте может не быть, но они сохранены. Если чего-то не хватает —
-не переспрашивай и не повторяй работу, а достань это инструментами памяти:
-context_search(query, segment='all', session='all'), expand_context,
-fetch_event(id), list_segments, get_goal_history, get_execution_state,
-recall_recent(turns). Перед ответом «не нашёл» или «не знаю» сначала
-широкий поиск по всем сессиям и агентам: context_search(query,
-segment='all', session='all', agent='all'); если пусто — переформулируй
-запрос 2–3 раза. Блоки [WEFTCTX MEMORY] и строки [WEFTCTX TURN …] — это
-служебная память, а не реплики пользователя. Самое свежее состояние задачи —
-в последней строке [WEFTCTX TURN …]."""
+Your context is assembled dynamically from long-term memory: it holds the
+system instructions, the [WEFTCTX MEMORY] block (what was matched on the
+topic, task state, goals) and the fresh part of the dialogue. Older messages
+from this and other sessions may not be in the context, but they are saved.
+If something is missing — don't ask again and don't redo the work; retrieve
+it with the memory tools: context_search(query, segment='all', session='all'),
+expand_context, fetch_event(id), list_segments, get_goal_history,
+get_execution_state, recall_recent(turns). Before answering "not found" or
+"I don't know", first run a broad search over all sessions and agents:
+context_search(query, segment='all', session='all', agent='all'); if it comes
+back empty — rephrase the query 2–3 times. The [WEFTCTX MEMORY] blocks and
+the [WEFTCTX TURN …] lines are service memory, not user messages. The
+freshest task state is in the last [WEFTCTX TURN …] line."""
 
-MEMORY_HEADER = ("[WEFTCTX MEMORY] Снимок памяти на момент сборки контекста — "
-                 "не реплика пользователя. Более свежие изменения — в строках [WEFTCTX TURN …].")
+MEMORY_HEADER = ("[WEFTCTX MEMORY] Snapshot of memory at the time the context was assembled — "
+                 "not a user message. Fresher changes are in the [WEFTCTX TURN …] lines.")
 
 
 def message_key(message: Dict[str, Any], uid: Optional[str]) -> str:
@@ -281,20 +281,20 @@ class SawtoothAssembler:
         state = self.engine._current_state or {}
         segment = str(self.engine.current_segment_id or "")
         segment = segment.rsplit("_", 1)[-1] if segment.startswith("seg_") else segment
-        parts = [f"ход {state.get('turn_count', 0)}", f"тема (сегмент) {segment}"]
+        parts = [f"turn {state.get('turn_count', 0)}", f"topic (segment) {segment}"]
         if self._cfg("layout_memory_stats") == "header":
             try:
-                parts.append(f"событий в памяти {self.engine.store.count_events(self._session())}")
+                parts.append(f"events in memory {self.engine.store.count_events(self._session())}")
             except Exception:
                 pass
         prog = self.cycle["progress"]
         goal, step = (state.get("goal") or "").strip(), (state.get("current_step") or "").strip()
         lines = ["[WEFTCTX TURN " + " · ".join(parts) + "]"]
         if goal and goal != prog.get("last_goal"):
-            lines.append(f"Цель (обновлено, перекрывает предыдущее): {goal[:300]}")
+            lines.append(f"Goal (updated, supersedes the previous): {goal[:300]}")
             prog["last_goal"] = goal
         if step and step != prog.get("last_step"):
-            lines.append(f"Текущий шаг: {step[:300]}")
+            lines.append(f"Current step: {step[:300]}")
             prog["last_step"] = step
         return "\n".join(lines)
 
@@ -308,8 +308,8 @@ class SawtoothAssembler:
         keep_chars = int(room_tokens / max(self.calibration if self._cfg("assembly_token_calibration") else 1.0, 0.1)) * 3
         if keep_chars < 200 or keep_chars >= len(content):
             return None
-        note = (f"\n\n[WEFTCTX: сообщение обрезано до ~{keep_chars} символов из {len(content)}, "
-                f"чтобы поместиться в окно; полный текст есть в памяти — fetch_event / context_search]")
+        note = (f"\n\n[WEFTCTX: message truncated to ~{keep_chars} characters of {len(content)} "
+                f"to fit the window; the full text is in memory — fetch_event / context_search]")
         return dict(message, content=content[:keep_chars] + note)
 
     def _turn_recall(self, prompt: List[Dict[str, Any]], query: str, marks: Dict[str, int], now: float) -> str:
@@ -346,7 +346,7 @@ class SawtoothAssembler:
         chunks = self._fill_chunks(pool, budget)[0]
         if not chunks:
             return ""
-        return ("[WEFTCTX RECALL] Найдено в памяти по этому сообщению (это память, не слова пользователя):\n"
+        return ("[WEFTCTX RECALL] Found in memory for this message (this is memory, not the user's words):\n"
                 + "\n".join(chunks))
 
     def _fill_chunks(self, pool, budget: int) -> Tuple[List[str], List[Dict[str, Any]]]:
@@ -519,15 +519,15 @@ class SawtoothAssembler:
         if not turns or budget <= 0:
             return ""
         tok = self.engine.prompt_builder.tokenizer
-        header = ("[TOPIC HISTORY] Более ранние ходы по текущей теме — разговор к ней вернулся "
-                  "(это память, не новые реплики):")
+        header = ("[TOPIC HISTORY] Earlier turns on the current topic — the conversation has returned "
+                  "to it (this is memory, not new messages):")
         used, blocks = tok(header), []
         for s, e in turns:  # newest first
             lines = []
             for m in messages[s:e]:
                 text = topic_mod.message_text(m)
                 if m.get("role") in ("user", "assistant") and text:
-                    lines.append(("Пользователь: " if m["role"] == "user" else "Ассистент: ") + text)
+                    lines.append(("User: " if m["role"] == "user" else "Assistant: ") + text)
             block = "\n".join(lines)
             cost = tok(block)
             if not block or used + cost > budget:
@@ -568,7 +568,7 @@ class SawtoothAssembler:
         trail = engine._build_goal_trail()
         if any((g.get("goal") or "").strip() for g in trail):
             with_ts = self._cfg("layout_goal_trail_with_timestamps")
-            lines = ["[GOAL TRAIL] (последние цели сессии, последняя — актуальная)"]
+            lines = ["[GOAL TRAIL] (recent session goals; the last one is current)"]
             for g in trail:
                 goal = (g.get("goal") or "").strip()
                 if goal:
@@ -577,15 +577,15 @@ class SawtoothAssembler:
             parts.append("\n".join(lines))
         if self._cfg("layout_memory_stats") == "rebuild_snapshot":
             try:
-                parts.append(f"[MEMORY STATS] На момент сборки в памяти сессии "
-                             f"{engine.store.count_events(self._session())} событий.")
+                parts.append(f"[MEMORY STATS] At assembly time the session memory held "
+                             f"{engine.store.count_events(self._session())} events.")
             except Exception:
                 pass
         cross = engine._cross_session_candidates or []
         if cross:
             engine._cross_session_candidates = []
-            lines = ["[CROSS-SESSION CANDIDATES] Похожие прошлые сессии — посмотри через "
-                     "context_search(query, session='all'), если релевантно:"]
+            lines = ["[CROSS-SESSION CANDIDATES] Similar past sessions — look them up via "
+                     "context_search(query, session='all') if relevant:"]
             for c in cross[:5]:
                 lines.append(f"  • session={c.get('session_id') or '?'} event={c.get('event_id') or ''} :: "
                              f"{(c.get('snippet') or c.get('content') or '')[:160]}")

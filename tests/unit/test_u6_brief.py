@@ -29,7 +29,7 @@ SESSION = "sess-brief"
 KEY = f"{AGENT}:{SESSION}"
 CWD = "/work/proj"
 OTHER_CWD = "/work/other"
-HEADER_FIRST = "Память WeftCtx подключена."
+HEADER_FIRST = "WeftCtx memory connected."
 
 
 @pytest.fixture(autouse=True)
@@ -176,7 +176,7 @@ def _session(case, session_id, cwd=CWD, *, user="work", stop=None, plan_items=()
 
 
 def _actions(text):
-    start = text.splitlines().index("Последние действия (новые внизу):")
+    start = text.splitlines().index("Recent actions (newest at the bottom):")
     lines = []
     for line in text.splitlines()[start + 1:]:
         if not line.startswith("- "):
@@ -193,11 +193,11 @@ def test_startup_without_history_shows_the_header_only(tmp_path):
     text = brief.build(home, AGENT, SESSION, "startup", CWD, _config())
 
     lines = text.splitlines()
-    assert lines[0] == (f"Память WeftCtx подключена. Агент: claude_code; папка: /work/proj; "
-                        f"чтение: общее — видны записи всех агентов.")
-    assert lines[1] == f"Эта сессия в памяти: {KEY}."
-    assert lines[2].startswith("Поиск: context_search(query)")
-    assert "Прошлых сессий claude_code в памяти пока нет." in text
+    assert lines[0] == (f"WeftCtx memory connected. Agent: claude_code; folder: /work/proj; "
+                        f"read: shared — records of all agents are visible.")
+    assert lines[1] == f"This session in memory: {KEY}."
+    assert lines[2].startswith("Search: context_search(query)")
+    assert "No past sessions of claude_code in memory yet." in text
     # The search-policy note rides at the end of every brief (REQ-081-06).
     assert text.endswith(brief.SEARCH_POLICY_NOTE)
     assert not os.path.exists(os.path.join(home, "db", "plugin.db"))
@@ -223,15 +223,15 @@ def test_startup_lists_only_the_agents_own_sessions_same_folder_first(make_case)
     text = case.build()
     rows = [line for line in text.splitlines() if line.startswith("- ")]
 
-    assert "Прошлые сессии claude_code в этой папке:" in text
-    assert "Прошлые сессии claude_code в других папках:" in text
+    assert "Past sessions of claude_code in this folder:" in text
+    assert "Past sessions of claude_code in other folders:" in text
     assert len(rows) == 3
-    assert "цель: write the parser" in rows[0]
-    assert "остановились на: «the parser is written»" in rows[0]
-    assert "решения: keep sqlite; no new dependencies" in rows[0]
-    assert "цель: sort the backlog" in rows[1]
-    assert "остановились на: «old work is done»" in rows[1]
-    assert "/work/other" in rows[2] and "цель: review the diff" in rows[2]
+    assert "goal: write the parser" in rows[0]
+    assert 'stopped at: "the parser is written"' in rows[0]
+    assert "decisions: keep sqlite; no new dependencies" in rows[0]
+    assert "goal: sort the backlog" in rows[1]
+    assert 'stopped at: "old work is done"' in rows[1]
+    assert "/work/other" in rows[2] and "goal: review the diff" in rows[2]
     assert re.search(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}", rows[0])
     assert "codex-marker" not in text and "hermes-marker" not in text
 
@@ -254,8 +254,8 @@ def test_isolated_read_mode_is_stated_in_the_header(make_case):
 
     text = case.build()
 
-    assert "чтение: только свои записи" in text
-    assert "общее" not in text
+    assert "read: own records only" in text
+    assert "records of all agents" not in text
 
 
 def test_the_home_folder_is_shown_as_a_tilde(make_case):
@@ -265,8 +265,8 @@ def test_the_home_folder_is_shown_as_a_tilde(make_case):
 
     text = case.build(cwd=home_dir)
 
-    assert "папка: ~;" in text
-    assert "остановились на: «home work is done»" in text
+    assert "folder: ~;" in text
+    assert 'stopped at: "home work is done"' in text
 
 
 # --------------------------------------------------------------- resume
@@ -282,7 +282,7 @@ def test_resume_after_a_short_pause_shows_only_the_header(make_case):
     # The header (5 lines) plus the search-policy note paragraph (REQ-081-06).
     assert text.count("\n") == 6
     assert text.startswith(HEADER_FIRST)
-    assert "Прошлые сессии" not in text and "paused here" not in text
+    assert "Past sessions" not in text and "paused here" not in text
 
 
 def test_resume_after_an_hour_shows_the_startup_brief(make_case):
@@ -294,7 +294,7 @@ def test_resume_after_an_hour_shows_the_startup_brief(make_case):
     text = case.build("resume") or ""
 
     assert len(text.splitlines()) > 3
-    assert "остановились на: «older work is done»" in text
+    assert 'stopped at: "older work is done"' in text
 
     # No queue at all: the pause comes from the session row.
     case2 = make_case("home2")
@@ -347,26 +347,26 @@ def test_compact_brief_carries_the_work_in_progress(make_case):
     text = case.build("compact") or ""
 
     assert text.startswith(HEADER_FIRST)
-    assert "Справка после сжатия контекста." in text
-    assert "Цель сессии: refactor the store" in text
-    assert "Последний запрос пользователя: please refactor the store" in text
+    assert "Brief after context compaction." in text
+    assert "Session goal: refactor the store" in text
+    assert "Last user request: please refactor the store" in text
     assert "[x] read the store" in text
     assert "[>] refactor the store" in text
     assert "[ ] run the tests" in text
-    assert "Решения: keep sqlite; no new dependencies" in text
+    assert "Decisions: keep sqlite; no new dependencies" in text
     actions = _actions(text)
     # The plan tool shows up as the plan, a patch as the files it touches.
     assert actions == [
         "- Edit weftctx/store.py",
         "- Bash pytest -q → 3 failed, 700 passed",
-        "- Bash make → ошибка: make: *** No rule to make target 'x'. Stop.",
+        "- Bash make → error: make: *** No rule to make target 'x'. Stop.",
         "- Write tests/test_x.py",
         "- apply_patch weftctx/brief.py",
     ]
-    assert "Затронутые файлы: weftctx/store.py, tests/test_x.py, weftctx/brief.py" in text
-    assert "Последние ошибки:" in text
+    assert "Files touched: weftctx/store.py, tests/test_x.py, weftctx/brief.py" in text
+    assert "Recent errors:" in text
     assert "- Bash make: make: *** No rule to make target 'x'. Stop." in text
-    assert f'Подробности этой сессии: context_search(query, session="{KEY}").' in text
+    assert f'Details of this session: context_search(query, session="{KEY}").' in text
 
 
 def test_compact_brief_shows_calls_the_worker_has_not_stored_yet(make_case):
@@ -445,12 +445,12 @@ def test_the_brief_never_exceeds_its_limit(make_case, limit):
         text = case.build(source)
         assert len(text) <= limit
         assert text.startswith(HEADER_FIRST)
-        assert f"Эта сессия в памяти: {KEY}." in text
+        assert f"This session in memory: {KEY}." in text
         # The policy note is mandatory and never clipped (REQ-081-06).
         assert brief.SEARCH_POLICY_NOTE in text
     if limit >= 2000:
         # Below the note's own size the body yields room to it.
-        assert "Цель сессии:" in case.build("compact")
+        assert "Session goal:" in case.build("compact")
 
 
 # --------------------------------------------------------------- switches
@@ -481,7 +481,7 @@ def test_a_garbage_database_keeps_the_hook_alive(tmp_path, capsys):
 
     text = json.loads(capsys.readouterr().out)["hookSpecificOutput"]["additionalContext"]
     assert text.startswith(HEADER_FIRST)
-    assert "Прошлые сессии" not in text
+    assert "Past sessions" not in text
     log = (home / "logs" / "hooks.log").read_text(encoding="utf-8")
     assert "brief" in log and "plugin.db" in log
 
@@ -579,10 +579,10 @@ def test_checkpoint_after_five_memory_calls(make_case):
 
     text = case.checkpoint()
 
-    assert text.splitlines()[0] == ("[CHECKPOINT] Это 5-й вызов памяти подряд, "
-                                    "без другой работы между ними.")
-    assert "Текущая цель: «write the parser»." in text
-    assert "Предыдущая цель: «sort the backlog»." in text
+    assert text.splitlines()[0] == ("[CHECKPOINT] This is memory call #5 in a row, "
+                                    "with no other work in between.")
+    assert 'Current goal: "write the parser".' in text
+    assert 'Previous goal: "sort the backlog".' in text
     assert "get_goal_history(20)" in text
 
 

@@ -221,7 +221,7 @@ def test_a_child_that_fails_at_start_is_answered_with_the_russian_error(tmp_path
     ], server, laptop, spawn=dead_child)
 
     assert [frame["id"] for frame in frames] == [1, 2, 3, 4]   # no id left hanging
-    assert "недоступна" in frames[0]["result"]["instructions"]
+    assert "is unavailable" in frames[0]["result"]["instructions"]
     assert frames[0]["result"]["serverInfo"]["name"] == "weftctx"
     assert len(frames[1]["result"]["tools"]) == 8
     for frame in frames[2:]:
@@ -345,7 +345,7 @@ def test_a_failed_brief_is_one_short_line_and_the_hook_exits_zero(tmp_path, monk
     frames = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
     assert len(frames) == 1
     assert frames[0]["hookSpecificOutput"]["additionalContext"] == inbox.OFFLINE_BRIEF
-    assert "сохраняются и уйдут на сервер позже" in inbox.OFFLINE_BRIEF
+    assert "will reach the server later" in inbox.OFFLINE_BRIEF
     assert (laptop / "inbox" / AGENT / f"{NEW_SESSION}.jsonl").exists()
     log = (laptop / "logs" / "hooks.log").read_text(encoding="utf-8")
     assert "server brief failed" in log

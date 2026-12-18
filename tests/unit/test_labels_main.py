@@ -14,14 +14,14 @@ from weftctx.store import ContextStore
 from weftctx.tools import ContextTools
 
 SEARCH_RULE = (
-    "Ищи в памяти сам, не дожидаясь просьбы: прежде чем спрашивать пользователя о прошлой "
-    "работе, решениях, договорённостях, предпочтениях или незнакомых названиях; при возврате "
-    "к работе и перед сменой направления; после сжатия контекста — сначала memory_brief, "
-    "потом context_search."
+    "Search memory yourself, without waiting to be asked: before asking the user about past "
+    "work, decisions, agreements, preferences or unfamiliar names; when returning to work "
+    "and before changing direction; after context compaction — memory_brief first, "
+    "then context_search."
 )
 NOTES_RULE = (
-    "Заметки в файлах (MEMORY.md и подобные) — короткие; подробная история работы, в том "
-    "числе других агентов, — здесь."
+    "Notes in files (MEMORY.md and similar) are short; the detailed history of work, "
+    "including other agents', is here."
 )
 
 
@@ -65,7 +65,7 @@ def test_the_brief_header_carries_the_search_rules():
     header = brief._header("claude_code", "s1", "/work/proj", "shared")
     lines = header.splitlines()
 
-    assert lines[2].startswith("Поиск: context_search(query)")
+    assert lines[2].startswith("Search: context_search(query)")
     assert lines[3] == SEARCH_RULE
     assert lines[4] == NOTES_RULE
 

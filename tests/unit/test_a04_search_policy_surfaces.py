@@ -67,7 +67,7 @@ def test_mcp_search_description_splits_the_search_scopes():
 def test_mcp_instructions_carry_the_wide_search_rule():
     for text in (mcp_server.INSTRUCTIONS, mcp_server.OFFLINE_INSTRUCTIONS):
         assert WIDE in text
-        assert "не нашёл" in text
+        assert "not found" in text
     assert "k=10" in mcp_server.INSTRUCTIONS
     assert "fetch_event(event_id, full=true)" in mcp_server.INSTRUCTIONS
     for word in BANNED:
@@ -90,7 +90,7 @@ def test_startup_brief_carries_the_policy_note(tmp_path):
 
     text = brief.build(home, "claude_code", "sess-a04", "startup", "/work/proj", _config())
 
-    assert "НЕ говори «не нашёл»" in text
+    assert 'do NOT say "not found"' in text
     assert "context_search(query, segment='all', session='all', agent='all')" in text
     assert brief.SEARCH_POLICY_NOTE in text  # verbatim, never clipped
     assert len(text) <= 4000  # the SessionStart additionalContextLimit (install.py)
@@ -131,6 +131,6 @@ def test_briefs_off_stay_off(tmp_path):
 @pytest.mark.parametrize("hint", [MEMORY_ACCESS_HINT_SHORT, MEMORY_ACCESS_HINT, SAWTOOTH_HINT])
 def test_hints_carry_the_wide_search_rule(hint):
     assert WIDE in hint
-    assert "не нашёл" in hint
+    assert "not found" in hint and "don't know" in hint
     for word in BANNED:
         assert word not in hint.lower()

@@ -10,61 +10,63 @@ from collections import deque
 from typing import Dict, List, Any, Optional
 
 MEMORY_ACCESS_HINT_SHORT = """[MEMORY ACCESS]
-Memory tools доступны: list_segments, context_search(query, segment='all', \
+Memory tools are available: list_segments, context_search(query, segment='all', \
 session='all'), expand_context, fetch_event(id), get_goal_history, \
-get_execution_state, recall_recent(turns). Зови их, когда нужен контекст \
-из прошлого, которого нет в активном окне. Широкий поиск по всем сессиям \
-и агентам (segment='all', session='all', agent='all') обязателен до ответа \
-«не нашёл/не знаю»; если пусто — переформулируй запрос 2–3 раза."""
+get_execution_state, recall_recent(turns). Call them when you need context \
+from the past that is not in the active window. A broad search over all \
+sessions and agents (segment='all', session='all', agent='all') is mandatory \
+before answering "not found / I don't know"; if it comes back empty — \
+rephrase the query 2–3 times."""
 
 MEMORY_ACCESS_HINT = """[MEMORY ACCESS]
-Эта сессия — длинная. Большая часть прошлых шагов осталась в базе и в
-активном окне их нет. У тебя есть инструменты, чтобы достать любое
-прошлое событие. Используй их в следующих случаях.
+This session is a long one. Most of the past steps stayed in the database and
+are not in the active window. You have tools to retrieve any past event.
+Use them in the following cases.
 
-ОБЯЗАТЕЛЬНО сходи в память ПРЕЖДЕ ЧЕМ:
-  1. Переспрашивать пользователя «мы это обсуждали?», «как ты говорил
-     назвать X?», «какой путь к Y?» — сначала проверь, не было ли уже
-     ответа в сессии.
-  2. Запускать поиск/чтение/команду, которая может повторить уже
-     сделанную работу: «найти все упоминания X», «прочитать файл Y»,
-     «проверить, есть ли Z». Если что-то из этого делалось ранее в сессии —
-     результат уже в памяти, не повторяй.
-  3. Делать вывод о коде/архитектуре, который требует знания решений,
-     принятых раньше в этой же сессии («мы вроде договаривались...»,
-     «по-моему, мы выбирали подход A»). Сверься с памятью, не с догадкой.
-  4. Начинать новую задачу, у которой может быть продолжение в прошлом
-     сегменте (пользователь говорит «давай вернёмся к X», «продолжим то,
-     что начали с Y», «доделай Z»).
-  5. Объявлять что-то «новым» или «свежим», если по контексту это могло
-     уже всплывать (имя файла, переменная, термин из домена пользователя).
-  6. Отвечать «не нашёл», «не знаю» или «мы это не обсуждали» — прежде
-     выполни широкий поиск по всем сессиям всех агентов:
+ALWAYS check memory BEFORE:
+  1. Asking the user again "did we discuss this?", "what did you say to name
+     X?", "what is the path to Y?" — first check whether the answer already
+     exists in the session.
+  2. Running a search/read/command that may repeat work already done: "find
+     all mentions of X", "read file Y", "check whether Z exists". If any of
+     that was done earlier in the session, the result is already in memory —
+     don't redo it.
+  3. Drawing a conclusion about code/architecture that needs decisions made
+     earlier in this same session ("we agreed that...", "I think we chose
+     approach A"). Check memory, not a guess.
+  4. Starting a new task that may have a continuation in a past segment (the
+     user says "let's get back to X", "continue what we started with Y",
+     "finish Z").
+  5. Calling something "new" or "fresh" when the context suggests it may have
+     come up before (a file name, a variable, a term from the user's domain).
+  6. Answering "not found", "I don't know" or "we never discussed that" —
+     first run a broad search over all sessions of all agents:
      context_search(query, k=10, segment='all', session='all', agent='all');
-     если пусто — переформулируй запрос 2–3 раза.
+     if it comes back empty — rephrase the query 2–3 times.
 
-ИНСТРУМЕНТЫ:
-  • list_segments() — оглавление сессии: какие темы были и в каких сегментах.
-    Дёшево, начинай с него если не знаешь, куда копать.
-  • context_search(query, segment='all', session='current') — семантический
-    поиск по всей сессии.
-  • expand_context(seed_event_id, mode='segment') — костяк выбранного
-    сегмента (ключевые user-сообщения, решения, последние tool-выводы).
-  • fetch_event(event_id) — полный текст конкретного события (если retrieved
-    или search-сниппет обрезан).
-  • get_goal_history(20) — последние 20 целей сессии. Зови, если
-    [GOAL TRAIL] выше не отвечает на вопрос «что я делал 20 ходов назад».
-  • get_execution_state() — текущие goal / open_loops / active_entities.
+TOOLS:
+  • list_segments() — the session's table of contents: which topics there
+    were and in which segments. Cheap; start here when you don't know where
+    to dig.
+  • context_search(query, segment='all', session='current') — semantic search
+    over the whole session.
+  • expand_context(seed_event_id, mode='segment') — the backbone of a chosen
+    segment (key user messages, decisions, recent tool outputs).
+  • fetch_event(event_id) — the full text of one event (when a retrieved item
+    or a search snippet is truncated).
+  • get_goal_history(20) — the last 20 goals of the session. Call it when the
+    [GOAL TRAIL] above doesn't answer "what was I doing 20 turns ago".
+  • get_execution_state() — the current goal / open_loops / active_entities.
 
-ПОРЯДОК ПОИСКА (рекомендуемый):
-  1. Сначала глянь [EXECUTION STATE] и [GOAL TRAIL] выше — часто ответа уже хватает.
-  2. Если нет — list_segments() для карты, потом context_search или
-     expand_context в нужный сегмент.
-  3. fetch_event только когда нужен полный оригинал.
+SEARCH ORDER (recommended):
+  1. First look at [EXECUTION STATE] and [GOAL TRAIL] above — they often hold the answer already.
+  2. If not — list_segments() for the map, then context_search or
+     expand_context into the needed segment.
+  3. fetch_event only when you need the full original.
 
-ЕСЛИ ПЕТЛЯ. Не делай больше 3–4 memory-вызовов подряд без полезного
-действия. Если 3 поиска не дали ответа — остановись и сформулируй
-пользователю, что именно ищешь, вместо ещё одного слепого поиска."""
+IF YOU ARE LOOPING. Don't make more than 3–4 memory calls in a row without a
+useful action. If 3 searches gave no answer — stop and tell the user what
+exactly you are looking for instead of one more blind search."""
 
 from . import parser
 from . import index
@@ -2599,16 +2601,16 @@ class WeftCore:
         elif history:
             prior = history[0].get("goal") or ""
         lines = [
-            f"[CHECKPOINT] Ты сделал {consecutive} memory-вызовов подряд "
-            f"и пока не вернулся к работе.",
-            f"Текущая цель: \"{cur_goal}\"",
+            f"[CHECKPOINT] You have made {consecutive} memory calls in a row "
+            f"and have not got back to work yet.",
+            f"Current goal: \"{cur_goal}\"",
         ]
         if prior and prior != cur_goal:
-            lines.append(f"Предыдущая цель: \"{prior}\"")
+            lines.append(f"Previous goal: \"{prior}\"")
         lines.append(
-            "Если ты всё ещё работаешь над текущей целью — продолжай. "
-            "Если потерял нить — вызови get_goal_history(20) или ответь "
-            "пользователю, что нужно уточнение."
+            "If you are still working on the current goal — carry on. "
+            "If you lost the thread — call get_goal_history(20) or tell "
+            "the user what needs clarifying."
         )
         return "\n".join(lines)
 
@@ -2655,16 +2657,16 @@ class WeftCore:
         if total_events <= threshold:
             return MEMORY_ACCESS_HINT_SHORT
         stats_block = (
-            f"\n\n[MEMORY STATS] В сессии {total_events} событий, "
-            f"{stats.get('total_segments', 0)} сегментов; "
-            f"в активном окне ~{threshold} ходов. "
-            f"Остальное доступно через memory tools."
+            f"\n\n[MEMORY STATS] This session holds {total_events} events, "
+            f"{stats.get('total_segments', 0)} segments; "
+            f"the active window has ~{threshold} turns. "
+            f"The rest is reachable through the memory tools."
         )
         if stats.get("compressed_ancestors_count"):
             stats_block += (
-                f" Сессия была скомпрессирована "
-                f"{stats['compressed_ancestors_count']} раз — "
-                f"раньшие фрагменты по-прежнему ищутся (segment='all')."
+                f" The session has been compressed "
+                f"{stats['compressed_ancestors_count']} times — "
+                f"earlier fragments are still searchable (segment='all')."
             )
         return MEMORY_ACCESS_HINT + stats_block
 
