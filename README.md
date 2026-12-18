@@ -95,6 +95,7 @@ weftctx install claude-code             # or: codex
 - **Search by meaning and by words at once**, across all sessions and agents, then sorted by the reranker. Fresh records get a gentle boost; repeats are shown once.
 - **Parallel calls.** An agent may call several memory tools at once; they run side by side (`mcp.max_parallel`, 8 by default).
 - **A picky reranker does not break search.** Some hosted rerankers have a content filter that rejects certain texts. WeftCtx splits the request, finds exactly the rejected texts and remembers them in a shared file — so within a few searches everything is ranked in full again, for every agent and after restarts. Scores from different providers of the same model are brought to one scale.
+- **One reranker for the whole machine.** Several sessions may search at once; the reranker sees at most `reranker_global_max_parallel` requests in flight machine-wide (2 by default, `0` disables). Slot files next to the database do the counting, and the operating system frees a slot if the holding process dies.
 - **A failing service is noticed quickly.** After three failures in a row WeftCtx stops waiting for that service for a while and works in limited mode, instead of making the agent wait on every call.
 
 ## Commands

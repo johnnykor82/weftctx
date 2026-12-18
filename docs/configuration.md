@@ -126,6 +126,15 @@ Related tunables: `reranker_search_pool` (40, candidates tool search sends to th
 reranker), `reranker_doc_chars` (2000, document prefix length) and
 `reranker_timeout_seconds` (45). The automatic router sends at most `reranker_max_docs` (300) candidates per call and stops calling the reranker for the rest of a request after `reranker_turn_budget_seconds` (60).
 
+Rerank concurrency is capped machine-wide by `reranker_global_max_parallel`
+(`retrieval.reranker.global_max_parallel`, default 2, `0` disables): every
+WeftCtx process on the machine holds flock-guarded slot files next to the
+database, so at most N rerank requests are in flight regardless of how many
+live sessions there are. The operating system frees a slot when a holding
+process dies, a part that misses its slot deadline stays unresolved instead
+of failing the search, and any slot error fails open (one warning, search
+proceeds as before). The value takes effect after a process restart.
+
 If NVIDIA reports `extra_forbidden` for `top_k`, inspect the proxy deployment
 and the calling client. LiteLLM can translate another client's `top_n` into
 `top_k`. Hindsight uses a separate reranking client, so changing Mneme cannot
