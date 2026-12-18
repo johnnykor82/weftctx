@@ -329,9 +329,9 @@ class PromptBuilder:
         if cross_session_candidates:
             lines = [
                 "[CROSS-SESSION CANDIDATES]",
-                "Эти прошлые сессии похожи на текущий запрос — возможно, "
-                "они уже содержат ответ. Посмотри через context_search("
-                "query, session='all') если релевантно:",
+                "These past sessions resemble the current request — they may "
+                "already hold the answer. Look them up via context_search("
+                "query, session='all') if relevant:",
             ]
             for c in cross_session_candidates[:5]:
                 sid = c.get("session_id") or "?"
@@ -401,13 +401,13 @@ class PromptBuilder:
         Returns None when trail is empty so build() can skip the block."""
         if not trail:
             return None
-        lines = ["[GOAL TRAIL] (последние цели сессии)"]
+        lines = ["[GOAL TRAIL] (recent session goals)"]
         for i, item in enumerate(trail):
             ts = (item.get("timestamp") or "")[:16].replace("T", " ")
             goal = (item.get("goal") or "").strip()
             if not goal:
                 continue
-            marker = "  ← текущая" if i == len(trail) - 1 else ""
+            marker = "  ← current" if i == len(trail) - 1 else ""
             lines.append(f"  • {ts} — {goal}{marker}")
         if len(lines) == 1:
             return None

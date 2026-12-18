@@ -28,8 +28,8 @@ BRIEF_TIMEOUT = 5.0
 # The brief of a laptop comes over SSH, and the host waits for this hook: one
 # round trip with a hard limit, then the short offline line instead (§20).
 REMOTE_BRIEF_TIMEOUT = 4.0
-OFFLINE_BRIEF = ("Память WeftCtx на сервере сейчас недоступна; события этой сессии "
-                 "сохраняются и уйдут на сервер позже.")
+OFFLINE_BRIEF = ("WeftCtx memory on the server is unavailable right now; this session's "
+                 "events are being saved and will reach the server later.")
 # Laptop mode is one setting read straight from config.yaml: the hook must not
 # import yaml or the config module just to learn whether this machine keeps the
 # memory itself. Cached per process (a hook process handles one event anyway).

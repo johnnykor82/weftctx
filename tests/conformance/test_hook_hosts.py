@@ -642,8 +642,8 @@ def test_compact_brief_after_a_plan_and_unprocessed_calls(hook_case, capsys):
 
     text = data["hookSpecificOutput"]["additionalContext"]
     assert data["hookSpecificOutput"]["hookEventName"] == events.start()[0]
-    assert "Цель сессии: write the parser" in text
-    assert "Последний запрос пользователя: build the parser" in text
+    assert "Session goal: write the parser" in text
+    assert "Last user request: build the parser" in text
     assert "- Edit parser.py" in text
     assert "- Bash pytest -q → 3 failed, 700 passed" in text
     assert f"{CWD}/parser.py" not in text
@@ -653,9 +653,9 @@ def test_compact_brief_after_a_plan_and_unprocessed_calls(hook_case, capsys):
     # A new session of the same agent in the same folder sees the first one.
     case.host.send(*case.host_events("s4f-next").start())
     startup = json.loads(capsys.readouterr().out)["hookSpecificOutput"]["additionalContext"]
-    assert f"Прошлые сессии {case.agent} в этой папке:" in startup
+    assert f"Past sessions of {case.agent} in this folder:" in startup
     assert "write the parser" in startup
-    assert "остановились на: «the parser is written»" in startup
+    assert 'stopped at: "the parser is written"' in startup
     assert "MARKERWORD" not in startup
 
 

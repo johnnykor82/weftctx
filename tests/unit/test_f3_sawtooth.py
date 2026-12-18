@@ -247,7 +247,7 @@ def test_overflow_truncates_only_newest_message(host):
     host.clock.t += 5
     out = host.call(list(chat))
     assert out[:len(prev)] == prev  # frozen prefix and earlier tail untouched
-    assert out[-1]["role"] == "tool" and "WEFTCTX: сообщение обрезано" in out[-1]["content"]
+    assert out[-1]["role"] == "tool" and "WEFTCTX: message truncated" in out[-1]["content"]
 
 
 def test_invalid_watermarks_fall_back_to_legacy(tmp_path):
