@@ -173,7 +173,8 @@ DEFAULT_CONFIG = {
     "reranker_max_docs": 300,                # 0 = все кандидаты; N = только лучшие N идут на реранк
     # RU: Сколько всего символов документов (после резки doc_chars) можно
     #   отправить реранкеру одним запросом. Пул длиннее делится на части и
-    #   уходит параллельно; 0 — всегда один запрос.
+    #   уходит параллельно, не больше min(mcp.max_parallel,
+    #   reranker_global_max_parallel) за раз; 0 — всегда один запрос.
     "reranker_max_request_chars": 100000,
     # RU: Сколько дополнительных запросов к реранкеру разрешено на обход отказов
     #   фильтра безопасности (§22). Часть, отвергнутая с 422 (отказ по входу, не
@@ -185,6 +186,15 @@ DEFAULT_CONFIG = {
     #   новые. 0 — не дробить, поведение §21: одна отвергнутая часть лишает
     #   сортировки пул.
     "reranker_rejection_retries": 32,
+    # RU: Сколько HTTP-запросов к реранкеру одновременно по ВСЕЙ машине: все
+    #   процессы WeftCtx (Hermes, Claude Code, Codex, CLI/MCP) держат слоты —
+    #   файлы-блокировки в каталоге rerank-slots рядом с базой, — поэтому на
+    #   реранкер в полёте не больше N запросов независимо от числа живых
+    #   сессий. Операционная система снимает слот сама, если процесс-держатель
+    #   завершился аварийно. Разные N у разных процессов: машино-широкий
+    #   предел равен N самого «широкого» живого процесса. 0 — лимит выключен
+    #   (прежний кап mcp.max_parallel в пределах процесса).
+    "reranker_global_max_parallel": 2,
     "reranker_replaces_score": False,        # True = оценка реранкера целиком заменяет нашу (до 0.6.2)
     # Ranking of found memory (relevance gate, recency by rank, same-text dedup).
     "recall_dedup_same_text": True,
@@ -229,7 +239,9 @@ DEFAULT_CONFIG = {
     "checkpoint_after_n_memory_calls": 5,    # 0 = выкл; иначе подмешивать [CHECKPOINT]
     # MCP-сервер памяти (weftctx mcp). RU: сколько вызовов инструментов памяти
     #   одна сессия агента выполняет одновременно. У каждой сессии свой процесс
-    #   сервера, поэтому это предел не на всю машину. 1 — по одному, как раньше.
+    #   сервера, поэтому это предел не на всю машину: у реранкера теперь свой
+    #   машино-широкий предел — reranker_global_max_parallel. 1 — по одному,
+    #   как раньше.
     "mcp_max_parallel": 8,
     # RU: Что умеет хост: "memory" — запись, поиск, инструменты памяти;
     #   "assembly" — ядро подменяет сообщения запроса собранным контекстом.
@@ -352,6 +364,7 @@ KEY_PATHS: Dict[str, str] = {
     "reranker_max_docs": "retrieval.reranker.max_docs",
     "reranker_max_request_chars": "retrieval.reranker.max_request_chars",
     "reranker_rejection_retries": "retrieval.reranker.rejection_retries",
+    "reranker_global_max_parallel": "retrieval.reranker.global_max_parallel",
     "reranker_replaces_score": "retrieval.reranker.replaces_score",
     "recall_dedup_same_text": "retrieval.ranking.dedup_same_text",
     "relevance_min_similarity": "retrieval.ranking.min_similarity",
