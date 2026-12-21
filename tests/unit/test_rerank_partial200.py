@@ -274,6 +274,48 @@ def test_exhausted_budget_sinks_the_unscored_rows_in_rerank_search(monkeypatch, 
                for record in caplog.records)
 
 
+def test_exhausted_budget_keeps_unscored_off_zero_in_relevance_mode(monkeypatch, caplog):
+    # The same budget exhaustion with ``reranker_replaces_score: False``
+    # (review MINOR-3): the scored head is normalized to 0..1 (all scores
+    # equal here → rel 1.0); the unscored documents join the tail *after*
+    # the zeroing of `rest`, so they keep their original scores — no silent
+    # rel=0.0 — and `_tail_below_head` leaves them alone when the tail
+    # already sits below the head (no rescale needed here).
+    calls = []
+
+    def post(url, **kwargs):
+        documents = kwargs["json"]["documents"]
+        calls.append(documents)
+        # Every partial answer scores only position 0, always the same logit.
+        return _Response({"results": [{"index": 0, "relevance_score": 3.0}]})
+
+    monkeypatch.setattr(R.requests, "post", post)
+    router = _router(reranker_max_request_chars=6 * CHARS, reranker_rejection_retries=2,
+                     reranker_replaces_score=False)
+    documents = _documents(6)
+    caplog.set_level(logging.WARNING)
+
+    got = router._rerank("query", _candidates(documents))
+
+    # Round 1: the part of six answers doc 0; the five missing split. Round 2
+    # (budget 2) answers docs 1 and 4; round 3 has no budget → docs 2, 3 and
+    # 5 end unscored, like the replaces_score=True case.
+    assert len(calls) == 3
+    # The normalized scored head leads, ties in event_id order.
+    assert [c.event_id for c in got[:3]] == ["0", "1", "4"]
+    assert all(c.score == pytest.approx(1.0) for c in got[:3])
+    # The unscored tail keeps its original scores (0.6, 0.4, 0.3), in their
+    # original order, strictly below the head — none was zeroed, none mixes
+    # into the scored part, and no rescale applied (top_rest 0.6 < floor 1.0).
+    assert [c.event_id for c in got[3:]] == ["5", "3", "2"]
+    assert {c.event_id: c.score for c in got[3:]} == {
+        "5": pytest.approx(0.6), "3": pytest.approx(0.4),
+        "2": pytest.approx(0.3)}
+    assert R._rejection_count() == 0
+    assert any("3 of 6 documents left without a score" in record.getMessage()
+               for record in caplog.records)
+
+
 # --------------------- (4) invalid stays strict / unchanged (MAJOR-3)
 
 

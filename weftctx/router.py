@@ -1026,8 +1026,10 @@ class ContextRouter:
         ``slot`` sends the whole wave as before. A
         part answered with an input rejection (a 422 from the safety filter) is
         not a failure: it is split in two halves and re-sent, round by round,
-        until the rejected part is a single document — that document stays
-        unscored and is remembered. At most ``reranker_rejection_retries``
+        until the rejected part is a single document — that document is
+        rejected and remembered (written to the rejection memory), not
+        ``unscored``: that word is reserved for the partial-200 case below.
+        At most ``reranker_rejection_retries``
         requests are spent on that after the first round; zero means no
         splitting at all. Before every round the documents with an already
         known text are dropped from the parts, so a copy of a text found in an
