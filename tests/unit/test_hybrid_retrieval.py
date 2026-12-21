@@ -111,8 +111,12 @@ def test_rerank_search_preserves_provenance_and_bounds_unlimited(tmp_path, monke
     assert 'rerank_score' not in rows[0]
 
 
-@pytest.mark.parametrize('results', [[{'index': 0, 'relevance_score': 9}],
-                                   [{'index': 0, 'relevance_score': float('nan')}, {'index': 1, 'relevance_score': 8}],
+# SPEC-WEFTCTX-04 REQ-083-12: an invalid answer (NaN value, duplicate index)
+# is NOT missing — it stays strict: ValueError inside rerank_search, the fused
+# order, as before. The former partial case moved to
+# test_partial_rerank_resends_the_missing_document: a 200 with half the scores
+# is a too-large request now, not an invalid answer (CON-083-06).
+@pytest.mark.parametrize('results', [[{'index': 0, 'relevance_score': float('nan')}, {'index': 1, 'relevance_score': 8}],
                                    [{'index': 0, 'relevance_score': 9}, {'index': 0, 'relevance_score': 8}]])
 def test_invalid_partial_rerank_does_not_mix_score_scales(tmp_path, monkeypatch, results):
     store, idx = fixture(tmp_path, monkeypatch)
@@ -123,6 +127,31 @@ def test_invalid_partial_rerank_does_not_mix_score_scales(tmp_path, monkeypatch,
     monkeypatch.setattr(R.requests, 'post', lambda *args, **kwargs: Response())
     rows = [{'event_id': 'a', 'content': 'a', 'similarity': .8}, {'event_id': 'b', 'content': 'b', 'similarity': .7}]
     assert router.rerank_search('query', rows) == rows
+
+
+def test_partial_rerank_resends_the_missing_document(tmp_path, monkeypatch):
+    # REQ-083-12: round 1 answers half the scores — the missing document is
+    # re-sent, the retry answers in full, nobody is zeroed.
+    store, idx = fixture(tmp_path, monkeypatch)
+    router = R.ContextRouter(store, idx, {'reranker_enabled': True, 'reranker_endpoint': 'http://example.test/rerank'})
+    calls = []
+    class Response:
+        def __init__(self, data):
+            self._data = data
+        def raise_for_status(self): pass
+        def json(self): return self._data
+    def post(url, **kwargs):
+        documents = kwargs["json"]["documents"]
+        calls.append(documents)
+        if len(documents) == 2:
+            return Response({'results': [{'index': 0, 'relevance_score': 0.2}]})   # 'b' missing
+        return Response({'results': [{'index': n, 'relevance_score': 0.9} for n in range(len(documents))]})
+    monkeypatch.setattr(R.requests, 'post', post)
+    rows = [{'event_id': 'a', 'content': 'a', 'similarity': .8}, {'event_id': 'b', 'content': 'b', 'similarity': .7}]
+    out = router.rerank_search('query', rows)
+    assert calls == [['a', 'b'], ['b']]
+    assert [r['event_id'] for r in out] == ['b', 'a']
+    assert [r['rerank_score'] for r in out] == [0.9, 0.2]
 
 
 def test_unlimited_metadata_fetch_respects_sqlite_variable_limit(tmp_path, monkeypatch):
