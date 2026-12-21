@@ -99,10 +99,16 @@ def _router(tmp_path, limit=2, **overrides):
 
 
 class _Tracker:
-    """A fake `requests.post` that counts real concurrency (peak, count)."""
+    """A fake `requests.post` that counts real concurrency (peak, count).
 
-    def __init__(self, delay=0.05):
+    0.8.3 (SPEC-WEFTCTX-04): ``per_part`` maps the first four characters of a
+    part's first document to that part's delay — uneven-delay dispatch-mode
+    tests; every part not listed uses ``delay``.
+    """
+
+    def __init__(self, delay=0.05, per_part=None):
         self.delay = delay
+        self.per_part = per_part or {}
         self.lock = threading.Lock()
         self.current = 0
         self.peak = 0
@@ -110,11 +116,12 @@ class _Tracker:
 
     def post(self, url, **kwargs):
         documents = kwargs["json"]["documents"]
+        delay = self.per_part.get(documents[0][:4], self.delay)
         with self.lock:
             self.current += 1
             self.count += 1
             self.peak = max(self.peak, self.current)
-        time.sleep(self.delay)
+        time.sleep(delay)
         with self.lock:
             self.current -= 1
         return _Response({"results": [{"index": index, "relevance_score": _score(document)}
@@ -269,14 +276,20 @@ def test_zero_disables_the_limit(monkeypatch, tmp_path):
 # ------------------------------------------------- (d) the batch barrier
 
 
-def _delayed_post(events, lock, delay=0.15):
-    """Records start/ok/fail with timestamps; answers 422 for a BAD document."""
+def _delayed_post(events, lock, delay=0.15, per_part=None):
+    """Records start/ok/fail with timestamps; answers 422 for a BAD document.
+
+    0.8.3 (SPEC-WEFTCTX-04): ``per_part`` maps the first four characters of a
+    part's first document to that part's delay — uneven-delay dispatch-mode
+    tests; every part not listed uses ``delay``.
+    """
     def post(url, **kwargs):
         documents = kwargs["json"]["documents"]
         ids = tuple(documents)
+        part_delay = (per_part or {}).get(documents[0][:4], delay)
         with lock:
             events.append(("start", ids, time.monotonic()))
-        time.sleep(delay)
+        time.sleep(part_delay)
         if any(document.startswith(BAD) for document in documents):
             with lock:
                 events.append(("fail", ids, time.monotonic()))
