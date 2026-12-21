@@ -228,7 +228,10 @@ def test_zero_retries_keeps_the_order_without_a_reranker(monkeypatch):
 
 
 @pytest.mark.parametrize("outage", ["http500", "timeout"])
-def test_a_5xx_or_a_timeout_fails_the_whole_reranking(monkeypatch, outage):
+def test_a_5xx_or_a_timeout_splits_within_the_budget_and_never_remembers(monkeypatch, outage):
+    # SPEC-WEFTCTX-04 REQ-083-11: a 5xx or a transport timeout is the server's
+    # state, not a property of the text — it triggers the splitting round like
+    # a 422 does, and rejection memory stays untouched.
     calls = []
     monkeypatch.setattr(R.requests, "post", _fake_post(calls, outage=outage))
     documents = _documents({10})
@@ -236,11 +239,24 @@ def test_a_5xx_or_a_timeout_fails_the_whole_reranking(monkeypatch, outage):
 
     got = [row.event_id for row in router._rerank("query", _candidates(documents))]
 
+    # Degradation keeps the order; no exception escapes; nothing remembered.
     assert got == [str(index) for index in range(COUNT)]
-    entry = router._service_health().snapshot()["reranker|" + ENDPOINT]
-    assert entry["failures"] == 1
-    assert entry["last_ok_at"] == 0.0
     assert R._rejection_count() == 0
+    entry = router._service_health().snapshot().get("reranker|" + ENDPOINT, {})
+    if outage == "http500":
+        # The BAD part is isolated down to its single document (50 → 25 → 13 →
+        # 7 → 4 → 2 → 1), which cannot split and stays unresolved; the other
+        # five parts score, so the breaker sees a success and no failure.
+        assert len(calls) == 18
+        assert entry.get("failures", 0) == 0
+        assert entry.get("last_ok_at", 0.0) > 0.0
+        assert not R._rejection_known(ENDPOINT, MODEL, documents[10])
+    else:
+        # Every request times out: the budget (32 extra requests) caps the
+        # splitting, the whole pool stays unresolved and the breaker is
+        # untouched — no parts answered at all.
+        assert len(calls) == 38
+        assert "reranker|" + ENDPOINT not in router._service_health().snapshot()
 
 
 def test_every_document_rejected_keeps_the_order_and_touches_no_breaker(monkeypatch):
