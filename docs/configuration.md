@@ -135,6 +135,20 @@ process dies, a part that misses its slot deadline stays unresolved instead
 of failing the search, and any slot error fails open (one warning, search
 proceeds as before). The value takes effect after a process restart.
 
+`reranker_dispatch_mode` (`retrieval.reranker.dispatch_mode`, default `slot`)
+picks how the parts of a round go out within that cap: `slot` starts the next
+part as soon as any machine-wide slot frees up; `batch` groups the parts into
+batches of `reranker_global_max_parallel` (the last batch may be smaller) and
+starts the next batch only after every part of the current one finished. The
+round barrier of the 422-retry cycle stays in both modes. Installations
+without the key change behaviour to `slot` in 0.8.3; an invalid value falls
+back to `slot` with a warning; `global_max_parallel: 0` turns the limit — and
+with it the dispatch mode — off (the 0.8.2 wave remains). Reranker error
+handling complements the key: capacity errors (408/409/500, transport
+timeout) and HTTP 200 answers with an incomplete score set split and re-send
+within the `reranker_rejection_retries` budget, and documents that never get
+a score end up unscored (tail, one warning line) instead of zeroed.
+
 If NVIDIA reports `extra_forbidden` for `top_k`, inspect the proxy deployment
 and the calling client. LiteLLM can translate another client's `top_n` into
 `top_k`. Hindsight uses a separate reranking client, so changing Mneme cannot
