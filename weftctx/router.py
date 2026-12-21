@@ -390,6 +390,65 @@ def _capacity_detail(error: BaseException) -> str:
     return f"HTTP {status}: {body}" if body else f"HTTP {status}"
 
 
+def _missing_positions(length: int, data: Any) -> List[int]:
+    """Part-local positions an HTTP 200 answer carries no score for.
+
+    SPEC-WEFTCTX-04 REQ-083-12: an incomplete set means at least one position
+    of the part without a score — index coverage, not a count of scores. An
+    answer of the same size with duplicate or out-of-range indexes is invalid,
+    not partial: it reports no missing position and stays for the callers'
+    validation (strict in ``rerank_search``, unchanged in ``_rerank``).
+    """
+    if not isinstance(data, dict):
+        return []
+    results = data.get("results")
+    if isinstance(results, list):
+        if len(results) >= length:
+            return []
+        covered = set()
+        for item in results:
+            idx = item.get("index") if isinstance(item, dict) else None
+            if isinstance(idx, int) and not isinstance(idx, bool) and 0 <= idx < length:
+                covered.add(idx)
+        return [position for position in range(length) if position not in covered]
+    scores = data.get("scores")
+    if isinstance(scores, list) and len(scores) < length:
+        return list(range(len(scores), length))
+    return []
+
+
+def _answered_part(indexes: List[int], data: Any, missing: List[int]
+                   ) -> Tuple[List[int], Any]:
+    """``(indexes, data)`` trimmed to the positions the answer covers.
+
+    The renumbering keeps the part-local indexes of the callers valid. On a
+    duplicate index the first entry wins: the duplicate itself is the callers'
+    business and must not be re-sent.
+    """
+    if not isinstance(data, dict):
+        return indexes, data
+    missing_set = set(missing)
+    results = data.get("results")
+    if isinstance(results, list):
+        kept_indexes: List[int] = []
+        kept_results: List[Any] = []
+        seen = set()
+        for item in results:
+            idx = item.get("index") if isinstance(item, dict) else None
+            if (isinstance(idx, int) and not isinstance(idx, bool)
+                    and 0 <= idx < len(indexes)
+                    and idx not in missing_set and idx not in seen):
+                seen.add(idx)
+                kept_results.append(dict(item, index=len(kept_indexes)))
+                kept_indexes.append(indexes[idx])
+        return kept_indexes, dict(data, results=kept_results)
+    scores = data.get("scores")
+    if isinstance(scores, list):
+        count = len(indexes) - len(missing_set)
+        return list(indexes[:count]), dict(data, scores=list(scores[:count]))
+    return indexes, data
+
+
 # §22.1: one scale for every part. NVIDIA returns the model's raw logit; the
 # same model behind OpenRouter returns sigmoid(logit) in 0..1. Merged parts
 # from both providers would rank −2.2 below 0.02, so every answer that is
@@ -952,7 +1011,7 @@ class ContextRouter:
     def _post_rerank(self, endpoint: str, model: str, query: str, documents: List[str],
                      headers: Dict[str, str], timeout: Tuple[float, Any],
                      deadline: Optional[float]
-                     ) -> Tuple[List[Tuple[List[int], Any]], List[int], List[int], int, int]:
+                     ) -> Tuple[List[Tuple[List[int], Any]], List[int], List[int], List[int], int, int]:
         """POST the reranker one request per character-limited part of documents.
 
         One part is a plain request in the calling thread (the old behaviour);
@@ -976,12 +1035,19 @@ class ContextRouter:
         transport timeout, SPEC-WEFTCTX-04 REQ-083-11) is the server's state,
         not the text's: the part splits and retries within the same budget,
         rejection memory is never touched, and a single-document part stays
-        unresolved. Any other error fails the whole batch.
+        unresolved. A 200 answered with an incomplete score set is a too-large
+        request, not an answer (SPEC-WEFTCTX-04 REQ-083-12): the documents
+        without a score are never zeroed — they split and re-send within the
+        same budget; a single-document part cannot split and stays unscored.
+        Any other error fails the whole batch.
 
-        Returns ``(parts, rejected, unresolved, extra, known)``. ``parts`` is
-        ``(global document indexes, parsed json)`` per answered request, so
-        result index ``i`` of a request means ``indexes[i]``; ``rejected`` and
-        ``unresolved`` are global document indexes in document order;
+        Returns ``(parts, rejected, unresolved, unscored, extra, known)``.
+        ``parts`` is ``(global document indexes, parsed json)`` per answered
+        request, so result index ``i`` of a request means ``indexes[i]``;
+        ``rejected``, ``unresolved`` and ``unscored`` are global document
+        indexes in document order — ``unscored`` (REQ-083-12) are the
+        documents the reranker was asked about but never scored: they need a
+        re-run, not a zero, and never touch the rejection memory;
         ``extra`` counts the requests sent after the first round; ``known`` is
         how many of the rejected documents the memory already held.
         """
@@ -1016,6 +1082,7 @@ class ContextRouter:
         parts: List[Tuple[List[int], Any]] = []
         rejected: List[int] = []
         unresolved: List[int] = []
+        unscored = set()   # REQ-083-12: sent, never scored — needs a re-run
         known = 0
         memory = self._rejection_memory()
         send: List[int] = []
@@ -1137,7 +1204,33 @@ class ContextRouter:
             next_round: List[List[int]] = []
             for indexes, data, error in dispatch(batch):
                 if error is None:
-                    parts.append((indexes, data))
+                    missing = _missing_positions(len(indexes), data)
+                    if not missing:
+                        parts.append((indexes, data))
+                        unscored.difference_update(indexes)
+                        continue
+                    # SPEC-WEFTCTX-04 REQ-083-12: a 200 with an incomplete
+                    # score set is a too-large request, not an answer — the
+                    # documents without a score are never zeroed, they split
+                    # and re-send within the same budget as a 422. The
+                    # answered ones are kept; the missing ones stay marked
+                    # unscored until a re-run scores them.
+                    answered_indexes, answered_data = _answered_part(indexes, data, missing)
+                    if answered_indexes:
+                        parts.append((answered_indexes, answered_data))
+                        unscored.difference_update(answered_indexes)
+                    if len(indexes) == 1:
+                        # One document cannot split (one half would be
+                        # empty): it stays unscored, and rejection memory is
+                        # never touched — like the capacity refusals.
+                        unscored.add(indexes[0])
+                        continue
+                    retry = [indexes[position] for position in missing]
+                    unscored.update(retry)
+                    half = (len(retry) + 1) // 2
+                    next_round.append(retry[:half])
+                    if retry[half:]:
+                        next_round.append(retry[half:])
                     continue
                 if isinstance(error, slots.SlotDeadlineExceeded):
                     # §R: the machine was busy past the deadline — this part
@@ -1185,6 +1278,16 @@ class ContextRouter:
         for indexes in pending:
             unresolved.extend(indexes)
 
+        # REQ-083-12 invariant: every sent document ends in exactly one
+        # category — a document already marked unscored stays there even if a
+        # later retry of it hit a slot deadline or a capacity error on the way
+        # to the end of the loop.
+        unresolved = [index for index in unresolved if index not in unscored]
+        if unscored:
+            logger.warning("Reranker: %d of %d documents left without a score; "
+                           "they need a re-run, not a zero",
+                           len(unscored), len(documents))
+
         # SPEC-WEFTCTX-03 §4: one line per batch when the slots cost more than
         # a second in total, and one when the deadline ran out — degradation
         # is visible in the log, but never an exception.
@@ -1201,7 +1304,7 @@ class ContextRouter:
                         "%d extra requests, %.1f s",
                         len(documents), len(parts), sum(len(document) for document in documents),
                         extra, time.monotonic() - started)
-        return parts, sorted(set(rejected)), sorted(set(unresolved)), extra, known
+        return parts, sorted(set(rejected)), sorted(set(unresolved)), sorted(unscored), extra, known
 
     def _log_rejections(self, event_ids: List[Any], rejected: List[int], unresolved: List[int],
                         extra: int, known: int, seconds: float) -> None:
@@ -1237,7 +1340,7 @@ class ContextRouter:
             doc_chars = int(self._cfg("reranker_doc_chars"))
             documents = [str(row.get("content") or "")[:doc_chars] for row in pool]
             budget = float(self._cfg("reranker_turn_budget_seconds") or 0)
-            parts, rejected, unresolved, extra, known = self._post_rerank(
+            parts, rejected, unresolved, unscored, extra, known = self._post_rerank(
                 endpoint, self._cfg("reranker_model") or "rerank", query, documents, headers,
                 (health.CONNECT_TIMEOUT, self._cfg("reranker_timeout_seconds")),
                 started + budget if budget > 0 else None)
@@ -1256,9 +1359,12 @@ class ContextRouter:
                 # §22.1: this pass could not work out every document, so its
                 # scores cannot rank the pool fairly — keep the fused order, as
                 # without a reranker; only the proven rejections sink to the end.
-                dropped = set(rejected)
+                # The unscored documents of REQ-083-12 sink with them: a
+                # document without a score never keeps its place.
+                sunk = sorted(set(rejected) | set(unscored))
+                dropped = set(sunk)
                 return ([row for index, row in enumerate(pool) if index not in dropped]
-                        + [pool[index] for index in rejected] + results[len(pool):])
+                        + [pool[index] for index in sunk] + results[len(pool):])
             scores = {}
             for indexes, data in parts:
                 length = len(indexes)
@@ -1282,8 +1388,11 @@ class ContextRouter:
                 else:
                     raise ValueError("unrecognized reranker shape")
             # Every document that reached a request must have exactly one score;
-            # rejected and unresolved ones have none and rank below the rest.
-            if set(scores) != set(range(len(pool))) - set(rejected) - set(unresolved):
+            # rejected, unresolved and unscored (REQ-083-12) ones have none and
+            # rank below the rest — a partial-200 exhaustion never reaches this
+            # guard as "incomplete".
+            if (set(scores) != set(range(len(pool))) - set(rejected)
+                    - set(unresolved) - set(unscored)):
                 raise ValueError("incomplete reranker scores")
             order = sorted(scores, key=lambda idx: (-scores[idx], idx))
             ranked = [dict(pool[idx], rerank_score=scores[idx]) for idx in order]
@@ -1348,7 +1457,7 @@ class ContextRouter:
             started = time.monotonic()
             deadline = started + (budget - spent) if budget > 0 else None
             try:
-                parts, rejected, unresolved, extra, known = self._post_rerank(
+                parts, rejected, unresolved, unscored, extra, known = self._post_rerank(
                     endpoint, self._cfg("reranker_model") or "rerank", query, documents,
                     headers, (health.CONNECT_TIMEOUT, timeout), deadline)
             finally:
@@ -1369,11 +1478,14 @@ class ContextRouter:
                 # §22.1: this pass could not work out every document, so its
                 # scores would rank the rest unfairly — keep this pass's order
                 # and scores, with only the proven rejections strictly below
-                # the head. Like the no-reranker path, no top_k cap applies.
-                dropped = set(rejected)
+                # the head. The unscored documents of REQ-083-12 sink with
+                # them: a document without a score never keeps its place.
+                # Like the no-reranker path, no top_k cap applies.
+                sunk = sorted(set(rejected) | set(unscored))
+                dropped = set(sunk)
                 head = [c for index, c in enumerate(candidates) if index not in dropped]
                 return self._tail_below_head(
-                    head, [candidates[index] for index in rejected] + rest)
+                    head, [candidates[index] for index in sunk] + rest)
             # Accept multiple response shapes:
             #   {results: [{index, relevance_score}, ...]}      (Cohere/BGE)
             #   {scores: [...]} aligned with documents          (Jina-style)
@@ -1397,11 +1509,18 @@ class ContextRouter:
 
             # Documents the reranker has no score for go to the tail before the
             # normalisation: the rest logic below keeps them strictly below
-            # every reranked one, in both replaces_score modes.
-            unscored = set(rejected) | set(unresolved)
-            if unscored:
-                kept = [index for index in range(len(candidates)) if index not in unscored]
-                rest = [candidates[index] for index in sorted(unscored)] + rest
+            # every reranked one, in both replaces_score modes. The unscored
+            # documents of a partial-200 exhaustion (SPEC-WEFTCTX-04
+            # REQ-083-12) leave candidates the same way, but they join the
+            # tail only after the zeroing below and keep their original score:
+            # a document the reranker never answered is flagged for a re-run,
+            # never silently zeroed.
+            unscored_set = set(unscored)
+            left_out = set(rejected) | set(unresolved) | unscored_set
+            unscored_docs = [candidates[index] for index in sorted(unscored)]
+            if left_out:
+                kept = [index for index in range(len(candidates)) if index not in left_out]
+                rest = [candidates[index] for index in sorted(set(rejected) | set(unresolved))] + rest
                 candidates = [candidates[index] for index in kept]
                 new_scores = [new_scores[index] for index in kept]
 
@@ -1420,6 +1539,11 @@ class ContextRouter:
                     c.score = self._combine(c, rel) if c.weights else rel
                 for c in rest:
                     c.score = self._combine(c, 0.0) if c.weights else 0.0
+            # REQ-083-12: the unscored documents join the tail after the
+            # zeroing above — in both replaces_score modes they keep their
+            # original score; no zero is assigned to a document the reranker
+            # was asked about and never answered.
+            rest = unscored_docs + rest
             candidates.sort(key=lambda x: (-x.score, x.event_id))
             candidates = self._tail_below_head(candidates, rest)
 
