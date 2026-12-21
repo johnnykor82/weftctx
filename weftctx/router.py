@@ -947,7 +947,11 @@ class ContextRouter:
         at most ``reranker_global_max_parallel`` machine-wide at a time
         (SPEC-WEFTCTX-03: a part waits for a global slot before its request
         and leaves it in ``finally``; a part without a slot by the deadline
-        stays unresolved instead of raising). A
+        stays unresolved instead of raising). In ``reranker_dispatch_mode:
+        batch`` the parts of every round go out in batches of
+        ``reranker_global_max_parallel``, the next batch starting only after
+        all parts of the previous one finished (SPEC-WEFTCTX-04); the default
+        ``slot`` sends the whole wave as before. A
         part answered with an input rejection (a 422 from the safety filter) is
         not a failure: it is split in two halves and re-sent, round by round,
         until the rejected part is a single document — that document stays
@@ -981,6 +985,16 @@ class ContextRouter:
         slot_manager = self._rerank_slots()
         slot_stats = {"waited": 0.0, "exhausted": 0, "exhausted_waited": 0.0}
         slot_lock = threading.Lock()
+        # SPEC-WEFTCTX-04: "batch" dispatch mode groups the parts of every
+        # dispatch call into batches of N = reranker_global_max_parallel (the
+        # manager limit, ≥ 1 when enabled); the next batch goes out only after
+        # all parts of the current one finished. With the limit off (0, no
+        # database, fail-open) or with the default "slot" mode batch_size stays
+        # 0: the 0.8.2 wave remains, every part waits for any global slot in
+        # one() before its request (A6).
+        batch_size = 0
+        if slot_manager.enabled and self._cfg("reranker_dispatch_mode") == "batch":
+            batch_size = slot_manager.limit
 
         parts: List[Tuple[List[int], Any]] = []
         rejected: List[int] = []
@@ -1046,15 +1060,25 @@ class ContextRouter:
         def dispatch(batch: List[List[int]]) -> List[Tuple[List[int], Any, Optional[Exception]]]:
             if len(batch) == 1:
                 return [one(batch[0])]
-            try:
-                parallel = int(self._cfg("mcp_max_parallel") or 0)
-            except (TypeError, ValueError):
-                parallel = 0
-            workers = min(len(batch), max(1, parallel))
-            with ThreadPoolExecutor(max_workers=workers,
-                                    thread_name_prefix="weftctx-rerank") as pool:
-                futures = [pool.submit(one, indexes) for indexes in batch]
-                return [future.result() for future in futures]
+            # SPEC-WEFTCTX-04: batch_size > 0 — "batch" mode: chunks of N go
+            # out one after another, each chunk waits for all of its parts (the
+            # pool barrier) before the next one starts. batch_size == 0 — the
+            # wave as before: the whole batch at once, slot-gated in one().
+            chunks = ([batch[start:start + batch_size]
+                       for start in range(0, len(batch), batch_size)]
+                      if batch_size else [batch])
+            results: List[Tuple[List[int], Any, Optional[Exception]]] = []
+            for chunk in chunks:
+                try:
+                    parallel = int(self._cfg("mcp_max_parallel") or 0)
+                except (TypeError, ValueError):
+                    parallel = 0
+                workers = min(len(chunk), max(1, parallel))
+                with ThreadPoolExecutor(max_workers=workers,
+                                        thread_name_prefix="weftctx-rerank") as pool:
+                    futures = [pool.submit(one, indexes) for indexes in chunk]
+                    results.extend(future.result() for future in futures)
+            return results
 
         while pending:
             # §22.1: a text found rejected by an earlier round — and any copy
