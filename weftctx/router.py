@@ -377,6 +377,19 @@ def _forget_rejections() -> None:
         instance.forget()
 
 
+def _capacity_detail(error: BaseException) -> str:
+    """Status + a short body fragment for the capacity log line (REQ-083-11).
+
+    A transport timeout has no response and therefore no body.
+    """
+    response = getattr(error, "response", None)
+    status = getattr(response, "status_code", None)
+    if status is None:
+        return type(error).__name__
+    body = str(getattr(response, "text", "") or "")[:200]
+    return f"HTTP {status}: {body}" if body else f"HTTP {status}"
+
+
 # §22.1: one scale for every part. NVIDIA returns the model's raw logit; the
 # same model behind OpenRouter returns sigmoid(logit) in 0..1. Merged parts
 # from both providers would rank −2.2 below 0.02, so every answer that is
@@ -959,7 +972,11 @@ class ContextRouter:
         requests are spent on that after the first round; zero means no
         splitting at all. Before every round the documents with an already
         known text are dropped from the parts, so a copy of a text found in an
-        earlier round costs no request. Any other error fails the whole batch.
+        earlier round costs no request. A capacity error (408/409/500 or a
+        transport timeout, SPEC-WEFTCTX-04 REQ-083-11) is the server's state,
+        not the text's: the part splits and retries within the same budget,
+        rejection memory is never touched, and a single-document part stays
+        unresolved. Any other error fails the whole batch.
 
         Returns ``(parts, rejected, unresolved, extra, known)``. ``parts`` is
         ``(global document indexes, parsed json)`` per answered request, so
@@ -1131,6 +1148,26 @@ class ContextRouter:
                         slot_stats["exhausted"] += 1
                         slot_stats["exhausted_waited"] = max(
                             slot_stats["exhausted_waited"], error.waited)
+                    continue
+                if health.is_capacity_error(error):
+                    # SPEC-WEFTCTX-04 REQ-083-11: 408/409/500 and a transport
+                    # timeout are the server's state, not a property of the
+                    # text — the part splits and retries within the same
+                    # budget, and rejection memory is never touched. A
+                    # single-document part cannot split (one half would be
+                    # empty): it stays unresolved, like a slot deadline.
+                    if len(indexes) == 1:
+                        logger.warning("Reranker: capacity error (%s); "
+                                       "single document left unresolved",
+                                       _capacity_detail(error))
+                        unresolved.extend(indexes)
+                    else:
+                        logger.warning("Reranker: capacity error (%s); "
+                                       "part split and re-sent",
+                                       _capacity_detail(error))
+                        half = (len(indexes) + 1) // 2
+                        next_round.append(indexes[:half])
+                        next_round.append(indexes[half:])
                     continue
                 if not health.is_input_rejection(error):
                     raise error

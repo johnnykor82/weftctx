@@ -24,6 +24,7 @@ import os
 import tempfile
 import threading
 import time
+import requests
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 try:
@@ -51,6 +52,14 @@ STATE_FILE_NAME = "service_health.json"
 # one 400). That is not an outage, so it never counts towards the breaker.
 INPUT_REJECTION_STATUSES = frozenset({400, 413, 422})
 
+# SPEC-WEFTCTX-04 REQ-083-11: the service is up but cannot serve this request
+# right now — waiting for the answer timed out (408), the model is busy (409,
+# "cannot start work while unload is pending") or it failed inside (500 — the
+# local reranker answers its GPU out-of-memory with exactly that). Unlike an
+# input rejection this says nothing about the text: the part is split and
+# retried, and never remembered as rejected.
+CAPACITY_STATUSES = frozenset({408, 409, 500})
+
 # What a user loses while the service is down; the warning says it plainly.
 _SERVICE_TEXT = {
     "embedding": ("Embedding service", "Search falls back to keywords."),
@@ -70,6 +79,21 @@ def is_input_rejection(error: BaseException) -> bool:
     """True when the service answered with a 4xx about this particular input."""
     status = getattr(getattr(error, "response", None), "status_code", None)
     return isinstance(status, int) and status in INPUT_REJECTION_STATUSES
+
+
+def is_capacity_error(error: BaseException) -> bool:
+    """True when the service could not serve this request because of capacity.
+
+    A transport timeout arrives without an answer — `requests.post` raises it
+    before any response exists, so `error.response` is None. The HTTP statuses
+    say "not now, not at this size"; body markers are not consulted (the real
+    client never sees the body — `raise_for_status` carries status and URL
+    only).
+    """
+    if isinstance(error, requests.exceptions.Timeout):
+        return getattr(error, "response", None) is None
+    status = getattr(getattr(error, "response", None), "status_code", None)
+    return isinstance(status, int) and status in CAPACITY_STATUSES
 
 
 def _now() -> float:
