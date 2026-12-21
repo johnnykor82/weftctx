@@ -195,6 +195,13 @@ DEFAULT_CONFIG = {
     #   предел равен N самого «широкого» живого процесса. 0 — лимит выключен
     #   (прежний кап mcp.max_parallel в пределах процесса).
     "reranker_global_max_parallel": 2,
+    # RU: Режим отправки частей реранкеру: "slot" (дефолт) — следующая часть
+    #   стартует, как только освободился любой глобальный слот (машино-широкий
+    #   кап — reranker_global_max_parallel); "batch" — части делятся на батчи
+    #   по reranker_global_max_parallel, следующий батч — только после
+    #   окончания всех частей текущего. При reranker_global_max_parallel: 0
+    #   режим не действует (волна 0.8.2 с капом mcp.max_parallel).
+    "reranker_dispatch_mode": "slot",
     "reranker_replaces_score": False,        # True = оценка реранкера целиком заменяет нашу (до 0.6.2)
     # Ranking of found memory (relevance gate, recency by rank, same-text dedup).
     "recall_dedup_same_text": True,
@@ -365,6 +372,7 @@ KEY_PATHS: Dict[str, str] = {
     "reranker_max_request_chars": "retrieval.reranker.max_request_chars",
     "reranker_rejection_retries": "retrieval.reranker.rejection_retries",
     "reranker_global_max_parallel": "retrieval.reranker.global_max_parallel",
+    "reranker_dispatch_mode": "retrieval.reranker.dispatch_mode",
     "reranker_replaces_score": "retrieval.reranker.replaces_score",
     "recall_dedup_same_text": "retrieval.ranking.dedup_same_text",
     "relevance_min_similarity": "retrieval.ranking.min_similarity",
@@ -458,6 +466,7 @@ KEY_PATHS: Dict[str, str] = {
 # Keys restricted to a fixed set of values (anything else: warning + ignored).
 CHOICES: Dict[str, tuple] = {
     "reranker_request_limit_param": ("", "top_n", "top_k"),
+    "reranker_dispatch_mode": ("slot", "batch"),
     "assembly_mode": ("legacy", "sawtooth"),
     "assembly_resume_rebuild": ("always", "cold_cache_only", "never"),
     "layout_memory_stats": ("header", "rebuild_snapshot", "disabled"),

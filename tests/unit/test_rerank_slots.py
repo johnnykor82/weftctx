@@ -455,3 +455,44 @@ def test_the_grouped_key_and_the_flat_legacy_name_reach_the_registry(tmp_path, m
         "reranker_global_max_parallel: 0\n", encoding="utf-8")
     monkeypatch.setattr(C, "PLUGIN_DIR", str(legacy))
     assert C.PluginConfig().get("reranker_global_max_parallel") == 0
+
+
+# ------------------------------- (i) the dispatch_mode config pipeline (0.8.3)
+
+
+def test_the_default_dispatch_mode_is_slot():
+    assert C.DEFAULT_CONFIG["reranker_dispatch_mode"] == "slot"
+    assert C.KEY_PATHS["reranker_dispatch_mode"] == "retrieval.reranker.dispatch_mode"
+
+
+def test_the_grouped_dispatch_mode_and_the_flat_legacy_name_reach_the_registry(tmp_path, monkeypatch):
+    grouped = tmp_path / "grouped"
+    grouped.mkdir()
+    (grouped / "config.yaml").write_text(
+        "retrieval:\n  reranker:\n    dispatch_mode: batch\n", encoding="utf-8")
+    monkeypatch.setattr(C, "PLUGIN_DIR", str(grouped))
+    assert C.PluginConfig().get("reranker_dispatch_mode") == "batch"
+
+    legacy = tmp_path / "legacy"
+    legacy.mkdir()
+    (legacy / "config.yaml").write_text(
+        "reranker_dispatch_mode: batch\n", encoding="utf-8")
+    monkeypatch.setattr(C, "PLUGIN_DIR", str(legacy))
+    assert C.PluginConfig().get("reranker_dispatch_mode") == "batch"
+
+
+def test_dispatch_mode_validation_ignores_and_never_echoes(caplog):
+    with caplog.at_level(logging.WARNING):
+        cfg = C.PluginConfig({"reranker_dispatch_mode": "secret-bogus"})
+    assert cfg.get("reranker_dispatch_mode") == "slot"
+    assert "secret-bogus" not in caplog.text
+    assert C.PluginConfig({"reranker_dispatch_mode": "batch"}).get("reranker_dispatch_mode") == "batch"
+
+
+def test_dispatch_mode_env_override(monkeypatch):
+    monkeypatch.delenv("WEFTCTX_RERANKER_DISPATCH_MODE", raising=False)
+    monkeypatch.delenv("HERMES_CTX_RERANKER_DISPATCH_MODE", raising=False)
+    monkeypatch.setenv("HERMES_CTX_RERANKER_DISPATCH_MODE", "batch")
+    assert C.PluginConfig().get("reranker_dispatch_mode") == "batch"
+    monkeypatch.setenv("WEFTCTX_RERANKER_DISPATCH_MODE", "slot")
+    assert C.PluginConfig().get("reranker_dispatch_mode") == "slot"
