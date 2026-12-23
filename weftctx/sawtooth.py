@@ -19,6 +19,7 @@ import json
 import logging
 import time
 from collections import OrderedDict
+from enum import IntEnum
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import composition
@@ -69,20 +70,36 @@ def _identity_projection(message: Dict[str, Any]) -> Dict[str, Any]:
     return message
 
 
-def message_key(message: Dict[str, Any], uid: Optional[str]) -> str:
+# SPEC-WEFTCTX-05 A-7: identity-key format epoch. The transport-only projection (v2)
+# is scoped to the trusted Hermes-native adapter/runtime ONLY, on the native request
+# path, and only with a trustworthy non-empty UID. Generic hosts / legacy compress
+# stay on LEGACY (old distinct key semantics; no projection, no migration).
+# Numeric IntEnum markers: versioned, JSON-safe snapshot values. The two members
+# MUST stay distinct int literals — guarded at source level by
+# tests/unit/test_identity_key_projection.py (A-7 incident class: both formats
+# collapsing onto one literal).
+class IdentityFormat(IntEnum):
+    LEGACY = 1          # pre-A-1 semantics: hash over the full message
+    HERMES_NATIVE = 2   # A-1: transport-only projection, trusted native path + UID
+
+
+def message_key(message: Dict[str, Any], uid: Optional[str],
+                key_scheme: int = IdentityFormat.LEGACY) -> str:
     """Identity of a host message: host uid (if any) + hash of the bytes sent.
-    SPEC-WEFTCTX-05 A-1 (rev per Astra review): the transport-only projection is
-    applied ONLY when the host supplied a trustworthy non-empty UID (str, non-empty)
-    — the same trust rule `_bind_native_turn` uses (a distinct durable UID proves a
-    new occurrence; equal text alone cannot identify one). Without a trustworthy UID,
-    two identical deliveries differing only in platform_message_id must NOT collapse
-    onto one key/override, so the conservative legacy hash (transport fields retained)
-    is used -> legitimate drift, never false reuse. Allowlist grounding remains Hermes
-    chat_completions.py:37-45; explicit host-scoping to the trusted Hermes native
-    adapter/runtime + per-adapter epoch marker is the A-7 layer (A7-DESIGN-DECISION),
-    not field-name matching alone."""
+    SPEC-WEFTCTX-05 A-1/A-7: the transport-only projection (v2) applies ONLY when
+    key_scheme == IdentityFormat.HERMES_NATIVE (trusted Hermes-native adapter,
+    native request path) AND the host supplied a trustworthy non-empty UID (str,
+    non-empty) — the same trust rule `_bind_native_turn` uses (a distinct durable
+    UID proves a new occurrence; equal text alone cannot identify one). Any other
+    scheme (LEGACY: generic core/dummy/other hosts, or legacy compress) keeps the
+    old distinct key semantics — no projection even with a non-empty UID +
+    metadata. Without a trustworthy UID, v2 also falls back to the conservative
+    legacy hash so two identical deliveries differing only in
+    platform_message_id never collapse onto one key/override. Grounding: Hermes
+    agent/transports/chat_completions.py:37-45."""
     trusted_uid = isinstance(uid, str) and bool(uid)
-    canonical_input = _identity_projection(message) if trusted_uid else message
+    use_v2 = (key_scheme == IdentityFormat.HERMES_NATIVE) and trusted_uid
+    canonical_input = _identity_projection(message) if use_v2 else message
     digest = hashlib.sha256(composition.canonical_message(canonical_input).encode("utf-8")).hexdigest()[:20]
     return f"{uid or ''}:{digest}"
 
@@ -186,16 +203,29 @@ class SawtoothAssembler:
 
     def select(self, *, host_messages: List[Dict[str, Any]], conversation: List[Dict[str, Any]],
                request_prefix: List[Dict[str, Any]], system_prompt: Optional[str],
-               current_user_message: str) -> Optional[List[Dict[str, Any]]]:
-        """Messages to send, or None to send the host request unchanged (pass-through)."""
+               current_user_message: str, native_request_path: bool = False) -> Optional[List[Dict[str, Any]]]:
+        """Messages to send, or None to send the host request unchanged (pass-through).
+        native_request_path=True marks the native Hermes request path (select_context /
+        prepare_request_messages); legacy compress / ingestion / generic hosts pass False
+        and stay on the LEGACY identity format (SPEC-WEFTCTX-05 A-7 host scoping)."""
         marks = self.watermarks()
         if marks is None:
             return False  # caller falls back to legacy assembly
         self._ensure_loaded()
         now = self.clock()
+        key_scheme = IdentityFormat.LEGACY
+        if native_request_path:
+            _scheme_fn = getattr(self.engine, "_identity_key_scheme", None)
+            if callable(_scheme_fn):
+                try:
+                    key_scheme = IdentityFormat(_scheme_fn())
+                except (ValueError, TypeError):
+                    key_scheme = IdentityFormat.LEGACY  # unrecognized adapter value -> safe legacy
+        self._current_key_scheme = key_scheme
         uids = ([m.get("message_uid") for m in conversation]
                 if len(conversation) == len(host_messages) else [None] * len(host_messages))
-        keys = [message_key(m, u if isinstance(u, str) else None) for m, u in zip(host_messages, uids)]
+        keys = [message_key(m, u if isinstance(u, str) else None, key_scheme)
+                for m, u in zip(host_messages, uids)]
         system_msg = {"role": "system", "content": system_prompt} if system_prompt is not None else None
         head_hash = composition._sha(json.dumps([system_msg, request_prefix], ensure_ascii=False, sort_keys=True))
 
@@ -213,6 +243,18 @@ class SawtoothAssembler:
                                  head_hash, current_user_message, marks, now)
 
         snap, prog = self.cycle["snapshot"], self.cycle["progress"]
+        # SPEC-WEFTCTX-05 A-7: identity-format epoch marker — one legitimate rebuild on
+        # a format transition (e.g. LEGACY -> HERMES_NATIVE on upgrade; a missing marker
+        # on pre-A-7 cycles defaults to LEGACY; an unrecognized marker migrates safely to
+        # the current format). UID/events/overrides are NOT rewritten; the old cycle stays
+        # as history. Unaffected hosts (stored == current) never migrate. Rollback to
+        # LEGACY is one legitimate cycle here (or the old code's own drift detection);
+        # old history is not deleted.
+        stored_scheme = snap.get("key_scheme", int(IdentityFormat.LEGACY))
+        if stored_scheme != int(key_scheme):
+            return self._rebuild("key_scheme_migration", host_messages, keys, system_prompt, request_prefix,
+                                 head_hash, current_user_message, marks, now,
+                                 detail={"from": stored_scheme, "to": int(key_scheme)})
         if snap.get("head_hash") != head_hash:
             return self._rebuild("host_drift", host_messages, keys, system_prompt, request_prefix, head_hash,
                                  current_user_message, marks, now, detail={"what": "system_or_prefix_changed"})
@@ -504,7 +546,8 @@ class SawtoothAssembler:
         cycle_id = (self.cycle["cycle_id"] + 1) if self.cycle else 0
         snapshot = {"p0": p0, "p1": p1, "anchor_key": seed_keys[0] if seed_keys else "",
                     "seed_keys": seed_keys, "head_hash": head_hash, "base_tokens": s_tokens + p1_tokens,
-                    "marks": marks, "reason": reason, "snapshot_time": now}
+                    "marks": marks, "reason": reason, "snapshot_time": now,
+                    "key_scheme": int(getattr(self, "_current_key_scheme", IdentityFormat.LEGACY))}
         progress = {"sent_keys": seed_keys, "last_call_at": now, "calls": 0, "calibration": self.calibration}
         sid = self._session()
         engine.store.save_assembly_cycle(sid, cycle_id, reason, snapshot, progress)

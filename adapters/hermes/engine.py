@@ -53,6 +53,15 @@ class CustomRouterContextEngine(WeftCore, ContextEngine):
             return None
         return lambda **kwargs: call_llm(task="enrichment", **kwargs)
 
+    def _identity_key_scheme(self) -> int:
+        """Trusted Hermes-native adapter: identity-key format HERMES_NATIVE
+        (SPEC-WEFTCTX-05 A-7). The transport-only projection applies on the native
+        request path with a stable UID; generic hosts stay on LEGACY. This override
+        is the trusted-adapter binding that scopes the projection to the Hermes
+        native runtime."""
+        from ...weftctx.sawtooth import IdentityFormat
+        return IdentityFormat.HERMES_NATIVE
+
     def _native_request_hook_name(self) -> Optional[str]:
         """Return the native request hook supported by this Hermes host."""
         if callable(getattr(ContextEngine, "select_context", None)):

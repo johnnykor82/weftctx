@@ -1018,6 +1018,13 @@ class WeftCore:
 
     # --- host hooks (adapters override) -------------------------------------
 
+    def _identity_key_scheme(self) -> int:
+        """Identity-key format for this host runtime (SPEC-WEFTCTX-05 A-7 host scoping).
+        Generic default LEGACY: no transport-only projection, old distinct key
+        semantics. The trusted Hermes-native adapter (adapters/hermes/engine.py)
+        overrides this to HERMES_NATIVE."""
+        return sawtooth.IdentityFormat.LEGACY
+
     def _native_request_hook_name(self) -> Optional[str]:
         """Name of the per-request hook the host calls; a core-only host calls select_context."""
         return "select_context"
@@ -1723,7 +1730,8 @@ class WeftCore:
                     break
             selected = self.sawtooth.select(
                 host_messages=messages, conversation=conversation_ref, request_prefix=request_prefix,
-                system_prompt=system_prompt_override, current_user_message=current)
+                system_prompt=system_prompt_override, current_user_message=current,
+                native_request_path=caller in ("select_context", "prepare_request_messages"))
             if selected is None:
                 return request_tail if request_tail is not None else messages
             if selected is not False:
