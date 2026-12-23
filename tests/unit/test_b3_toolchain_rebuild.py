@@ -210,20 +210,32 @@ def test_b3_mid_tool_chain_rebuild_old_layout_comparator(tmp_path):
     _shutdown(eng)
 
 
-def test_b3_topic_rebuild_only_at_legal_user_boundary(tmp_path):
-    # Code fact: the topic rebuild requires tail[-1].role == "user" (sawtooth select()), so it
-    # CANNOT fire mid-tool-chain. Verified: (a) no topic rebuild during a tool chain; (b) an
-    # actual topic rebuild fires at the next legal NEW user boundary. Not forced mid-tool.
+def test_b3_topic_rebuild_actual_at_legal_user_boundary(tmp_path):
+    # Astra r2 (exact review): PROVE an ACTUAL topic rebuild (reason=="topic") at the legal
+    # NEW user boundary. The real classifier needs embeddings (None in this synthetic harness
+    # -> switched() is always False), so we SPY/MOCK topic.switched=True to isolate the
+    # DECISION from content detection. Mid-tool, topic must NEVER fire even while the
+    # classifier says "switched" — real control flow: sawtooth.select() requires
+    # tail[-1].role=="user" (line ~362), so no artificial illegal branch is forced.
     clock = Clock()
     eng = _engine(tmp_path / "b3t.db", clock, tail_state=True,
-                  topic_early_rebuild="threshold", topic_aware_seed=True)
+                  topic_early_rebuild="threshold", topic_aware_seed=True,
+                  assembly_min_steps_between_rebuilds=0, topic_switch_min_tokens=10)
     host = DummyHost(eng, context_window=6000, system_prompt="HOST SYSTEM PROMPT: be helpful.")
     host.start("saw-b3t")
     eng.observability = Observability(trace_path=str(tmp_path / "b3t.jsonl"))
     chat = _prefill_to_cycle(eng, clock, host)
-    # (a) drive a tool chain; assert NO topic rebuild fires while last role is tool
-    user = {"role": "user", "content": "chain task " + "lorem " * 30, "message_uid": "uid-TC"}
-    chat.append(user)
+    # isolate the classifier: spy/mock switched -> True for the whole post-prefill phase
+    spy = []
+
+    def _switched_spy(messages, keys):
+        spy.append(1)
+        return True
+
+    eng.sawtooth.topic.switched = _switched_spy
+    # (a) a user occurrence then a tool chain: topic may legitimately fire AT the user
+    #     boundary, but must NEVER fire mid-tool (last role tool) even though switched=True
+    chat.append({"role": "user", "content": "chain task " + "lorem " * 30, "message_uid": "uid-TC"})
     clock.t += 30.0
     host.call(list(chat))
     for g in range(12):
@@ -234,16 +246,62 @@ def test_b3_topic_rebuild_only_at_legal_user_boundary(tmp_path):
         host.call(list(chat))
         rec = _last_call(eng)
         assert not (rec.get("reason") == "topic" and chat[-1].get("role") == "tool"), \
-            "topic rebuild must NOT fire mid-tool (code requires a new user boundary)"
-    # (b) an actual topic rebuild at the next legal NEW user boundary (topic switch content)
-    before = eng.sawtooth.cycle["cycle_id"]
+            "topic rebuild must NOT fire mid-tool even with switched=True (code requires a user boundary)"
+    # (b) the next LEGAL new user boundary -> an ACTUAL topic rebuild fires (reason=="topic")
     chat.append({"role": "assistant", "content": "chain done " + "ipsum " * 20})
     chat.append({"role": "user", "content": "COMPLETELY DIFFERENT TOPIC: quantum chromodynamics "
                  + "lorem " * 60, "message_uid": "uid-TOPIC"})
     clock.t += 30.0
-    host.call(list(chat))
+    prompt = host.call(list(chat))
     rec = _last_call(eng)
-    # topic may or may not fire depending on topic.switched; assert it is only ever considered
-    # at a user boundary (last role user), never mid-tool
-    assert not (rec.get("reason") == "topic" and chat[-2].get("role") == "tool")
+    assert rec.get("reason") == "topic", \
+        f"expected an ACTUAL topic rebuild at the user boundary, got reason={rec.get('reason')!r}"
+    assert spy, "topic classifier (switched) was not consulted at the user boundary"
+    # state/pair invariants on the actual topic rebuild output
+    _assert_group_invariants(prompt)
+    body = "\n".join(str(m.get("content")) for m in prompt if isinstance(m.get("content"), str))
+    assert "COMPLETELY DIFFERENT TOPIC" in body, "mandatory latest user not preserved in topic rebuild"
+    assert SENT["last_tool"] in body, "state sentinel last_tool missing from topic rebuild output"
+    _shutdown(eng)
+
+
+def test_b3_overflow_hard_cap_distinct_from_watermark(tmp_path):
+    # Astra r2: a DETERMINISTIC EXACT overflow case, DISTINCT from true H (watermark).
+    # Watermark is blocked by a high min-steps (min_steps_ok False), so the ONLY rebuild that
+    # can fire is the hard-cap fail-safe: effective > hard while the current mandatory single
+    # tool group still FITS -> reason=="overflow" EXACTLY (not grouped with watermark).
+    # Documented distinction: if the MANDATORY content itself exceeded hard, _rebuild would
+    # raise PromptBudgetExceeded (sawtooth.py:692-696, caught at core.py:1260 -> adapter
+    # fallback) instead of silently dropping / oversizing. Here the mandatory group FITS, so
+    # it is a legitimate overflow rebuild, not a budget-exceeded fail-safe.
+    clock = Clock()
+    eng = _engine(tmp_path / "b3o.db", clock, tail_state=True,
+                  assembly_min_steps_between_rebuilds=100000,
+                  assembly_context_window_tokens=6000, assembly_high_watermark_tokens=2500,
+                  assembly_low_watermark_tokens=1500, assembly_hard_max_tokens=3000)
+    host = DummyHost(eng, context_window=6000, system_prompt="HOST SYSTEM PROMPT: be helpful.")
+    host.start("saw-b3o")
+    eng.observability = Observability(trace_path=str(tmp_path / "b3o.jsonl"))
+    chat = _prefill_to_cycle(eng, clock, host)
+    chat.append({"role": "user", "content": "overflow task " + "lorem " * 30, "message_uid": "uid-OVF"})
+    clock.t += 30.0
+    host.call(list(chat))
+    found = None
+    for g in range(80):
+        a, r = _tool_group(g, words=45)  # small group: the mandatory single group FITS hard
+        chat.append(a)
+        chat.append(r)
+        clock.t += 5.0
+        prompt = host.call(list(chat))
+        rec = _last_call(eng)
+        if rec.get("call_mode") == "sawtooth_rebuild" and rec.get("reason") == "overflow":
+            found = (rec, prompt, list(chat))
+            break
+    assert found is not None, "no deterministic overflow rebuild (effective never exceeded hard)"
+    rec, prompt, hist = found
+    assert rec["reason"] == "overflow"          # EXACT (watermark blocked by min-steps)
+    assert hist[-1]["role"] == "tool"           # mid-chain (last role tool, same user turn)
+    _assert_group_invariants(prompt)            # no silent drop: pairs intact
+    body = "\n".join(str(m.get("content")) for m in prompt if isinstance(m.get("content"), str))
+    assert "overflow task" in body, "mandatory latest user not preserved in overflow rebuild"
     _shutdown(eng)
