@@ -227,6 +227,10 @@ def test_retry_same_uid_changed_state_byte_identical(tmp_path):
     # write-once: header byte-identical, NOT refreshed to the changed state
     assert _body(out2) == body1, "retry same UID must not refresh the frozen header"
     assert "GOAL-CHANGED-SAME-TURN" not in _body(out2)
+    # Astra r2 bounded edge: a GENUINE DUPLICATE of the SAME uid must NOT add a second
+    # header — exactly one override exists for this uid (write-once, no duplicate header).
+    dup_keys = [k for k in h.engine.sawtooth.overrides if k.startswith("uid-RETRY:")]
+    assert len(dup_keys) == 1, f"genuine duplicate same-uid must not add a second header: {dup_keys}"
     _shutdown(h)
 
 
@@ -348,3 +352,63 @@ def test_admitted_turn_uid_gate_reads_bind_native_turn(tmp_path):
     # a uid with a colon inside does not collide with the uid:digest separator (rsplit gate)
     eng._active_turn_key = ("uid", "a:b:c")
     assert st._admitted_turn_uid() == "a:b:c"
+
+
+def test_legacy_non_native_path_no_tail_state_header(tmp_path):
+    # Astra r2 bounded edge: native_request_path enforcement. A NON-NATIVE assembly caller
+    # (legacy_compress) must NOT fire the B tail-state header even though _bind_native_turn
+    # bound _active_turn_key for the incoming user; the legacy path keeps legacy behavior
+    # (current user message + OLD header/recall), never an invented tail-state header.
+    clock = Clock()
+    h = _host(tmp_path / "lg.db", clock, layout_tail_state=True)
+    h.engine.observability = Observability(trace_path=str(tmp_path / "lg.jsonl"))
+    chat = []
+    assert _drive_to_reuse(h, clock, chat), "never reached reuse"
+    user = _small_uid_turn(990, "uid-LEGACY")
+    chat.append(user)
+    clock.t += 30.0
+    request = [h.system] + [dict(m) for m in chat]
+    out = h.engine._prepare_native_request_context(
+        request, conversation_messages=[dict(m) for m in chat],
+        incoming_message=dict(user), budget_tokens=h.context_window,
+        caller="legacy_compress")
+    sent = out if out is not None else request
+    # meaningful only if this reached the reuse render path (the native counterpart fires MARKER)
+    assert h.engine._last_call_mode == "sawtooth_reuse", f"expected reuse, got {h.engine._last_call_mode}"
+    # The CURRENT new turn (uid-LEGACY, "small question 990") must NOT get a B tail-state
+    # header on the non-native path. (Earlier turns' B headers are historical write-once
+    # overrides from the native drive — immutable and expected; they are not this edge.)
+    legacy_msgs = [m for m in sent
+                   if isinstance(m.get("content"), str) and "small question 990" in m["content"]]
+    assert legacy_msgs, "uid-LEGACY turn not found in the assembled output"
+    legacy_content = legacy_msgs[-1]["content"]
+    assert MARKER not in legacy_content, \
+        "uid-LEGACY turn must NOT get a B tail-state header on the non-native (legacy_compress) path"
+    _shutdown(h)
+
+
+def test_b_state_only_when_old_recall_option_disabled(tmp_path, monkeypatch):
+    # Astra r2 bounded edge: layout_turn_header_enabled=False + B flag -> deliberate
+    # STATE-ONLY choice. The tail-state header still fires (layout; P1 stays consistently
+    # historical), but NO recall / NO extra model call is created (the old option is disabled).
+    clock = Clock()
+    h = _host(tmp_path / "so.db", clock, layout_tail_state=True, layout_turn_header_enabled=False)
+    h.engine.observability = Observability(trace_path=str(tmp_path / "so.jsonl"))
+    chat = []
+    assert _drive_to_reuse(h, clock, chat), "never reached reuse"
+    st = h.engine.sawtooth
+    recall_calls = []
+
+    def spy_recall(prompt, query, marks, now):
+        recall_calls.append(query)
+        return "SHOULD-NOT-APPEAR"
+
+    monkeypatch.setattr(st, "_turn_recall", spy_recall)
+    chat.append(_small_uid_turn(970, "uid-STATEONLY"))
+    clock.t += 30.0
+    out = h.call(list(chat))
+    body = _body(out)
+    assert MARKER in body, "tail-state header still fires (state-only layout) with old recall disabled"
+    assert "SHOULD-NOT-APPEAR" not in body, "no recall block when layout_turn_header_enabled=False"
+    assert len(recall_calls) == 0, "recall must NOT be called when the old option is disabled (no extra model call)"
+    _shutdown(h)

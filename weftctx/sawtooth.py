@@ -259,6 +259,12 @@ class SawtoothAssembler:
                 except (ValueError, TypeError):
                     key_scheme = IdentityFormat.LEGACY  # unrecognized adapter value -> safe legacy
         self._current_key_scheme = key_scheme
+        # SPEC-WEFTCTX-05 B-2 bounded edge (Astra r2): the tail-state admitted header is scoped
+        # to the NATIVE request path ONLY. legacy_compress / ingestion / generic hosts pass
+        # native_request_path=False and must NOT fire the B header even if a stale
+        # _active_turn_key lingers from an earlier native call — they keep legacy behavior
+        # (current user message + OLD recall), never an invented tail-state header.
+        self._current_native_request_path = bool(native_request_path)
         # SPEC-WEFTCTX-05 B-7: layout-format epoch — config-driven (layout.tail_state),
         # independent of the C contract / native path / host. The config registry validates
         # this key to a real bool (config.py: default-bool coercion), but enabling is
@@ -397,15 +403,20 @@ class SawtoothAssembler:
                 is_admitted = bool(admitted_uid) and msg_uid == admitted_uid
                 tail_state_now = (
                     int(getattr(self, "_current_layout_format", LayoutFormat.OLD)) == int(LayoutFormat.TAIL_STATE_V1)
+                    and bool(getattr(self, "_current_native_request_path", False))
                     and is_admitted
                 )
                 if tail_state_now:
                     # B changes LAYOUT only: frozen state header + the SAME synchronous per-turn
-                    # recall as OLD (retrieval / C is independent — never silently disabled here).
-                    # Original user text stays last; write-once (retry/resume reuse the override
-                    # byte-identically; the next trusted UID re-renders with fresh state).
+                    # recall as OLD when the old recall option is enabled (retrieval / C is
+                    # independent — one queue). Bounded edge (Astra r2): when layout_turn_header_
+                    # enabled=False, B is a deliberate STATE-ONLY choice — the layout header still
+                    # fires (P1 stays consistently historical) but NO recall / NO extra model call
+                    # is created. Original user text stays last; write-once (retry/resume reuse the
+                    # override byte-identically; the next trusted UID re-renders with fresh state).
                     header = self._tail_state_header()
-                    recall = self._turn_recall(out + tail, current_user_message, marks, now) if marks else ""
+                    recall = (self._turn_recall(out + tail, current_user_message, marks, now)
+                              if (marks and self._cfg("layout_turn_header_enabled")) else "")
                     rendered = _with_header(msg, header + ("\n" + recall if recall else ""))
                     self._store_override(key, "turn_state", rendered)
                     out.append(rendered)
