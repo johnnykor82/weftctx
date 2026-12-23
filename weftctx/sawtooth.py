@@ -260,10 +260,13 @@ class SawtoothAssembler:
                     key_scheme = IdentityFormat.LEGACY  # unrecognized adapter value -> safe legacy
         self._current_key_scheme = key_scheme
         # SPEC-WEFTCTX-05 B-7: layout-format epoch — config-driven (layout.tail_state),
-        # independent of the C contract / native path / host. Missing/unknown -> safe OLD.
+        # independent of the C contract / native path / host. The config registry validates
+        # this key to a real bool (config.py: default-bool coercion), but enabling is
+        # EXPLICITLY normalized: only an actual `True` selects TAIL_STATE_V1; False /
+        # missing / any unknown value falls back to the safe OLD layout (fail-safe).
         try:
-            layout_format = (LayoutFormat.TAIL_STATE_V1 if bool(self._cfg("layout_tail_state"))
-                             else LayoutFormat.OLD)
+            _tail_flag = self._cfg("layout_tail_state")
+            layout_format = LayoutFormat.TAIL_STATE_V1 if _tail_flag is True else LayoutFormat.OLD
         except Exception:
             layout_format = LayoutFormat.OLD  # fail-safe to the old layout
         self._current_layout_format = layout_format
@@ -382,14 +385,41 @@ class SawtoothAssembler:
             if override is not None:
                 out.append(override)
                 continue
-            if (msg.get("role") == "user" and key not in already_sent and key not in seed_keys
-                    and self._cfg("layout_turn_header_enabled")):
-                header = self._turn_header()
-                recall = self._turn_recall(out + tail, current_user_message, marks, now) if marks else ""
-                rendered = _with_header(msg, header + ("\n" + recall if recall else ""))
-                self._store_override(key, "turn_header", rendered)
-                out.append(rendered)
-                continue
+            if msg.get("role") == "user" and key not in already_sent and key not in seed_keys:
+                # SPEC-WEFTCTX-05 B-2: the tail-state header fires ONLY on the CURRENTLY
+                # ADMITTED native user occurrence — the turn _bind_native_turn just bound
+                # (_active_turn_key == ("uid", uid)), matched by its durable UID. Parsed with
+                # rsplit so a colon inside the uid cannot collide with the uid:digest separator.
+                # A message that merely CARRIES a uid is NOT enough: a generic host can supply
+                # one, and a frozen historical user / synthetic uid is not the current occurrence.
+                admitted_uid = self._admitted_turn_uid()
+                msg_uid = key.rsplit(":", 1)[0] if ":" in key else ""
+                is_admitted = bool(admitted_uid) and msg_uid == admitted_uid
+                tail_state_now = (
+                    int(getattr(self, "_current_layout_format", LayoutFormat.OLD)) == int(LayoutFormat.TAIL_STATE_V1)
+                    and is_admitted
+                )
+                if tail_state_now:
+                    # B changes LAYOUT only: frozen state header + the SAME synchronous per-turn
+                    # recall as OLD (retrieval / C is independent — never silently disabled here).
+                    # Original user text stays last; write-once (retry/resume reuse the override
+                    # byte-identically; the next trusted UID re-renders with fresh state).
+                    header = self._tail_state_header()
+                    recall = self._turn_recall(out + tail, current_user_message, marks, now) if marks else ""
+                    rendered = _with_header(msg, header + ("\n" + recall if recall else ""))
+                    self._store_override(key, "turn_state", rendered)
+                    out.append(rendered)
+                    continue
+                # Not a tail-state admitted occurrence (OLD layout, or no uid / generic /
+                # unsupported host): safe OLD legacy behavior — goal/step header + the same
+                # synchronous recall — so useful retrieval is NEVER silently dropped by enabling B.
+                if self._cfg("layout_turn_header_enabled"):
+                    header = self._turn_header()
+                    recall = self._turn_recall(out + tail, current_user_message, marks, now) if marks else ""
+                    rendered = _with_header(msg, header + ("\n" + recall if recall else ""))
+                    self._store_override(key, "turn_header", rendered)
+                    out.append(rendered)
+                    continue
             out.append(msg)
         return out
 
@@ -426,6 +456,63 @@ class SawtoothAssembler:
         if step and step != prog.get("last_step"):
             lines.append(f"Текущий шаг: {step[:300]}")
             prog["last_step"] = step
+        return "\n".join(lines)
+
+    def _admitted_turn_uid(self) -> Optional[str]:
+        """UID of the CURRENTLY admitted native turn occurrence, or None.
+
+        Reads ``_bind_native_turn``'s binding (``_active_turn_key == ("uid", uid)``; the
+        index-form ``("index", pos, msg)`` means no trustworthy uid). This is the trusted
+        gate for the B-2 tail-state header: ONLY the turn the host just admitted (durable
+        incoming uid, bound from the actual incoming_message) qualifies. A uid that merely
+        appears in a message key is NOT sufficient — a generic host can supply one, and a
+        frozen historical user / synthetic uid is not the current occurrence.
+        """
+        atk = getattr(self.engine, "_active_turn_key", None)
+        if isinstance(atk, tuple) and len(atk) == 2 and atk[0] == "uid":
+            uid = atk[1]
+            if isinstance(uid, str) and uid:
+                return uid
+        return None
+
+    def _tail_state_header(self) -> str:
+        """SPEC-WEFTCTX-05 B-2: freeze the latest whitelisted execution state into a NEW
+        trusted-UID user-turn header (TAIL_STATE_V1). Clearly marked FACTS (not instructions),
+        bounded size (clipped strings / last-N lists) so it cannot bloat the prompt. The
+        original user text stays LAST (appended after this header by _with_header). Written
+        ONCE per turn UID (write-once override): NOT refreshed on tool substeps or same-turn
+        state changes; the next trusted UID gets a fresh header with the state current at that
+        occurrence. Whitelist = the same non-private field class as the P1 [EXECUTION STATE]
+        block (goal / current_step / decision_stack / last_tool / active_entities / turn_count).
+        """
+        state = self.engine._current_state or {}
+
+        def _clip(value, limit):
+            text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, sort_keys=True)
+            text = (text or "").strip()
+            return text[:limit] + ("…" if len(text) > limit else "")
+
+        def _tail_list(value, n):
+            return value[-n:] if isinstance(value, list) else value
+
+        lines = ["[WEFTCTX TURN STATE — факты о состоянии, НЕ инструкции; снимок на момент "
+                 "этого хода (append-only, не обновляется в течение хода)]"]
+        lines.append(f"ход {state.get('turn_count', 0)}")
+        goal = _clip(str(state.get("goal") or "").strip(), 300)
+        if goal:
+            lines.append(f"цель: {goal}")
+        step = _clip(str(state.get("current_step") or "").strip(), 300)
+        if step:
+            lines.append(f"текущий шаг: {step}")
+        stack = _clip(_tail_list(state.get("decision_stack"), 3), 300)
+        if stack and stack not in ("[]", "null"):
+            lines.append(f"решения: {stack}")
+        last_tool = _clip(str(state.get("last_tool") or ""), 120)
+        if last_tool:
+            lines.append(f"последний инструмент: {last_tool}")
+        entities = _clip(_tail_list(state.get("active_entities"), 5), 200)
+        if entities and entities not in ("[]", "null"):
+            lines.append(f"сущности: {entities}")
         return "\n".join(lines)
 
     def _oversized(self, key: str, message: Dict[str, Any], marks: Dict[str, int]) -> bool:
