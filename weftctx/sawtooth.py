@@ -71,9 +71,19 @@ def _identity_projection(message: Dict[str, Any]) -> Dict[str, Any]:
 
 def message_key(message: Dict[str, Any], uid: Optional[str]) -> str:
     """Identity of a host message: host uid (if any) + hash of the bytes sent.
-    Hashed over the transport-only-projected message (SPEC-WEFTCTX-05 A-1) so replay
-    with/without platform_message_id yields a stable identity key."""
-    digest = hashlib.sha256(composition.canonical_message(_identity_projection(message)).encode("utf-8")).hexdigest()[:20]
+    SPEC-WEFTCTX-05 A-1 (rev per Astra review): the transport-only projection is
+    applied ONLY when the host supplied a trustworthy non-empty UID (str, non-empty)
+    — the same trust rule `_bind_native_turn` uses (a distinct durable UID proves a
+    new occurrence; equal text alone cannot identify one). Without a trustworthy UID,
+    two identical deliveries differing only in platform_message_id must NOT collapse
+    onto one key/override, so the conservative legacy hash (transport fields retained)
+    is used -> legitimate drift, never false reuse. Allowlist grounding remains Hermes
+    chat_completions.py:37-45; explicit host-scoping to the trusted Hermes native
+    adapter/runtime + per-adapter epoch marker is the A-7 layer (A7-DESIGN-DECISION),
+    not field-name matching alone."""
+    trusted_uid = isinstance(uid, str) and bool(uid)
+    canonical_input = _identity_projection(message) if trusted_uid else message
+    digest = hashlib.sha256(composition.canonical_message(canonical_input).encode("utf-8")).hexdigest()[:20]
     return f"{uid or ''}:{digest}"
 
 
