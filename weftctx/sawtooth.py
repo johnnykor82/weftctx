@@ -46,9 +46,34 @@ MEMORY_HEADER = ("[WEFTCTX MEMORY] Снимок памяти на момент �
                  "не реплика пользователя. Более свежие изменения — в строках [WEFTCTX TURN …].")
 
 
+# SPEC-WEFTCTX-05 A-1: identity-key projection allowlist — proven transport-only
+# delivery-bookkeeping fields excluded from the identity hash so a message's key is
+# stable across replay (platform_message_id present vs absent / message_id alias).
+# Grounding: Hermes agent/transports/chat_completions.py:37-45 (_STRIP_MSG_KEYS):
+#   "platform_message_id is persisted as-is and comes back from replay as message_id
+#    (JSONL transcript compat); both are delivery bookkeeping, never model input."
+# Scope: WeftCtx identity-key computation ONLY. Storage/dedup/rendering and model
+# input keep the full message; these fields are NOT removed from persisted data.
+# Real semantic drift (content/role/tool ids/args/results/name/media/provider fields)
+# stays in the canonical projection and is NOT hidden (SPEC REQ-05-02).
+_IDENTITY_TRANSPORT_ONLY_FIELDS = frozenset({"platform_message_id", "message_id"})
+
+
+def _identity_projection(message: Dict[str, Any]) -> Dict[str, Any]:
+    """Project a host message for identity-key hashing: exclude transport-only fields.
+    Fast path returns the message unchanged when no allowlisted field is present, so
+    transport-free messages keep byte-identical canonical form (and key)."""
+    for field in _IDENTITY_TRANSPORT_ONLY_FIELDS:
+        if field in message:
+            return {k: v for k, v in message.items() if k not in _IDENTITY_TRANSPORT_ONLY_FIELDS}
+    return message
+
+
 def message_key(message: Dict[str, Any], uid: Optional[str]) -> str:
-    """Identity of a host message: host uid (if any) + hash of the bytes sent."""
-    digest = hashlib.sha256(composition.canonical_message(message).encode("utf-8")).hexdigest()[:20]
+    """Identity of a host message: host uid (if any) + hash of the bytes sent.
+    Hashed over the transport-only-projected message (SPEC-WEFTCTX-05 A-1) so replay
+    with/without platform_message_id yields a stable identity key."""
+    digest = hashlib.sha256(composition.canonical_message(_identity_projection(message)).encode("utf-8")).hexdigest()[:20]
     return f"{uid or ''}:{digest}"
 
 
