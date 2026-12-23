@@ -83,6 +83,20 @@ class IdentityFormat(IntEnum):
     HERMES_NATIVE = 2   # A-1: transport-only projection, trusted native path + UID
 
 
+# SPEC-WEFTCTX-05 B-7: layout-format epoch (per-cycle, additive snapshot marker —
+# mirrors the A-7 key_scheme pattern). Numeric IntEnum: distinct int literals,
+# JSON-safe; the two members MUST stay distinct (source-level guard in
+# tests/unit/test_b7_flag_epoch.py — A-7 incident class: both formats collapsing
+# onto one literal). OLD keeps the pre-B layout (live [EXECUTION STATE] inside the
+# frozen P1, byte-identical golden default). TAIL_STATE_V1 renders the live state at
+# the user-turn boundary (append-only tail header) and marks the P1 state block
+# historical. Selected by config flag layout.tail_state; missing/unknown -> safe OLD.
+# Independent of C inline/shadow/prefetch (B layout, not C contract).
+class LayoutFormat(IntEnum):
+    OLD = 1             # pre-B layout: [EXECUTION STATE] inside frozen P1
+    TAIL_STATE_V1 = 2   # B: live state -> user-turn header; P1 state marked historical
+
+
 def message_key(message: Dict[str, Any], uid: Optional[str],
                 key_scheme: int = IdentityFormat.LEGACY) -> str:
     """Identity of a host message: host uid (if any) + hash of the bytes sent.
@@ -112,6 +126,29 @@ def _with_header(message: Dict[str, Any], header: str) -> Dict[str, Any]:
     else:
         out["content"] = f"{header}\n\n{content or ''}"
     return out
+
+
+def validate_cycle_prefix(anchor_key: str, sent_keys: List[str], keys: List[str],
+                          revision: Any = None) -> Tuple[bool, int, Optional[int]]:
+    """SPEC-WEFTCTX-05 B-4: PURE cycle-state validity check (no side effects).
+
+    Does the already-sent key prefix (`sent_keys`) continue from `anchor_key` inside the
+    current key sequence (`keys`)? Returns (valid, start_index, first_diff_offset). Reusable
+    by the C prepare->try_attach contract — B does NOT fork this logic and starts NO queue/
+    coordinator (C owns those). ACL/forget revision + generation/turn checks are C's:
+    `revision` is an accepted input here, NOT enforced. Whole-tail hash is deliberately NOT
+    used (it would invalidate every later-turn packet). Appending a new turn keeps the prefix
+    valid; mutation / branch / forget / compact that changes the prefix invalidates it
+    (fail closed). Previously-sent records are never rewritten.
+    """
+    positions = [i for i, k in enumerate(keys) if k == anchor_key]
+    start = next((p for p in positions if keys[p:p + len(sent_keys)] == sent_keys),
+                 positions[0] if positions else -1)
+    if start < 0 or keys[start:start + len(sent_keys)] != sent_keys:
+        first_diff = next((i for i, (a, b) in enumerate(zip(keys[max(start, 0):], sent_keys))
+                           if a != b), None)
+        return False, start, first_diff
+    return True, start, None
 
 
 class SawtoothAssembler:
@@ -222,6 +259,14 @@ class SawtoothAssembler:
                 except (ValueError, TypeError):
                     key_scheme = IdentityFormat.LEGACY  # unrecognized adapter value -> safe legacy
         self._current_key_scheme = key_scheme
+        # SPEC-WEFTCTX-05 B-7: layout-format epoch — config-driven (layout.tail_state),
+        # independent of the C contract / native path / host. Missing/unknown -> safe OLD.
+        try:
+            layout_format = (LayoutFormat.TAIL_STATE_V1 if bool(self._cfg("layout_tail_state"))
+                             else LayoutFormat.OLD)
+        except Exception:
+            layout_format = LayoutFormat.OLD  # fail-safe to the old layout
+        self._current_layout_format = layout_format
         uids = ([m.get("message_uid") for m in conversation]
                 if len(conversation) == len(host_messages) else [None] * len(host_messages))
         keys = [message_key(m, u if isinstance(u, str) else None, key_scheme)
@@ -255,17 +300,25 @@ class SawtoothAssembler:
             return self._rebuild("key_scheme_migration", host_messages, keys, system_prompt, request_prefix,
                                  head_hash, current_user_message, marks, now,
                                  detail={"from": stored_scheme, "to": int(key_scheme)})
+        # B-7: one legitimate rebuild on a layout-format transition (OLD <-> TAIL_STATE_V1
+        # on toggle/upgrade/restart; a missing marker on pre-B cycles defaults to OLD; an
+        # unrecognized marker migrates safely to the current format). sent_keys/overrides are
+        # NOT rewritten; the old cycle stays as history. Unaffected cycles never migrate.
+        stored_layout = snap.get("layout_format", int(LayoutFormat.OLD))
+        if stored_layout != int(layout_format):
+            return self._rebuild("layout_format_migration", host_messages, keys, system_prompt, request_prefix,
+                                 head_hash, current_user_message, marks, now,
+                                 detail={"from": stored_layout, "to": int(layout_format)})
         if snap.get("head_hash") != head_hash:
             return self._rebuild("host_drift", host_messages, keys, system_prompt, request_prefix, head_hash,
                                  current_user_message, marks, now, detail={"what": "system_or_prefix_changed"})
         anchor, sent = snap["anchor_key"], prog["sent_keys"]
-        # Identical messages without host uids share a key: pick the anchor
-        # occurrence from which the already-sent sequence continues.
-        positions = [i for i, k in enumerate(keys) if k == anchor]
-        start = next((p for p in positions if keys[p:p + len(sent)] == sent),
-                     positions[0] if positions else -1)
-        if start < 0 or keys[start:start + len(sent)] != sent:
-            first_diff = next((i for i, (a, b) in enumerate(zip(keys[max(start, 0):], sent)) if a != b), None)
+        # SPEC-WEFTCTX-05 B-4: pure cycle-prefix validity (reusable by C try_attach; no side
+        # effects). Identical messages without host uids share a key: pick the anchor occurrence
+        # from which the already-sent sequence continues. ACL/forget revision + generation/turn
+        # checks are C's (revision accepted, not enforced here); whole-tail hash NOT used.
+        valid, start, first_diff = validate_cycle_prefix(anchor, sent, keys)
+        if not valid:
             return self._rebuild("host_drift", host_messages, keys, system_prompt, request_prefix, head_hash,
                                  current_user_message, marks, now,
                                  detail={"anchor_found": start >= 0, "first_diff_offset": first_diff})
@@ -547,7 +600,8 @@ class SawtoothAssembler:
         snapshot = {"p0": p0, "p1": p1, "anchor_key": seed_keys[0] if seed_keys else "",
                     "seed_keys": seed_keys, "head_hash": head_hash, "base_tokens": s_tokens + p1_tokens,
                     "marks": marks, "reason": reason, "snapshot_time": now,
-                    "key_scheme": int(getattr(self, "_current_key_scheme", IdentityFormat.LEGACY))}
+                    "key_scheme": int(getattr(self, "_current_key_scheme", IdentityFormat.LEGACY)),
+                    "layout_format": int(getattr(self, "_current_layout_format", LayoutFormat.OLD))}
         progress = {"sent_keys": seed_keys, "last_call_at": now, "calls": 0, "calibration": self.calibration}
         sid = self._session()
         engine.store.save_assembly_cycle(sid, cycle_id, reason, snapshot, progress)
@@ -642,7 +696,16 @@ class SawtoothAssembler:
         engine = self.engine
         parts = [MEMORY_HEADER]
         state = {k: v for k, v in (engine._current_state or {}).items() if not str(k).startswith("_")}
-        parts.append("[EXECUTION STATE]\n" + json.dumps(state, ensure_ascii=False, sort_keys=True))
+        # SPEC-WEFTCTX-05 B-2: under TAIL_STATE_V1 the P1 state block is an explicitly
+        # HISTORICAL snapshot (taken at rebuild); the authoritative current state lives in the
+        # append-only user-turn header (tail). OLD keeps the plain label — byte-identical golden
+        # default. One-time prefix change when the flag is enabled (not per-turn).
+        if int(getattr(self, "_current_layout_format", LayoutFormat.OLD)) == int(LayoutFormat.TAIL_STATE_V1):
+            parts.append("[EXECUTION STATE — исторический снимок на rebuild; актуальное состояние — "
+                         "в заголовке последнего хода (append-only)]\n"
+                         + json.dumps(state, ensure_ascii=False, sort_keys=True))
+        else:
+            parts.append("[EXECUTION STATE]\n" + json.dumps(state, ensure_ascii=False, sort_keys=True))
         trail = engine._build_goal_trail()
         if any((g.get("goal") or "").strip() for g in trail):
             with_ts = self._cfg("layout_goal_trail_with_timestamps")

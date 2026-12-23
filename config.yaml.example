@@ -880,6 +880,18 @@ layout:
   # По умолчанию: false. Старое имя: layout_goal_trail_with_timestamps.
   goal_trail_with_timestamps: false
 
+  # Tail-state layout (SPEC-WEFTCTX-05 B). Включено (true) — live-состояние
+  # ([EXECUTION STATE] дельты) рендерится на границе пользовательского хода
+  # (append-only заголовки хода), а блок состояния в P1 явно помечается
+  # историческим снимком на момент пересборки. Выключено (false, по умолчанию) —
+  # старый layout: [EXECUTION STATE] внутри замороженного P1 (байтово
+  # идентичный golden). Per-cycle маркер формата layout обеспечивает один
+  # legitimate rebuild при toggle/restart/rollback; старые sent_keys/overrides
+  # не перезаписываются. Не зависит от режима получения (inline/shadow/prefetch).
+  # Неизвестное/отсутствующее значение — safe legacy (старый layout).
+  # По умолчанию: false. Старое имя: layout_tail_state.
+  tail_state: false
+
   # --------------------------------------------------------------------------
   # Заголовок хода (layout.turn_header)
   # Одна-две строки служебной информации перед каждым новым сообщением

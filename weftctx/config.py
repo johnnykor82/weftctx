@@ -306,6 +306,7 @@ DEFAULT_CONFIG = {
     "layout_turn_recall_min_tokens": 4000,       # нижняя граница свежего поиска в токенах            # доля H на свежий поиск под каждое новое сообщение; 0 = выкл
     "layout_memory_stats": "header",             # header | rebuild_snapshot | disabled
     "layout_goal_trail_with_timestamps": False,
+    "layout_tail_state": False,                  # SPEC-WEFTCTX-05 B-7: tail-state layout (live state -> user-turn header, P1 state marked historical); default off = OLD layout (golden byte-identical); independent of C inline/shadow/prefetch
     # Topic-aware rebuild (Ф4). Thresholds calibrated on real sessions, see weftctx/topic.py.
     "topic_aware_seed": True,
     "topic_window_messages": 3,
@@ -451,6 +452,7 @@ KEY_PATHS: Dict[str, str] = {
     "layout_turn_recall_min_tokens": "layout.turn_header.recall_min_tokens",
     "layout_memory_stats": "layout.memory_stats",
     "layout_goal_trail_with_timestamps": "layout.goal_trail_with_timestamps",
+    "layout_tail_state": "layout.tail_state",
     "topic_aware_seed": "topic.aware_seed",
     "topic_window_messages": "topic.window_messages",
     "topic_similarity_threshold": "topic.similarity_threshold",
