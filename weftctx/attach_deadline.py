@@ -147,24 +147,47 @@ def bounded_busy_timeout_ms(deadline: AttachDeadline) -> int:
 class LockAcquireResult:
     """Typed outcome of a bounded lock acquire. ``reason``: ``acquired`` |
     ``lock_deadline_exceeded`` (cancel: the caller must NOT proceed and degrades to the
-    mandatory tail) | ``deadline_not_started`` | ``lock_error:<ExcType>``."""
+    mandatory tail) | ``deadline_not_started`` | ``lock_error:<ExcType>``. ``handle`` is
+    the typed lock handle -- non-None ONLY when ``acquired`` is True (a handle acquired
+    past the bound is released and NOT reported as acquired)."""
     acquired: bool
     reason: str
     waited_ms: float
+    handle: Optional[Any] = None
+
+
+def _safe_release(handle: Any) -> None:
+    """Best-effort release of a handle whose acquire landed past the deadline (cancel
+    semantics: an expired acquire must not hold the lock). A failing release does not
+    change the not-acquired report -- it is surfaced by the caller's own lock hygiene."""
+    release = getattr(handle, "release", None)
+    if callable(release):
+        try:
+            release()
+        except Exception:
+            pass
 
 
 def acquire_lock_bounded(try_acquire: Callable[[], Any], deadline: AttachDeadline,
                          poll_seconds: float = _DEFAULT_POLL_SECONDS,
                          sleeper: Callable[[float], Any] = time.sleep) -> LockAcquireResult:
-    """Bounded, cooperative lock acquire for the attach path.
+    """Bounded, cooperative NONBLOCKING lock acquire for the attach path.
 
-    ``try_acquire`` returns a handle (truthy) when the lock is taken and raises
-    :exc:`BlockingIOError` while it is busy; any other exception is a typed ``lock_error``
-    (fail-closed -- the caller degrades to the mandatory tail, never proceeds lockless on
-    an error). The probe loop is bounded by the monotonic deadline: on expiry it returns
-    the typed ``lock_deadline_exceeded`` (cancel semantics) -- there is NO unbounded wait
-    and no HTTP. An unstarted deadline is refused (it could never expire -> unbounded).
-    ``sleeper`` is injectable for deterministic offline tests; default :func:`time.sleep`."""
+    ``try_acquire`` contract (typed handle): returns a TRUTHY handle when the lock is
+    taken; ``False``/``None``/:exc:`BlockingIOError` while it is busy (busy -- NOT
+    acquired; a falsy return must never be read as success); any other exception is a
+    typed ``lock_error`` (fail-closed -- the caller degrades to the mandatory tail,
+    never proceeds lockless on an error). The acquired handle is carried in
+    :attr:`LockAcquireResult.handle`.
+
+    Deadline safety: the deadline is PRECHECKED BEFORE EVERY probe (an already-expired
+    deadline never probes at all), and after a successful probe the deadline is checked
+    AGAIN -- a handle acquired past the bound is safely released (``.release()`` when
+    present) and the result reports NOT acquired. On expiry the typed
+    ``lock_deadline_exceeded`` (cancel semantics) is returned -- there is NO unbounded
+    wait, NO probing past the bound and no HTTP. An unstarted deadline is refused (it
+    could never expire -> unbounded). ``sleeper`` is injectable for deterministic
+    offline tests; default :func:`time.sleep`."""
     if not deadline.started:
         return LockAcquireResult(False, "deadline_not_started", 0.0)
     if (isinstance(poll_seconds, bool) or not isinstance(poll_seconds, (int, float))
@@ -173,6 +196,9 @@ def acquire_lock_bounded(try_acquire: Callable[[], Any], deadline: AttachDeadlin
                        poll_seconds, _DEFAULT_POLL_SECONDS)
         poll_seconds = _DEFAULT_POLL_SECONDS
     while True:
+        if deadline.expired():
+            # precheck BEFORE every probe: never probe (or keep probing) past the bound
+            return LockAcquireResult(False, "lock_deadline_exceeded", deadline.elapsed_ms())
         try:
             handle = try_acquire()
         except BlockingIOError:
@@ -180,10 +206,14 @@ def acquire_lock_bounded(try_acquire: Callable[[], Any], deadline: AttachDeadlin
         except Exception as exc:
             return LockAcquireResult(False, f"lock_error:{type(exc).__name__}",
                                      deadline.elapsed_ms())
-        if handle is not None:
-            return LockAcquireResult(True, "acquired", deadline.elapsed_ms())
-        if deadline.expired():
-            return LockAcquireResult(False, "lock_deadline_exceeded", deadline.elapsed_ms())
+        if handle:
+            # successful probe: re-check the bound; past it -> safe release, NOT acquired
+            if deadline.expired():
+                _safe_release(handle)
+                return LockAcquireResult(False, "lock_deadline_exceeded",
+                                         deadline.elapsed_ms())
+            return LockAcquireResult(True, "acquired", deadline.elapsed_ms(), handle)
+        # falsy handle (False/None) or BlockingIOError -> busy; probe again, bounded
         sleeper(poll_seconds)
 
 

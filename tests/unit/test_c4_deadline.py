@@ -264,6 +264,99 @@ class TestBoundedLockAcquire:
         assert "poll_seconds" in caplog.text
 
 
+# --- regression 3 (Astra #12): lock precheck before EVERY probe + typed handle ------------------
+
+class TestLockPrecheckTypedHandle:
+    def test_expired_deadline_no_probe_not_acquired(self):
+        # REGRESSION 3 REPRO part 1: probing even when already expired -> now ZERO probes
+        clock = FakeClock()
+        d = _started(1, clock)
+        clock.advance_ms(50)                       # already past the bound
+        probes = []
+
+        def busy():
+            probes.append(1)
+            raise BlockingIOError
+
+        res = acquire_lock_bounded(busy, d)
+        assert res.acquired is False
+        assert res.reason == "lock_deadline_exceeded"
+        assert probes == []                        # NO probe past the bound
+        assert res.handle is None
+
+    def test_false_return_is_busy_not_acquired(self):
+        # REGRESSION 3 REPRO part 2: a False return used to count as acquired
+        clock = FakeClock()
+        d = _started(50, clock)
+        probes = []
+
+        def deny():
+            probes.append(1)
+            return False                           # falsy: BUSY, never success
+
+        res = acquire_lock_bounded(deny, d, poll_seconds=0.005,
+                                   sleeper=lambda s: clock.advance_ms(s * 1000))
+        assert res.acquired is False
+        assert res.reason == "lock_deadline_exceeded"
+        assert res.handle is None
+        assert 1 <= len(probes) <= 20              # bounded probing, not unbounded
+
+    def test_none_return_is_busy_not_acquired(self):
+        clock = FakeClock()
+        d = _started(50, clock)
+
+        def deny():
+            return None                            # falsy: BUSY
+
+        res = acquire_lock_bounded(deny, d, poll_seconds=0.005,
+                                   sleeper=lambda s: clock.advance_ms(s * 1000))
+        assert res.acquired is False and res.reason == "lock_deadline_exceeded"
+        assert res.handle is None
+
+    def test_probe_success_past_deadline_releases_handle(self):
+        # the probe itself consumed the budget: the handle must be released, NOT held
+        clock = FakeClock()
+        d = _started(50, clock)
+        released = []
+
+        class Handle:
+            def release(self):
+                released.append(1)
+
+        def slow_acquire():
+            clock.advance_ms(150)                  # probe takes past the bound
+            return Handle()
+
+        res = acquire_lock_bounded(slow_acquire, d)
+        assert res.acquired is False
+        assert res.reason == "lock_deadline_exceeded"
+        assert released == [1]                     # safe release on expiry
+        assert res.handle is None                  # released handle is NOT reported
+
+    def test_probe_success_handle_without_release_does_not_crash(self):
+        clock = FakeClock()
+        d = _started(50, clock)
+
+        def slow_acquire():
+            clock.advance_ms(150)
+            return object()                        # no .release() attribute
+
+        res = acquire_lock_bounded(slow_acquire, d)
+        assert res.acquired is False and res.reason == "lock_deadline_exceeded"
+
+    def test_typed_handle_contract_on_success(self):
+        clock = FakeClock()
+        d = _started(200, clock)
+        handle = object()
+
+        def free():
+            return handle
+
+        res = acquire_lock_bounded(free, d)
+        assert res.acquired is True and res.reason == "acquired"
+        assert res.handle is handle                # typed handle carried in the result
+
+
 # --- no local HTTP: runtime spies + structural source guard ------------------------------------
 
 class TestNoLocalHttp:
