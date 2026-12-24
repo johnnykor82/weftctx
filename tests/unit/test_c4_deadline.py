@@ -13,6 +13,7 @@ Heavy inference: none -- all stages/dispatch are injected synthetic callables.
 import copy
 import inspect
 import socket
+import sqlite3
 import time
 import urllib.request
 
@@ -21,9 +22,9 @@ import pytest
 import weftctx.attach_deadline as mod
 from weftctx.attach_deadline import (
     DEFAULT_ATTACH_DEADLINE_MS, FALLBACK_MANDATORY_TAIL, AttachDeadline,
-    PrefetchOutcomeKind, acquire_lock_bounded,
+    BoundedDeadlineExceeded, PrefetchOutcomeKind, acquire_lock_bounded,
     bounded_busy_timeout_ms, coerce_deadline_ms, post_assembly_gate, prefetch_gate,
-    run_bounded_stages, run_prefetch,
+    run_bounded_sqlite_read, run_bounded_stages, run_chunked_render, run_prefetch,
 )
 from weftctx.prepare_attach import MAX_ATTACH_BUDGET_MS
 
@@ -120,9 +121,9 @@ class TestDeadlineExpiryMidStages:
         clock = FakeClock()
         d = _started(200, clock)
         ran = []
-        stages = [("lock", lambda: (ran.append("lock"), clock.advance_ms(150))),
-                  ("sqlite_read", lambda: (ran.append("read"), clock.advance_ms(100))),
-                  ("render", lambda: ran.append("render"))]
+        stages = [("lock", lambda dl: (ran.append("lock"), clock.advance_ms(150))),
+                  ("sqlite_read", lambda dl: (ran.append("read"), clock.advance_ms(100))),
+                  ("render", lambda dl: ran.append("render"))]
         res = run_bounded_stages(stages, d)
         assert res.ok is False
         assert res.reason == "deadline_exceeded:render"   # render NEVER attempted
@@ -135,29 +136,29 @@ class TestDeadlineExpiryMidStages:
         d.start()
         clock.advance_ms(60)
         ran = []
-        res = run_bounded_stages([("lock", lambda: ran.append("lock"))], d)
+        res = run_bounded_stages([("lock", lambda dl: ran.append("lock"))], d)
         assert (res.ok, res.reason, res.stopped_at) == (False, "deadline_exceeded:lock", "lock")
         assert ran == []
 
     def test_last_stage_consuming_budget_is_fail_closed(self):
         clock = FakeClock()
         d = _started(50, clock)
-        res = run_bounded_stages([("lock", lambda: clock.advance_ms(50))], d)
+        res = run_bounded_stages([("lock", lambda dl: clock.advance_ms(50))], d)
         assert res.ok is False and res.reason == "deadline_exceeded"
 
     def test_unstarted_deadline_refused(self):
         d = AttachDeadline(200, clock=FakeClock())
-        res = run_bounded_stages([("lock", lambda: None)], d)
+        res = run_bounded_stages([("lock", lambda dl: None)], d)
         assert (res.ok, res.reason) == (False, "deadline_not_started")
 
     def test_stage_error_is_typed_not_silent(self):
         clock = FakeClock()
         d = _started(200, clock)
 
-        def boom():
+        def boom(dl):
             raise RuntimeError("sqlite exploded")
 
-        res = run_bounded_stages([("lock", lambda: None), ("sqlite_read", boom)], d)
+        res = run_bounded_stages([("lock", lambda dl: None), ("sqlite_read", boom)], d)
         assert res.ok is False
         assert res.reason == "stage_error:sqlite_read:RuntimeError"
         assert res.stopped_at == "sqlite_read"
@@ -168,9 +169,9 @@ class TestDeadlineExpiryMidStages:
         dispatched = []
         outcome = run_prefetch(
             PAIRS, hard_cap=10,
-            stages=[("lock", lambda: clock.advance_ms(150)),
-                    ("sqlite_read", lambda: clock.advance_ms(100)),
-                    ("render", lambda: None)],
+            stages=[("lock", lambda dl: clock.advance_ms(150)),
+                    ("sqlite_read", lambda dl: clock.advance_ms(100)),
+                    ("render", lambda dl: None)],
             deadline=d, dispatch=lambda: dispatched.append(1),
             mandatory_size_tokens=2, assembled_size_tokens=2)
         assert outcome.kind is PrefetchOutcomeKind.MANDATORY_TAIL
@@ -185,9 +186,9 @@ class TestDeadlineExpiryMidStages:
         dispatched = []
         outcome = run_prefetch(
             PAIRS, hard_cap=10,
-            stages=[("lock", lambda: clock.advance_ms(30)),
-                    ("sqlite_read", lambda: clock.advance_ms(40)),
-                    ("render", lambda: clock.advance_ms(50))],
+            stages=[("lock", lambda dl: clock.advance_ms(30)),
+                    ("sqlite_read", lambda dl: clock.advance_ms(40)),
+                    ("render", lambda dl: clock.advance_ms(50))],
             deadline=d, dispatch=lambda: dispatched.append(1),
             mandatory_size_tokens=2, assembled_size_tokens=8)
         assert outcome.kind is PrefetchOutcomeKind.COMPLETED
@@ -286,7 +287,7 @@ class TestNoLocalHttp:
                 raise BlockingIOError
             return object()
 
-        def lock_stage():
+        def lock_stage(dl):
             res = acquire_lock_bounded(lock_try, d, poll_seconds=0.001,
                                        sleeper=lambda s: clock.advance_ms(s * 1000))
             assert res.acquired
@@ -294,8 +295,8 @@ class TestNoLocalHttp:
         dispatched = []
         outcome = run_prefetch(
             PAIRS, hard_cap=10,
-            stages=[("lock", lock_stage), ("sqlite_read", lambda: None),
-                    ("render", lambda: None)],
+            stages=[("lock", lock_stage), ("sqlite_read", lambda dl: None),
+                    ("render", lambda dl: None)],
             deadline=d, dispatch=lambda: dispatched.append(1),
             mandatory_size_tokens=2, assembled_size_tokens=4)
         assert outcome.kind is PrefetchOutcomeKind.COMPLETED
@@ -316,7 +317,7 @@ class TestMandatoryOverCapTypedFail:
         outcome = run_prefetch(
             tuple({"role": "user", "content": f"u{i}"} for i in range(5)),
             hard_cap=3,
-            stages=[("lock", lambda: ran.append("lock"))],
+            stages=[("lock", lambda dl: ran.append("lock"))],
             deadline=_started(200),
             dispatch=lambda: dispatched.append(1),
             mandatory_size_tokens=5, assembled_size_tokens=5)
@@ -375,7 +376,7 @@ class TestZeroCanonicalMutation:
         clock = FakeClock()
         d = AttachDeadline(200, clock=clock)
 
-        def lock_stage():
+        def lock_stage(dl):
             if scenario == "lock_timeout":
                 def busy():
                     raise BlockingIOError
@@ -388,15 +389,15 @@ class TestZeroCanonicalMutation:
             else:
                 clock.advance_ms(10)
 
-        stages = [("lock", lock_stage), ("sqlite_read", lambda: clock.advance_ms(10)),
-                  ("render", lambda: None)]
+        stages = [("lock", lock_stage), ("sqlite_read", lambda dl: clock.advance_ms(10)),
+                  ("render", lambda dl: None)]
         if scenario == "gate_fail":
             cap = 1                                   # 2 mandatory pairs > cap 1
         elif scenario == "deadline_mid_stages":
             cap = 10
-            stages = [("lock", lambda: clock.advance_ms(150)),
-                      ("sqlite_read", lambda: clock.advance_ms(100)),
-                      ("render", lambda: None)]
+            stages = [("lock", lambda dl: clock.advance_ms(150)),
+                      ("sqlite_read", lambda dl: clock.advance_ms(100)),
+                      ("render", lambda dl: None)]
         else:
             cap = 10
 
@@ -424,7 +425,7 @@ class TestZeroCanonicalMutation:
         clock = FakeClock()
         d = AttachDeadline(50, clock=clock)
 
-        def lock_stage():
+        def lock_stage(dl):
             def busy():
                 raise BlockingIOError
 
@@ -458,7 +459,7 @@ class TestTokenCountHardCap:
         dispatched, ran = [], []
         outcome = run_prefetch(
             self._oversize_mandatory(), hard_cap=10,
-            stages=[("lock", lambda: ran.append("lock"))],
+            stages=[("lock", lambda dl: ran.append("lock"))],
             deadline=_started(200), dispatch=lambda: dispatched.append(1),
             mandatory_size_tokens=2600, assembled_size_tokens=2600)
         assert outcome.kind is PrefetchOutcomeKind.TYPED_FAIL
@@ -507,7 +508,7 @@ class TestTokenCountHardCap:
         # mandatory alone fits the cap, but the ASSEMBLED request does not -> reject
         dispatched, ran = [], []
         outcome = run_prefetch(PAIRS, hard_cap=10,
-                               stages=[("render", lambda: ran.append("render"))],
+                               stages=[("render", lambda dl: ran.append("render"))],
                                deadline=_started(200),
                                dispatch=lambda: dispatched.append(1),
                                mandatory_size_tokens=3, assembled_size_tokens=500)
@@ -550,3 +551,152 @@ class TestBoundedBusyTimeout:
         assert bounded_busy_timeout_ms(d) == 0
         clock.advance_ms(1000)                        # past the deadline: still 0, never negative
         assert bounded_busy_timeout_ms(d) == 0
+
+
+# --- regression 2 (Astra #12): deadline-aware bounded operations -- REAL clock, REAL SQLite -----
+
+def _make_db(path, rows_a=10, rows_b=10):
+    conn = sqlite3.connect(str(path))
+    conn.execute("CREATE TABLE a (x INTEGER)")
+    conn.execute("CREATE TABLE b (x INTEGER)")
+    conn.executemany("INSERT INTO a VALUES (?)", [(i,) for i in range(rows_a)])
+    conn.executemany("INSERT INTO b VALUES (?)", [(i,) for i in range(rows_b)])
+    conn.commit()
+    return conn
+
+
+class TestBoundedSqliteRead:
+    """Real bounded SQLite: busy_timeout <= remaining + progress_handler interrupt.
+    Fake clock alone is NOT sufficient here -- these use the real monotonic clock."""
+
+    def test_unstarted_deadline_fail_closed_db_untouched(self, tmp_path):
+        conn = _make_db(tmp_path / "t.db")
+        d = AttachDeadline(200)                       # unstarted
+        with pytest.raises(BoundedDeadlineExceeded) as ei:
+            run_bounded_sqlite_read(conn, "SELECT count(*) FROM a", deadline=d)
+        assert "deadline_not_started" in str(ei.value)
+        assert conn.execute("SELECT count(*) FROM a").fetchone()[0] == 10
+
+    def test_expired_deadline_real_clock_fail_closed(self, tmp_path):
+        conn = _make_db(tmp_path / "t.db")
+        d = AttachDeadline(200).start()
+        time.sleep(0.22)                              # actually consume the budget
+        with pytest.raises(BoundedDeadlineExceeded):
+            run_bounded_sqlite_read(conn, "SELECT count(*) FROM a", deadline=d)
+
+    def test_busy_timeout_bounds_lock_wait_real(self, tmp_path):
+        # Astra #12 mechanism: a lock wait must be BOUNDED by the remaining deadline
+        path = tmp_path / "t.db"
+        writer = _make_db(path)
+        writer.execute("BEGIN EXCLUSIVE")
+        writer.execute("INSERT INTO a VALUES (999)")  # hold the write lock
+        reader = sqlite3.connect(str(path))
+        d = AttachDeadline(30).start()                # real clock, 30 ms budget
+        t0 = time.monotonic()
+        with pytest.raises(sqlite3.OperationalError):
+            run_bounded_sqlite_read(reader, "SELECT count(*) FROM a", deadline=d)
+        elapsed = time.monotonic() - t0
+        # bounded: busy_timeout == remaining (~30 ms). An unbounded wait (sqlite default
+        # 5 s) would blow this bound -- the fix is what keeps the wait inside the deadline
+        assert elapsed < 1.0, f"lock wait was NOT bounded: {elapsed:.3f}s"
+        writer.rollback()
+        writer.close()
+        reader.close()
+
+    def test_progress_handler_interrupts_long_scan_real(self, tmp_path):
+        # a 4000x4000 non-equi product scan (~260 ms measured) far outlives a 15 ms
+        # deadline: the progress handler must interrupt it (no work continuing past it).
+        # NB: an equi-join would be auto-indexed by SQLite (~1 ms) -- not a valid repro.
+        conn = _make_db(tmp_path / "t.db", rows_a=4000, rows_b=4000)
+        d = AttachDeadline(15).start()
+        t0 = time.monotonic()
+        with pytest.raises(BoundedDeadlineExceeded):
+            run_bounded_sqlite_read(
+                conn, "SELECT count(*) FROM a, b WHERE a.x * b.x > 1000000",
+                deadline=d)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 2.0, f"scan was NOT interrupted promptly: {elapsed:.3f}s"
+        # handler deactivated afterwards: no late effect on the shared connection
+        assert conn.execute("SELECT 1").fetchone()[0] == 1
+
+    def test_busy_timeout_pragma_within_bound_and_read_returns(self, tmp_path):
+        conn = _make_db(tmp_path / "t.db")
+        d = AttachDeadline(200).start()
+        rows = run_bounded_sqlite_read(conn, "SELECT x FROM a ORDER BY x", deadline=d)
+        assert rows == [(i,) for i in range(10)]
+        pragma = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+        assert 0 < pragma <= 200                      # set to the remaining bound, never above
+
+
+class TestChunkedRender:
+    def test_stops_at_deadline_no_late_work_real_clock(self):
+        mutations = []
+
+        def render(chunk):
+            mutations.append(chunk)
+            time.sleep(0.008)                         # real per-chunk work
+            return f"part-{chunk}"
+
+        d = AttachDeadline(20).start()                # real clock, 20 ms budget
+        res = run_chunked_render(range(8), d, render)
+        assert res.completed is False and res.reason == "deadline_exceeded"
+        assert 0 < res.rendered < 8                   # stopped early, remaining NOT rendered
+        # exactly the rendered prefix mutated: no work continuing past the bound
+        assert len(mutations) == res.rendered
+        assert res.parts == tuple(f"part-{c}" for c in mutations)
+
+    def test_completes_within_budget(self):
+        d = AttachDeadline(200).start()
+        res = run_chunked_render(["a", "b", "c"], d)
+        assert res.completed is True and res.reason == "completed"
+        assert res.parts == ("a", "b", "c") and res.rendered == 3
+
+    def test_unstarted_refused(self):
+        d = AttachDeadline(200)                       # unstarted
+        res = run_chunked_render(["a"], d)
+        assert res.completed is False and res.reason == "deadline_not_started"
+        assert res.parts == () and res.rendered == 0
+
+
+class TestStageContract:
+    """R2: the stage contract is narrowed to deadline-aware bounded operations."""
+
+    def test_optional_unbounded_stage_skipped_not_called(self):
+        spy = []
+        d = _started(200)
+        res = run_bounded_stages([("render", lambda: spy.append(1), True)], d)
+        assert res.ok is True and res.reason == "completed"
+        assert res.skipped == ("render",) and spy == []   # skipped, NEVER called
+
+    def test_required_unbounded_stage_refused_fail_closed(self):
+        spy = []
+        d = _started(200)
+        res = run_bounded_stages([("lock", lambda: spy.append(1))], d)
+        assert res.ok is False and res.reason == "unbounded_stage:lock"
+        assert res.stopped_at == "lock" and spy == []     # refused, NEVER called
+
+    def test_deadline_aware_stage_receives_shared_deadline(self):
+        seen = []
+        d = _started(200)
+        res = run_bounded_stages([("lock", lambda dl: seen.append(dl))], d)
+        assert res.ok is True and seen == [d]             # the shared deadline object
+
+    def test_blocking_generic_stage_honest_report_no_false_bound(self):
+        # Astra #12 lesson: Python CANNOT preempt a blocking callback -- the contract must
+        # NOT promise a false hard bound for generic callables; it reports the ACTUAL time
+        # and the wiring layer (C6/C7) is what must use bounded operations only.
+        d = AttachDeadline(10).start()                    # real clock, 10 ms budget
+        done = []
+
+        def slow(dl):
+            time.sleep(0.06)
+            done.append(1)
+
+        t0 = time.monotonic()
+        res = run_bounded_stages([("render", slow)], d)
+        elapsed = time.monotonic() - t0
+        assert res.ok is False and res.reason == "deadline_exceeded"
+        assert elapsed >= 0.06 and res.elapsed_ms >= 60  # honest actual elapsed, not claimed in-bound
+        assert done == [1]                               # the callback did complete: late effect
+                                                         # is a documented contract limit, not a
+                                                         # false guarantee -- hence skip/refuse above

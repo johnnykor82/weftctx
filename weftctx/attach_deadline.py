@@ -16,6 +16,13 @@ Guarantees (REQ-05-25/33; AC-05-25b/c offline part, AC-05-55a/b):
 * **bounded lock acquire** (deadline-bounded probe loop -> typed cancel), **bounded
   busy_timeout** (never above the remaining deadline); **no local HTTP** -- this module
   performs no HTTP calls of its own and runs only injected local steps;
+* **stages are deadline-aware bounded operations** (contract narrowed deliberately): each
+  stage receives the shared absolute monotonic deadline and only bounded work runs
+  (:func:`run_bounded_sqlite_read`, :func:`run_chunked_render`, :func:`acquire_lock_bounded`);
+  a stage that cannot prove bounded/cancel-safe is skipped (optional) or refused
+  (required) rather than called -- Python cannot preempt an arbitrary blocking callback,
+  so NO false hard bound is promised for generic callables (real adapters are proven by
+  the C6/C7 wiring; the live p95 bound is G3/LIVE-GATED);
 * **deadline fallback = mandatory tail**: a typed result that always carries the mandatory
   content (the current user/tool pairs) through -- never a silent drop;
 * **mandatory > hard cap -> explicit typed fail BEFORE provider dispatch** in the prefetch
@@ -35,7 +42,9 @@ the live p95 measurement of AC-05-25a (LIVE-GATED, agreed window only).
 from __future__ import annotations
 
 import enum
+import inspect
 import logging
+import sqlite3
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional, Sequence, Tuple
@@ -47,7 +56,8 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "DEFAULT_ATTACH_DEADLINE_MS", "coerce_deadline_ms", "AttachDeadline",
     "bounded_busy_timeout_ms", "LockAcquireResult", "acquire_lock_bounded",
-    "StageRunResult", "run_bounded_stages",
+    "StageRunResult", "run_bounded_stages", "BoundedDeadlineExceeded",
+    "run_bounded_sqlite_read", "ChunkedRenderResult", "run_chunked_render",
     "PrefetchGateResult", "prefetch_gate", "post_assembly_gate",
     "PrefetchOutcomeKind", "PrefetchOutcome", "FALLBACK_MANDATORY_TAIL", "run_prefetch",
 ]
@@ -182,38 +192,173 @@ def acquire_lock_bounded(try_acquire: Callable[[], Any], deadline: AttachDeadlin
 @dataclass(frozen=True)
 class StageRunResult:
     """Typed outcome of running ordered local stages under the deadline. ``reason``:
-    ``completed`` | ``deadline_exceeded:<stage>`` | ``stage_error:<stage>:<ExcType>`` |
+    ``completed`` | ``deadline_exceeded:<stage>`` | ``deadline_exceeded`` (last stage
+    consumed the budget) | ``stage_error:<stage>:<ExcType>`` | ``unbounded_stage:<stage>``
+    (required stage is not deadline-aware -- refused, never called) |
     ``deadline_not_started``. ``stopped_at`` is the stage where the run stopped (None on
-    completion)."""
+    completion); ``skipped`` lists optional stages skipped for not being deadline-aware."""
     ok: bool
     reason: str
     stopped_at: Optional[str]
     elapsed_ms: float
+    skipped: Tuple[str, ...] = ()
 
 
-def run_bounded_stages(stages: Sequence[Tuple[str, Callable[[], Any]]],
+def _is_deadline_aware(fn: Callable[..., Any]) -> bool:
+    """True when ``fn`` can receive the shared deadline (takes >= 1 positional parameter
+    or *args). Stages that cannot are NOT deadline-aware bounded operations."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for p in sig.parameters.values():
+        if p.kind is inspect.Parameter.VAR_POSITIONAL:
+            return True
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY,
+                      inspect.Parameter.POSITIONAL_OR_KEYWORD):
+            return True
+    return False
+
+
+def run_bounded_stages(stages: Sequence[Tuple[str, Callable[..., Any]]],
                        deadline: AttachDeadline) -> StageRunResult:
     """Run the named local stages (e.g. ``lock``, ``sqlite_read``, ``render``) in order,
-    each under the monotonic hard deadline: the deadline is checked BEFORE every stage, so
-    an expiry between steps stops the run with a typed ``deadline_exceeded:<stage>`` and
-    the remaining stages are NOT attempted; a run whose LAST stage consumed the whole
-    budget also stops (fail-closed ``deadline_exceeded``). A raising stage is a typed
-    ``stage_error`` (never a silent pass). Local steps only -- no HTTP."""
+    each under the monotonic hard deadline.
+
+    CONTRACT (narrowed deliberately): every stage is a **deadline-aware local bounded
+    operation** -- a callable that RECEIVES the shared absolute monotonic deadline
+    (``fn(deadline)``) and performs only bounded work with cooperative deadline checks.
+    The deadline-aware bounded primitives of this module are:
+    :func:`run_bounded_sqlite_read` (busy_timeout <= remaining + progress_handler
+    interrupt), :func:`run_chunked_render` (cooperative checks between chunks) and
+    :func:`acquire_lock_bounded` (nonblocking probe loop). Python CANNOT preempt an
+    arbitrary blocking callback, so a generic callable gets NO hard-bound guarantee --
+    do not pass unbounded work here (C6/C7 wiring is what proves the real adapters).
+
+    A stage that cannot prove bounded/cancel-safe (not deadline-aware) is REFUSED:
+    optional stages (3-tuples ``(name, fn, True)``) are SKIPPED rather than called;
+    required stages fail closed with ``unbounded_stage:<name>``.
+
+    The deadline is checked BEFORE every stage: an expiry between steps stops the run
+    with a typed ``deadline_exceeded:<stage>`` and the remaining stages are NOT
+    attempted; a run whose LAST stage consumed the whole budget also stops
+    (fail-closed ``deadline_exceeded``). A raising stage is a typed ``stage_error``
+    (never a silent pass). Local steps only -- no HTTP."""
     if not deadline.started:
         return StageRunResult(False, "deadline_not_started", None, 0.0)
-    for name, fn in stages:
+    skipped = []
+    for stage in stages:
+        name, fn = stage[0], stage[1]
+        optional = bool(stage[2]) if len(stage) > 2 else False
         if deadline.expired():
             return StageRunResult(False, f"deadline_exceeded:{name}", name,
-                                  deadline.elapsed_ms())
+                                  deadline.elapsed_ms(), tuple(skipped))
+        if not _is_deadline_aware(fn):
+            if optional:
+                skipped.append(name)      # cannot prove bounded -> skip, do NOT call
+                continue
+            return StageRunResult(False, f"unbounded_stage:{name}", name,
+                                  deadline.elapsed_ms(), tuple(skipped))
         try:
-            fn()
+            fn(deadline)
         except Exception as exc:
             return StageRunResult(False, f"stage_error:{name}:{type(exc).__name__}", name,
-                                  deadline.elapsed_ms())
+                                  deadline.elapsed_ms(), tuple(skipped))
     if deadline.expired():
         # the last stage consumed the whole budget: no work may run past the deadline
-        return StageRunResult(False, "deadline_exceeded", None, deadline.elapsed_ms())
-    return StageRunResult(True, "completed", None, deadline.elapsed_ms())
+        return StageRunResult(False, "deadline_exceeded", None, deadline.elapsed_ms(),
+                              tuple(skipped))
+    return StageRunResult(True, "completed", None, deadline.elapsed_ms(), tuple(skipped))
+
+
+# --- deadline-aware bounded local operations (real helpers, real bound mechanisms) --------------
+
+class BoundedDeadlineExceeded(Exception):
+    """Raised by deadline-aware bounded helpers when the monotonic deadline is exhausted
+    (fail-closed: the bounded operation stops instead of continuing unbounded)."""
+
+
+def run_bounded_sqlite_read(conn: Any, sql: str, params: Sequence[Any] = (),
+                            deadline: Optional[AttachDeadline] = None,
+                            progress_cycles: int = 100) -> list:
+    """Bounded read-only batch SQLite helper (deadline-aware local bounded operation).
+
+    Bound mechanisms (all real, not clock-only):
+    * ``busy_timeout`` set to the remaining deadline ms -- a lock wait can NEVER outlive
+      the attach bound (lock contention surfaces as ``sqlite3.OperationalError`` after at
+      most that many ms, never an unbounded wait);
+    * ``progress_handler`` checks the deadline every ``progress_cycles`` SQLite VM
+      opcodes and raises :exc:`BoundedDeadlineExceeded` on expiry -- a long scan cannot
+      continue past the deadline; the handler is deactivated on return (no late effect on
+      the shared connection).
+
+    Fail-closed when the deadline is unstarted or already consumed (the DB is not
+    touched). ``conn`` must be a read-only connection opened by the caller: this helper
+    executes exactly one batch read."""
+    if deadline is None or not deadline.started:
+        raise BoundedDeadlineExceeded("deadline_not_started")
+    if deadline.expired():
+        raise BoundedDeadlineExceeded("deadline_exceeded:before_read")
+    remaining_ms = bounded_busy_timeout_ms(deadline)
+    if remaining_ms <= 0:
+        raise BoundedDeadlineExceeded("deadline_exceeded:before_read")
+    conn.execute("PRAGMA busy_timeout = %d" % int(remaining_ms))
+
+    def _progress():
+        if deadline.expired():
+            raise BoundedDeadlineExceeded("deadline_exceeded:during_read")
+        return 0
+
+    # sqlite3 API-name shim (set_progress_handler(cb, cycles) vs setprogress_handler(cycles, cb))
+    if hasattr(conn, "set_progress_handler"):
+        conn.set_progress_handler(_progress, progress_cycles)
+    else:
+        conn.setprogress_handler(progress_cycles, _progress)
+    try:
+        cur = conn.execute(sql, params)
+        try:
+            return cur.fetchall()
+        finally:
+            cur.close()
+    except sqlite3.OperationalError as exc:
+        # a progress-handler interrupt surfaces as OperationalError("interrupted"):
+        # re-raise as the typed bounded-deadline outcome (busy-lock errors pass through)
+        if "interrupt" in str(exc).lower():
+            raise BoundedDeadlineExceeded("deadline_exceeded:during_read") from exc
+        raise
+    finally:
+        # deactivate the handler: no late effect on the shared connection
+        if hasattr(conn, "set_progress_handler"):
+            conn.set_progress_handler(None, 0)
+        else:
+            conn.setprogress_handler(0, None)
+
+
+@dataclass(frozen=True)
+class ChunkedRenderResult:
+    """Typed outcome of a chunked render. ``completed`` False with reason
+    ``deadline_exceeded`` -> the remaining chunks were NOT rendered (no work continues
+    past the bound); ``parts``/``rendered`` carry exactly what was rendered."""
+    completed: bool
+    parts: Tuple[Any, ...]
+    rendered: int
+    reason: str          # "completed" | "deadline_exceeded" | "deadline_not_started"
+
+
+def run_chunked_render(chunks: Sequence[Any], deadline: AttachDeadline,
+                       render: Optional[Callable[[Any], Any]] = None) -> ChunkedRenderResult:
+    """Chunked render with cooperative deadline checks (deadline-aware local bounded
+    operation): the deadline is checked BEFORE every chunk; on expiry the remaining
+    chunks are NOT rendered and the typed result carries only the rendered prefix.
+    ``render`` maps a chunk to its output part (default: identity)."""
+    if deadline is None or not deadline.started:
+        return ChunkedRenderResult(False, (), 0, "deadline_not_started")
+    parts = []
+    for i, chunk in enumerate(chunks):
+        if deadline.expired():
+            return ChunkedRenderResult(False, tuple(parts), i, "deadline_exceeded")
+        parts.append(render(chunk) if render is not None else chunk)
+    return ChunkedRenderResult(True, tuple(parts), len(parts), "completed")
 
 
 # --- prefetch path: mandatory-vs-cap gate + bounded run with provider dispatch ----------------
@@ -296,7 +441,7 @@ class PrefetchOutcome:
 
 
 def run_prefetch(mandatory: Sequence[Dict[str, Any]], hard_cap: int,
-                 stages: Sequence[Tuple[str, Callable[[], Any]]],
+                 stages: Sequence[Tuple[str, Callable[..., Any]]],
                  deadline: AttachDeadline, dispatch: Callable[[], Any], *,
                  mandatory_size_tokens: Any, assembled_size_tokens: Any) -> PrefetchOutcome:
     """Bounded prefetch attach path (offline primitive; activation wiring is C6/C11).
