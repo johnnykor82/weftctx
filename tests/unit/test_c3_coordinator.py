@@ -1024,3 +1024,112 @@ def test_text_marker_stays_one_latest_only_bounded_record(coord):
     assert marker["payload"] == {"generation": "g3", "refs": ["a", "b"]}
     assert coord.take_text_marker() == {"generation": "g3", "refs": ["a", "b"]}
     assert coord.snapshot()["text_marker"] is None      # taken = cleared, no queue
+
+
+# --------- C3c-2: races / atomicity / lost-signal fail-closed — сводные тесты
+# --------- всей цепочки C3a+C3b+C3c: cap=1 держится при конкурентных
+# --------- voice+text admission, mutex contention не блокирует voice,
+# --------- duplicate/stale admit не даёт второй permit, queued+active
+# --------- foreground атомарен, lost signal denies fail-closed на ОБЕИХ путях.
+
+def test_concurrent_voice_and_text_admission_respects_cap_one(coord):
+    # 10 threads race for the machine-wide cap=1, mixing voice and text:
+    # exactly ONE heavy permit is ever granted, and voice leaves 0 pending.
+    results = []
+    barrier = threading.Barrier(10)
+
+    def worker(index):
+        kind = "voice" if index % 2 else "text"
+        barrier.wait()
+        results.append((kind, coord.admit(kind, profile_id=f"prof-{index}")))
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(10)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+
+    allowed = [(kind, d) for kind, d in results if d.allowed]
+    assert len(results) == 10
+    assert len(allowed) == 1                       # cap=1 held under the race
+    snapshot = coord.snapshot()
+    assert len(snapshot["permits"]) == 1           # exactly one record
+    voice_pend = [rec for rec in snapshot["permits"].values() if rec["kind"] == "voice"]
+    # A granted voice job is in_flight (the holder), never a queued pending.
+    assert all(rec["state"] == "in_flight" for rec in voice_pend)
+    assert sum(1 for rec in snapshot["permits"].values()
+               if rec["state"] != "in_flight") == 0
+    for _kind, d in allowed:
+        assert coord.complete(d.job_id, HeavyOutcome.COMPLETED, EVIDENCE)
+
+
+def test_concurrent_duplicate_admit_same_job_id_grants_one_permit(coord):
+    # Duplicate/stale admits of the SAME job_id racing: the mutex serialises
+    # them — one permit, one record, no second grant (C3b-2 generation stays 1).
+    results = []
+    barrier = threading.Barrier(4)
+
+    def worker():
+        barrier.wait()
+        results.append(coord.admit("text", job_id="job-dup"))
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+
+    allowed = [d for d in results if d.allowed]
+    assert len(results) == 4
+    assert len(allowed) == 1
+    snapshot = coord.snapshot()
+    assert list(snapshot["permits"]) == ["job-dup"]
+    assert snapshot["permits"]["job-dup"]["generation"] == 1
+    assert coord.complete("job-dup", HeavyOutcome.COMPLETED, EVIDENCE)
+    assert coord.snapshot()["permits"] == {}
+
+
+def test_atomic_queued_and_active_foreground(coord):
+    # Atomicity of the foreground gate: BOTH queued and active phases deny
+    # heavy admission; each op is cleared independently — heavy resumes only
+    # when NO foreground op remains (the decision is atomic under the mutex).
+    coord.signal_foreground("op-a", "queued")
+    coord.signal_foreground("op-b", "active")
+    denied = coord.admit("text", profile_id="prof-1")
+    assert not denied.allowed and denied.reason == REASON_FOREGROUND
+    coord.clear_foreground("op-a")
+    still = coord.admit("text", profile_id="prof-1")     # op-b still active
+    assert not still.allowed and still.reason == REASON_FOREGROUND
+    coord.clear_foreground("op-b")
+    ok = coord.admit("text", profile_id="prof-1")
+    assert ok.allowed and ok.reason == REASON_OK
+    coord.complete(ok.job_id, HeavyOutcome.COMPLETED, EVIDENCE)
+
+
+def test_voice_path_inherits_all_strict_gates(tmp_path):
+    # C3a+C3b invariants hold on the VOICE path too: no trusted readiness ->
+    # disabled; foreground (queued AND active) -> foreground; cap=1 -> the
+    # second admit busy with 0 pending; lost signal mid-flight -> unavailable
+    # fail-closed; recovery once the authoritative end is reported.
+    auth = MockReadinessAuthority()
+    c = HeavyCoordinator(_scope(tmp_path), readiness=auth,
+                         verifier=MockCompletionVerifier())
+    bare = HeavyCoordinator(_scope(tmp_path, "bare"))
+    assert bare.admit("voice", profile_id="p").reason == REASON_DISABLED
+    c.signal_foreground("op-1", "queued")
+    assert c.admit("voice", profile_id="p").reason == REASON_FOREGROUND
+    c.clear_foreground("op-1")
+    d1 = c.admit("voice", job_id="vjob")
+    assert d1.allowed and d1.reason == REASON_OK
+    # Cap: second voice AND text admit both busy — nothing queued for voice.
+    assert c.admit("voice", profile_id="p").reason == REASON_BUSY
+    assert c.admit("text", profile_id="p").reason == REASON_BUSY
+    snapshot = c.snapshot()
+    assert list(snapshot["permits"]) == ["vjob"]
+    assert snapshot["permits"]["vjob"]["kind"] == "voice"
+    # Lost readiness signal mid-flight -> the NEXT voice admit denies closed.
+    auth.signal = None
+    assert c.admit("voice", profile_id="p2").reason == REASON_UNAVAILABLE
+    auth.signal = HostReadiness.READY
+    assert c.complete("vjob", HeavyOutcome.COMPLETED, EVIDENCE)
+    assert c.admit("voice", profile_id="p2").allowed
