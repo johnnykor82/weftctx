@@ -16,13 +16,15 @@ Guarantees (REQ-05-25/33; AC-05-25b/c offline part, AC-05-55a/b):
 * **bounded lock acquire** (deadline-bounded probe loop -> typed cancel), **bounded
   busy_timeout** (never above the remaining deadline); **no local HTTP** -- this module
   performs no HTTP calls of its own and runs only injected local steps;
-* **stages are deadline-aware bounded operations** (contract narrowed deliberately): each
-  stage receives the shared absolute monotonic deadline and only bounded work runs
-  (:func:`run_bounded_sqlite_read`, :func:`run_chunked_render`, :func:`acquire_lock_bounded`);
-  a stage that cannot prove bounded/cancel-safe is skipped (optional) or refused
-  (required) rather than called -- Python cannot preempt an arbitrary blocking callback,
-  so NO false hard bound is promised for generic callables (real adapters are proven by
-  the C6/C7 wiring; the live p95 bound is G3/LIVE-GATED);
+* **stages are explicit typed bounded operations** (contract narrowed deliberately,
+  FIX-2 R4'): ONLY :class:`BoundedStage` adapters -- wrapping deadline-aware bounded
+  work that receives the shared absolute monotonic deadline
+  (:func:`run_bounded_sqlite_read`, :func:`run_chunked_render`,
+  :func:`acquire_lock_bounded` are the closed reference set) -- are executed; an
+  arbitrary callable is NEVER trusted merely by its signature (Python cannot preempt
+  an arbitrary blocking callback), so an unknown stage is skipped (optional) or
+  refused (required) rather than called -- no threads/queues/preemption is claimed
+  (real adapters are proven by the C6/C7 wiring; the live p95 bound is G3/LIVE-GATED);
 * **deadline fallback = mandatory tail**: a typed result that always carries the mandatory
   content (the current user/tool pairs) through -- never a silent drop;
 * **mandatory > hard cap -> explicit typed fail BEFORE provider dispatch** in the prefetch
@@ -42,7 +44,6 @@ the live p95 measurement of AC-05-25a (LIVE-GATED, agreed window only).
 from __future__ import annotations
 
 import enum
-import inspect
 import logging
 import math
 import sqlite3
@@ -57,7 +58,7 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "DEFAULT_ATTACH_DEADLINE_MS", "coerce_deadline_ms", "AttachDeadline",
     "bounded_busy_timeout_ms", "LockAcquireResult", "acquire_lock_bounded",
-    "StageRunResult", "run_bounded_stages", "BoundedDeadlineExceeded",
+    "StageRunResult", "BoundedStage", "run_bounded_stages", "BoundedDeadlineExceeded",
     "run_bounded_sqlite_read", "ChunkedRenderResult", "run_chunked_render",
     "PrefetchGateResult", "prefetch_gate", "post_assembly_gate",
     "PrefetchOutcomeKind", "PrefetchOutcome", "FALLBACK_MANDATORY_TAIL", "run_prefetch",
@@ -253,40 +254,38 @@ class StageRunResult:
     skipped: Tuple[str, ...] = ()
 
 
-def _is_deadline_aware(fn: Callable[..., Any]) -> bool:
-    """True when ``fn`` can receive the shared deadline (takes >= 1 positional parameter
-    or *args). Stages that cannot are NOT deadline-aware bounded operations."""
-    try:
-        sig = inspect.signature(fn)
-    except (TypeError, ValueError):
-        return False
-    for p in sig.parameters.values():
-        if p.kind is inspect.Parameter.VAR_POSITIONAL:
-            return True
-        if p.kind in (inspect.Parameter.POSITIONAL_ONLY,
-                      inspect.Parameter.POSITIONAL_OR_KEYWORD):
-            return True
-    return False
+@dataclass(frozen=True)
+class BoundedStage:
+    """FIX-2 R4': explicit typed bounded stage adapter -- the ONLY stages
+    :func:`run_bounded_stages` executes. ``fn`` receives the shared absolute monotonic
+    deadline (``fn(deadline)``) and must perform only bounded work with cooperative
+    deadline checks (the module's concrete bounded primitives --
+    :func:`acquire_lock_bounded`, :func:`run_bounded_sqlite_read`,
+    :func:`run_chunked_render` -- are the closed reference set; C6/C7 wiring proves the
+    real adapters).
+
+    A deadline-shaped SIGNATURE is NOT evidence of bounded/cancel-safe work: Python
+    cannot preempt an arbitrary blocking callback, so an arbitrary callable is NEVER
+    trusted merely by its shape -- only this explicit typed wrapper makes a stage
+    runnable (unknown stages: optional -> skipped, required -> refused). Wrapping is a
+    typed contract, NOT a preemption claim: no threads/queues/interruption are created
+    here; the actual bound is the adapter's own cooperative checks."""
+    fn: Callable[..., Any]
 
 
-def run_bounded_stages(stages: Sequence[Tuple[str, Callable[..., Any]]],
+def run_bounded_stages(stages: Sequence[Tuple[str, Any]],
                        deadline: AttachDeadline) -> StageRunResult:
     """Run the named local stages (e.g. ``lock``, ``sqlite_read``, ``render``) in order,
     each under the monotonic hard deadline.
 
-    CONTRACT (narrowed deliberately): every stage is a **deadline-aware local bounded
-    operation** -- a callable that RECEIVES the shared absolute monotonic deadline
-    (``fn(deadline)``) and performs only bounded work with cooperative deadline checks.
-    The deadline-aware bounded primitives of this module are:
-    :func:`run_bounded_sqlite_read` (busy_timeout <= remaining + progress_handler
-    interrupt), :func:`run_chunked_render` (cooperative checks between chunks) and
-    :func:`acquire_lock_bounded` (nonblocking probe loop). Python CANNOT preempt an
-    arbitrary blocking callback, so a generic callable gets NO hard-bound guarantee --
-    do not pass unbounded work here (C6/C7 wiring is what proves the real adapters).
-
-    A stage that cannot prove bounded/cancel-safe (not deadline-aware) is REFUSED:
-    optional stages (3-tuples ``(name, fn, True)``) are SKIPPED rather than called;
-    required stages fail closed with ``unbounded_stage:<name>``.
+    CONTRACT (FIX-2 R4', narrowed further): ONLY explicit typed bounded stages --
+    :class:`BoundedStage` adapters wrapping deadline-aware bounded operations
+    (``fn(deadline)`` with cooperative deadline checks) -- are executed. The signature
+    of an arbitrary callable is NOT evidence of bounded/cancel-safe work: an unknown
+    stage is never called -- optional stages (3-tuples ``(name, fn, True)``) are
+    SKIPPED (listed in ``skipped``), required stages fail closed with
+    ``unbounded_stage:<name>``. No new threads/queues/preemption: the bound is the
+    adapter's own cooperative checks (C6/C7 wiring proves the real adapters).
 
     The deadline is checked BEFORE every stage: an expiry between steps stops the run
     with a typed ``deadline_exceeded:<stage>`` and the remaining stages are NOT
@@ -300,17 +299,19 @@ def run_bounded_stages(stages: Sequence[Tuple[str, Callable[..., Any]]],
         return StageRunResult(False, "deadline_not_started", None, 0.0)
     skipped = []
     for stage in stages:
-        name, fn = stage[0], stage[1]
+        name, raw = stage[0], stage[1]
         optional = bool(stage[2]) if len(stage) > 2 else False
         if deadline.expired():
             return StageRunResult(False, f"deadline_exceeded:{name}", name,
                                   deadline.elapsed_ms(), tuple(skipped))
-        if not _is_deadline_aware(fn):
+        if not isinstance(raw, BoundedStage):
+            # FIX-2 R4': signature is NOT evidence -- unknown stages are never called
             if optional:
-                skipped.append(name)      # cannot prove bounded -> skip, do NOT call
+                skipped.append(name)      # unknown -> skip, do NOT call
                 continue
             return StageRunResult(False, f"unbounded_stage:{name}", name,
                                   deadline.elapsed_ms(), tuple(skipped))
+        fn = raw.fn
         try:
             returned = fn(deadline)
         except Exception as exc:
