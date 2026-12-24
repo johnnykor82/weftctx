@@ -307,6 +307,24 @@ DEFAULT_CONFIG = {
     "layout_memory_stats": "header",             # header | rebuild_snapshot | disabled
     "layout_goal_trail_with_timestamps": False,
     "layout_tail_state": False,                  # SPEC-WEFTCTX-05 B-7: tail-state layout (live state -> user-turn header, P1 state marked historical); default off = OLD layout (golden byte-identical); independent of C inline/shadow/prefetch
+
+    # Context preparation modes (SPEC-WEFTCTX-05 C5, ADR-C-05; gate note 1).
+    # RU: Режимы prepare→try_attach (inline|shadow|prefetch|off) для текста и
+    #   voice + независимые тумблеры. Все defaults безопасны: дефолт = прежнее
+    #   legacy-поведение (no hidden activation). B-флаг layout.tail_state
+    #   НЕЗАВИСИМ: C-off/inline rollback НЕ отменяет B. Голос: voice-фича
+    #   включается отдельным явным opt-in voice_enabled (по умолчанию false →
+    #   voice ведёт себя как legacy inline, mode_voice игнорируется). Ключи
+    #   пока читаются только конфигом: подключение к поведению prepare/attach —
+    #   задачи C6+ (здесь NO activation wiring).
+    "context_prepare_mode_text": "inline",         # режим prepare для explicit_text: inline (legacy) | shadow | prefetch | off; unknown → inline + warning (не crash)
+    "context_prepare_mode_voice": "off",           # режим prepare для voice; игнорируется, пока voice_enabled=false; explicit unknown → inline + warning (fail-safe, follow-up-2); ключ отсутствует → off
+    "context_prepare_voice_enabled": False,        # явный opt-in voice-политики, ОТДЕЛЬНЫЙ от mode_voice: false → voice = legacy inline; true+off → осознанное подавление optional-мемои (manual/mandatory/writes целы)
+    "context_prepare_mnemosyne_skip_voice": False, # независимый тумблер Mnemosyne auto-skip для voice — НЕ зависит от voice_enabled/WeftCtx modes
+    "context_prepare_partial_rrf": False,          # partial RRF fallback — выключен до собственного WeftCtx gold gate (AC-05-32b/c)
+    "context_prepare_heavy_speculative": False,    # heavy speculative — выключен до live gate (G3)
+    "context_prepare_attach_deadline_ms": 200,     # hard attach deadline, мс, допустимы только int [1,200] (incl lock/SQLite/render); невалидное (0/отриц./>200/NaN/bool) → 200 + warning
+    "context_prepare_cap": 1,                      # speculative global heavy cap: допустимы только 0|1; >1/невалидное → default + warning, скрытого расширения нет
     # Topic-aware rebuild (Ф4). Thresholds calibrated on real sessions, see weftctx/topic.py.
     "topic_aware_seed": True,
     "topic_window_messages": 3,
@@ -453,6 +471,14 @@ KEY_PATHS: Dict[str, str] = {
     "layout_memory_stats": "layout.memory_stats",
     "layout_goal_trail_with_timestamps": "layout.goal_trail_with_timestamps",
     "layout_tail_state": "layout.tail_state",
+    "context_prepare_mode_text": "context_prepare.mode_text",
+    "context_prepare_mode_voice": "context_prepare.mode_voice",
+    "context_prepare_voice_enabled": "context_prepare.voice_enabled",
+    "context_prepare_mnemosyne_skip_voice": "context_prepare.mnemosyne_skip_voice",
+    "context_prepare_partial_rrf": "context_prepare.partial_rrf",
+    "context_prepare_heavy_speculative": "context_prepare.heavy_speculative",
+    "context_prepare_attach_deadline_ms": "context_prepare.attach_deadline_ms",
+    "context_prepare_cap": "context_prepare.cap",
     "topic_aware_seed": "topic.aware_seed",
     "topic_window_messages": "topic.window_messages",
     "topic_similarity_threshold": "topic.similarity_threshold",
@@ -477,6 +503,11 @@ CHOICES: Dict[str, tuple] = {
     "agent_claude_code_read": ("shared", "isolated"),
     "agent_codex_read": ("shared", "isolated"),
     "capture_subagents": ("summary", "full"),
+    # SPEC-WEFTCTX-05 C5: режимы prepare. Unknown → warning, НЕ crash (gate note 1).
+    # mode_text: unknown → default inline (legacy). mode_voice: special-case в _apply
+    # (follow-up-2) — explicit unknown → inline (fail-safe), не default off.
+    "context_prepare_mode_text": ("inline", "shadow", "prefetch", "off"),
+    "context_prepare_mode_voice": ("inline", "shadow", "prefetch", "off"),
 }
 PATH_KEYS: Dict[str, str] = {path: key for key, path in KEY_PATHS.items()}
 # Flat names accepted in config.yaml for backward compatibility (removal: v0.7).
@@ -567,6 +598,17 @@ class PluginConfig:
                 default = DEFAULT_CONFIG[key]
                 if key == "active_window_tokens" and value is None:
                     value = 0
+                elif key == "context_prepare_mode_voice" and value not in CHOICES[key]:
+                    # C5 follow-up-2 (Astra preliminary review 24.12): EXPLICIT
+                    # invalid/unknown mode_voice falls back to legacy INLINE
+                    # (предпочтительный резолв — согласовано с C1 resolve_policy:
+                    # unknown mode → inline). НЕ default off: при voice_enabled=true
+                    # off — осознанное подавление optional-памяти, и молча подавлять
+                    # её из-за невалидного конфига — неверное направление fail-safe.
+                    # Ключ ОТСУТСТВУЕТ → default off сохраняется (тогда _apply для
+                    # этого ключа не вызывается вовсе). Значение не эхоится.
+                    _log.warning("Ignoring invalid explicit choice for %s (fallback: legacy inline)", key)
+                    value = "inline"
                 elif isinstance(default, bool):
                     if isinstance(value, str):
                         normalized = value.lower().strip()
@@ -610,6 +652,14 @@ class PluginConfig:
                     raise ValueError("invalid capabilities")
                 if key in CHOICES and value not in CHOICES[key]:
                     raise ValueError("invalid choice")
+                # SPEC-WEFTCTX-05 C5 hard bounds (gate note 3): невалидное →
+                # warning + default (deadline → 200; cap → 1), NO hidden
+                # expansion (cap>1 не принимается; >200 мс не принимается).
+                # NaN/bool/нестроковые-int отсекает тип-проверка int выше.
+                if key == "context_prepare_attach_deadline_ms" and not 1 <= value <= 200:
+                    raise ValueError("out of bounds")
+                if key == "context_prepare_cap" and value not in (0, 1):
+                    raise ValueError("out of bounds")
                 self._config[key] = value
             except (ValueError, TypeError, OverflowError):
                 # Never echo a value: configuration can contain API keys.
