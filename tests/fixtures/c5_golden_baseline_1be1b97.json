@@ -1,0 +1,1093 @@
+{
+ "baseline_commit": "1be1b979925dd140e16c4879841410ed6e50af0d",
+ "generated_by": "c5_golden_driver.py (one-off; see EVIDENCE.md)",
+ "scenario_source": "tests/unit/test_c5_config.py",
+ "runs": {
+  "tail_off": {
+   "tail_state": false,
+   "n_outputs": 53,
+   "n_reuse_engine": 25,
+   "rebuild_index": 52,
+   "mode_counts": {
+    "sawtooth_pass": 36,
+    "sawtooth_rebuild": 3,
+    "sawtooth_reuse": 14
+   },
+   "outputs": [
+    {
+     "canonical_sha256": "f3a2f9d25db9a8dc4a26958aca4bc44ea63d44b193ba7658c0f16b91e563a566",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 180
+     }
+    },
+    {
+     "canonical_sha256": "a98d4f73759a5da08f6575e90b2986e0d1e65d0bf53185743b2a287c77f3f97e",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 288
+     }
+    },
+    {
+     "canonical_sha256": "f96d85564dcb756aee65ffc034c2ca562c1b196b93a58236f40aa1e9a8526357",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 456
+     }
+    },
+    {
+     "canonical_sha256": "e14d744f2d8cd00698bd65c747ec78fdbe62da88b4329e4d5789fdc525afd9cb",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 564
+     }
+    },
+    {
+     "canonical_sha256": "6faeb234b41032fbcac0fff1d0fe570235d6555640d61fe0ebb45b8c58a9861f",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 732
+     }
+    },
+    {
+     "canonical_sha256": "41f725909c1ee6d142e056b733f07dbe471f9f58b50a28658a0f7989a30afd27",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 840
+     }
+    },
+    {
+     "canonical_sha256": "183804cfb7afc23be2c034f7cbbc34ed1d99650b7c4b5cb2d3141d22f6fdf32d",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 1008
+     }
+    },
+    {
+     "canonical_sha256": "cd4283733a0ec734f20fa7a01398ba96c9f0318d6417b0ab160a686646ad5d60",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 1116
+     }
+    },
+    {
+     "canonical_sha256": "2b9ebfe942a206d394462dd895ed49cf835ff628ed61d0ff90974ab9ad4412fb",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 1284
+     }
+    },
+    {
+     "canonical_sha256": "36f0652788fc6692a67bf8eda2a53a53251bf3476edc683dea3af3d8503b32bd",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 1392
+     }
+    },
+    {
+     "canonical_sha256": "528eddb20225f6ac480adccea07fd797bd75fc88e966c84cde37a329c6369a91",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 1560
+     }
+    },
+    {
+     "canonical_sha256": "aa553e0c30503b4ceede3626251b39540b4247bcde3a8471bbcb9cb9b81097ee",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 1668
+     }
+    },
+    {
+     "canonical_sha256": "5548b0a838b7cc46fca6fd741bca637ab9c957fcde98abb74712c7c200b15cd3",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 1836
+     }
+    },
+    {
+     "canonical_sha256": "399cf36d78a903823df0fc14b1207e2f8cf0be2f634b052575d5b4d3ef9b8522",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 1944
+     }
+    },
+    {
+     "canonical_sha256": "173139612f0567c1f03812b736db330af19d32b20630fe8812223acb4b837035",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 2112
+     }
+    },
+    {
+     "canonical_sha256": "83cf4b28c1cf7a7cb7c78e572b556a77a7c489355798a3b6994531d4a75fca18",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 2220
+     }
+    },
+    {
+     "canonical_sha256": "4bddb4f36fa1b51023a61d69ff80faca525b40d665fa3c1ec46685fd07c745af",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 2388
+     }
+    },
+    {
+     "canonical_sha256": "22dcbc5b5094eea303562a44c8966b2c80e7eb0aad53aaea25881079baaf0874",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 2496
+     }
+    },
+    {
+     "canonical_sha256": "8afa636634c3988fbfbcc567f38f6f4a979a39066e8034ceb234d02c0436e537",
+     "trace": {
+      "call_mode": "sawtooth_rebuild",
+      "reason": "watermark",
+      "cycle_id": 0,
+      "calls_in_cycle": 0,
+      "effective_tokens": 1336
+     }
+    },
+    {
+     "canonical_sha256": "59569ede0bc3068106a737b9c742f9c7acbca60a5e878a08e7dc7cc41c90fbce",
+     "trace": {
+      "call_mode": "sawtooth_reuse",
+      "reason": null,
+      "cycle_id": 0,
+      "calls_in_cycle": 1,
+      "effective_tokens": 1444
+     }
+    },
+    {
+     "canonical_sha256": "828c95dc500ba4d88e3d52a4ac4b7be51d4b01e3e5a67c86270b7a2407874c08",
+     "trace": {
+      "call_mode": "sawtooth_reuse",
+      "reason": null,
+      "cycle_id": 0,
+      "calls_in_cycle": 2,
+      "effective_tokens": 1576
+     }
+    },
+    {
+     "canonical_sha256": "c2f4a158e4a8fbc003f3d3565d5bcf0e33a9efec5af3b6036bffaf3ec08251a4",
+     "trace": {
+      "call_mode": "sawtooth_reuse",
+      "reason": null,
+      "cycle_id": 0,
+      "calls_in_cycle": 3,
+      "effective_tokens": 1717
+     }
+    },
+    {
+     "canonical_sha256": "d1d72c4fb8fe351df885b95e43442517b9655229c6e9004f8e8204408f0fafe6",
+     "trace": {
+      "call_mode": "sawtooth_reuse",
+      "reason": null,
+      "cycle_id": 0,
+      "calls_in_cycle": 4,
+      "effective_tokens": 1858
+     }
+    },
+    {
+     "canonical_sha256": "529bb0a608d83600b005dbb99c42a5a1634c4179ed327b161e7d7e65c31a2536",
+     "trace": {
+      "call_mode": "sawtooth_reuse",
+      "reason": null,
+      "cycle_id": 0,
+      "calls_in_cycle": 5,
+      "effective_tokens": 1999
+     }
+    },
+    {
+     "canonical_sha256": "429c23f3ece2d68a80b6b5e1a3c2cd39be9fbf7862bd5a48f624d8614ddd9300",
+     "trace": {
+      "call_mode": "sawtooth_reuse",
+      "reason": null,
+      "cycle_id": 0,
+      "calls_in_cycle": 6,
+      "effective_tokens": 2103
+     }
+    },
+    {
+     "canonical_sha256": "f3a2f9d25db9a8dc4a26958aca4bc44ea63d44b193ba7658c0f16b91e563a566",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 180
+     }
+    },
+    {
+     "canonical_sha256": "a98d4f73759a5da08f6575e90b2986e0d1e65d0bf53185743b2a287c77f3f97e",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 288
+     }
+    },
+    {
+     "canonical_sha256": "f96d85564dcb756aee65ffc034c2ca562c1b196b93a58236f40aa1e9a8526357",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 456
+     }
+    },
+    {
+     "canonical_sha256": "e14d744f2d8cd00698bd65c747ec78fdbe62da88b4329e4d5789fdc525afd9cb",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 564
+     }
+    },
+    {
+     "canonical_sha256": "6faeb234b41032fbcac0fff1d0fe570235d6555640d61fe0ebb45b8c58a9861f",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 732
+     }
+    },
+    {
+     "canonical_sha256": "41f725909c1ee6d142e056b733f07dbe471f9f58b50a28658a0f7989a30afd27",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 840
+     }
+    },
+    {
+     "canonical_sha256": "183804cfb7afc23be2c034f7cbbc34ed1d99650b7c4b5cb2d3141d22f6fdf32d",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 1008
+     }
+    },
+    {
+     "canonical_sha256": "cd4283733a0ec734f20fa7a01398ba96c9f0318d6417b0ab160a686646ad5d60",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 1116
+     }
+    },
+    {
+     "canonical_sha256": "2b9ebfe942a206d394462dd895ed49cf835ff628ed61d0ff90974ab9ad4412fb",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 1284
+     }
+    },
+    {
+     "canonical_sha256": "36f0652788fc6692a67bf8eda2a53a53251bf3476edc683dea3af3d8503b32bd",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 1392
+     }
+    },
+    {
+     "canonical_sha256": "528eddb20225f6ac480adccea07fd797bd75fc88e966c84cde37a329c6369a91",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 1560
+     }
+    },
+    {
+     "canonical_sha256": "aa553e0c30503b4ceede3626251b39540b4247bcde3a8471bbcb9cb9b81097ee",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 1668
+     }
+    },
+    {
+     "canonical_sha256": "5548b0a838b7cc46fca6fd741bca637ab9c957fcde98abb74712c7c200b15cd3",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 1836
+     }
+    },
+    {
+     "canonical_sha256": "399cf36d78a903823df0fc14b1207e2f8cf0be2f634b052575d5b4d3ef9b8522",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 1944
+     }
+    },
+    {
+     "canonical_sha256": "173139612f0567c1f03812b736db330af19d32b20630fe8812223acb4b837035",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 2112
+     }
+    },
+    {
+     "canonical_sha256": "83cf4b28c1cf7a7cb7c78e572b556a77a7c489355798a3b6994531d4a75fca18",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 2220
+     }
+    },
+    {
+     "canonical_sha256": "4bddb4f36fa1b51023a61d69ff80faca525b40d665fa3c1ec46685fd07c745af",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 2388
+     }
+    },
+    {
+     "canonical_sha256": "22dcbc5b5094eea303562a44c8966b2c80e7eb0aad53aaea25881079baaf0874",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 2496
+     }
+    },
+    {
+     "canonical_sha256": "7db2d3a9f6b1aa4bae7240a008fb582de6e829df8aeb356cabac44b26e779963",
+     "trace": {
+      "call_mode": "sawtooth_rebuild",
+      "reason": "watermark",
+      "cycle_id": 0,
+      "calls_in_cycle": 0,
+      "effective_tokens": 1336
+     }
+    },
+    {
+     "canonical_sha256": "f55ca7bf1acbc2bb240d568af85e372f5efd3a193fa3841f897e1750e1f6b5ea",
+     "trace": {
+      "call_mode": "sawtooth_reuse",
+      "reason": null,
+      "cycle_id": 0,
+      "calls_in_cycle": 1,
+      "effective_tokens": 1444
+     }
+    },
+    {
+     "canonical_sha256": "da01e3d8bf1eb6d9173c519f6920f10bc49476933eb1feabf8e60a67da5c8c0d",
+     "trace": {
+      "call_mode": "sawtooth_reuse",
+      "reason": null,
+      "cycle_id": 0,
+      "calls_in_cycle": 2,
+      "effective_tokens": 1578
+     }
+    },
+    {
+     "canonical_sha256": "ade2634067f36bfe29bcf99b0e8458e6baae6eeae5faf5b3d8b9f9bb62b57293",
+     "trace": {
+      "call_mode": "sawtooth_reuse",
+      "reason": null,
+      "cycle_id": 0,
+      "calls_in_cycle": 3,
+      "effective_tokens": 1719
+     }
+    },
+    {
+     "canonical_sha256": "f3c1112c4c50dc45b5590607fd3cb160d14576cb8827f4e3c5a1e96525899181",
+     "trace": {
+      "call_mode": "sawtooth_reuse",
+      "reason": null,
+      "cycle_id": 0,
+      "calls_in_cycle": 4,
+      "effective_tokens": 1860
+     }
+    },
+    {
+     "canonical_sha256": "dbe0e846e2bf93cc8f3dcb213f2785c95ee08ba4cba2990e1775a15042943607",
+     "trace": {
+      "call_mode": "sawtooth_reuse",
+      "reason": null,
+      "cycle_id": 0,
+      "calls_in_cycle": 5,
+      "effective_tokens": 2001
+     }
+    },
+    {
+     "canonical_sha256": "a0f387e5ec0fbe6f02f32c3bef497673911d33ee52228f96435682838e8c87f4",
+     "trace": {
+      "call_mode": "sawtooth_reuse",
+      "reason": null,
+      "cycle_id": 0,
+      "calls_in_cycle": 6,
+      "effective_tokens": 2142
+     }
+    },
+    {
+     "canonical_sha256": "09eb020a8bb128cb0d0adff8d7db5a1d3140179202c68559dc6cb339209a2d51",
+     "trace": {
+      "call_mode": "sawtooth_reuse",
+      "reason": null,
+      "cycle_id": 0,
+      "calls_in_cycle": 7,
+      "effective_tokens": 2283
+     }
+    },
+    {
+     "canonical_sha256": "0d076bf0e707e3279ff6637b956e2ff6c03b650602dadd762b514087a0bf64e4",
+     "trace": {
+      "call_mode": "sawtooth_reuse",
+      "reason": null,
+      "cycle_id": 0,
+      "calls_in_cycle": 8,
+      "effective_tokens": 2424
+     }
+    },
+    {
+     "canonical_sha256": "40400d0379b986e2a0de4183a4d8d667f554f0115afdf392b392c4020b0093b9",
+     "trace": {
+      "call_mode": "sawtooth_rebuild",
+      "reason": "watermark",
+      "cycle_id": 1,
+      "calls_in_cycle": 0,
+      "effective_tokens": 1753
+     }
+    }
+   ]
+  },
+  "tail_on": {
+   "tail_state": true,
+   "n_outputs": 53,
+   "n_reuse_engine": 25,
+   "rebuild_index": 52,
+   "mode_counts": {
+    "sawtooth_pass": 36,
+    "sawtooth_rebuild": 3,
+    "sawtooth_reuse": 14
+   },
+   "outputs": [
+    {
+     "canonical_sha256": "f3a2f9d25db9a8dc4a26958aca4bc44ea63d44b193ba7658c0f16b91e563a566",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 180
+     }
+    },
+    {
+     "canonical_sha256": "a98d4f73759a5da08f6575e90b2986e0d1e65d0bf53185743b2a287c77f3f97e",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 288
+     }
+    },
+    {
+     "canonical_sha256": "f96d85564dcb756aee65ffc034c2ca562c1b196b93a58236f40aa1e9a8526357",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 456
+     }
+    },
+    {
+     "canonical_sha256": "e14d744f2d8cd00698bd65c747ec78fdbe62da88b4329e4d5789fdc525afd9cb",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 564
+     }
+    },
+    {
+     "canonical_sha256": "6faeb234b41032fbcac0fff1d0fe570235d6555640d61fe0ebb45b8c58a9861f",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 732
+     }
+    },
+    {
+     "canonical_sha256": "41f725909c1ee6d142e056b733f07dbe471f9f58b50a28658a0f7989a30afd27",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 840
+     }
+    },
+    {
+     "canonical_sha256": "183804cfb7afc23be2c034f7cbbc34ed1d99650b7c4b5cb2d3141d22f6fdf32d",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 1008
+     }
+    },
+    {
+     "canonical_sha256": "cd4283733a0ec734f20fa7a01398ba96c9f0318d6417b0ab160a686646ad5d60",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 1116
+     }
+    },
+    {
+     "canonical_sha256": "2b9ebfe942a206d394462dd895ed49cf835ff628ed61d0ff90974ab9ad4412fb",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 1284
+     }
+    },
+    {
+     "canonical_sha256": "36f0652788fc6692a67bf8eda2a53a53251bf3476edc683dea3af3d8503b32bd",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 1392
+     }
+    },
+    {
+     "canonical_sha256": "528eddb20225f6ac480adccea07fd797bd75fc88e966c84cde37a329c6369a91",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 1560
+     }
+    },
+    {
+     "canonical_sha256": "aa553e0c30503b4ceede3626251b39540b4247bcde3a8471bbcb9cb9b81097ee",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 1668
+     }
+    },
+    {
+     "canonical_sha256": "5548b0a838b7cc46fca6fd741bca637ab9c957fcde98abb74712c7c200b15cd3",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 1836
+     }
+    },
+    {
+     "canonical_sha256": "399cf36d78a903823df0fc14b1207e2f8cf0be2f634b052575d5b4d3ef9b8522",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 1944
+     }
+    },
+    {
+     "canonical_sha256": "173139612f0567c1f03812b736db330af19d32b20630fe8812223acb4b837035",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 2112
+     }
+    },
+    {
+     "canonical_sha256": "83cf4b28c1cf7a7cb7c78e572b556a77a7c489355798a3b6994531d4a75fca18",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 2220
+     }
+    },
+    {
+     "canonical_sha256": "4bddb4f36fa1b51023a61d69ff80faca525b40d665fa3c1ec46685fd07c745af",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 2388
+     }
+    },
+    {
+     "canonical_sha256": "22dcbc5b5094eea303562a44c8966b2c80e7eb0aad53aaea25881079baaf0874",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 2496
+     }
+    },
+    {
+     "canonical_sha256": "49b77a06ea6f14bc1bef40db4d4ca76e72046715a52c0ca719cef1fc2fdd1443",
+     "trace": {
+      "call_mode": "sawtooth_rebuild",
+      "reason": "watermark",
+      "cycle_id": 0,
+      "calls_in_cycle": 0,
+      "effective_tokens": 1371
+     }
+    },
+    {
+     "canonical_sha256": "aa1ec34f31a542a6f19b54aa6503fa4a305f303e55f4d51c1905ac61d530aac9",
+     "trace": {
+      "call_mode": "sawtooth_reuse",
+      "reason": null,
+      "cycle_id": 0,
+      "calls_in_cycle": 1,
+      "effective_tokens": 1479
+     }
+    },
+    {
+     "canonical_sha256": "885a43e3f41d9fb377dcc7a49d0aa99462faedf823524e0d6de446ccc8dfce1c",
+     "trace": {
+      "call_mode": "sawtooth_reuse",
+      "reason": null,
+      "cycle_id": 0,
+      "calls_in_cycle": 2,
+      "effective_tokens": 1637
+     }
+    },
+    {
+     "canonical_sha256": "729f1940b150a2d6459ca460ba535b6032e92e325a4db814414f806c8e0377a8",
+     "trace": {
+      "call_mode": "sawtooth_reuse",
+      "reason": null,
+      "cycle_id": 0,
+      "calls_in_cycle": 3,
+      "effective_tokens": 1778
+     }
+    },
+    {
+     "canonical_sha256": "58a6d8c81fe8abb878bf39bf5dc904f81996185405f114d5d7a56de534b66335",
+     "trace": {
+      "call_mode": "sawtooth_reuse",
+      "reason": null,
+      "cycle_id": 0,
+      "calls_in_cycle": 4,
+      "effective_tokens": 1919
+     }
+    },
+    {
+     "canonical_sha256": "1079d509c1a019b29f166eb7f77d1550e7a58e0527f5f4460b12ae4730974e18",
+     "trace": {
+      "call_mode": "sawtooth_reuse",
+      "reason": null,
+      "cycle_id": 0,
+      "calls_in_cycle": 5,
+      "effective_tokens": 2060
+     }
+    },
+    {
+     "canonical_sha256": "e183b33ea527dbb080f867f5f3c47694f9d78015dcb6aa65dd76d85be2cf369a",
+     "trace": {
+      "call_mode": "sawtooth_reuse",
+      "reason": null,
+      "cycle_id": 0,
+      "calls_in_cycle": 6,
+      "effective_tokens": 2218
+     }
+    },
+    {
+     "canonical_sha256": "f3a2f9d25db9a8dc4a26958aca4bc44ea63d44b193ba7658c0f16b91e563a566",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 180
+     }
+    },
+    {
+     "canonical_sha256": "a98d4f73759a5da08f6575e90b2986e0d1e65d0bf53185743b2a287c77f3f97e",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 288
+     }
+    },
+    {
+     "canonical_sha256": "f96d85564dcb756aee65ffc034c2ca562c1b196b93a58236f40aa1e9a8526357",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 456
+     }
+    },
+    {
+     "canonical_sha256": "e14d744f2d8cd00698bd65c747ec78fdbe62da88b4329e4d5789fdc525afd9cb",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 564
+     }
+    },
+    {
+     "canonical_sha256": "6faeb234b41032fbcac0fff1d0fe570235d6555640d61fe0ebb45b8c58a9861f",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 732
+     }
+    },
+    {
+     "canonical_sha256": "41f725909c1ee6d142e056b733f07dbe471f9f58b50a28658a0f7989a30afd27",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 840
+     }
+    },
+    {
+     "canonical_sha256": "183804cfb7afc23be2c034f7cbbc34ed1d99650b7c4b5cb2d3141d22f6fdf32d",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 1008
+     }
+    },
+    {
+     "canonical_sha256": "cd4283733a0ec734f20fa7a01398ba96c9f0318d6417b0ab160a686646ad5d60",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 1116
+     }
+    },
+    {
+     "canonical_sha256": "2b9ebfe942a206d394462dd895ed49cf835ff628ed61d0ff90974ab9ad4412fb",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 1284
+     }
+    },
+    {
+     "canonical_sha256": "36f0652788fc6692a67bf8eda2a53a53251bf3476edc683dea3af3d8503b32bd",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 1392
+     }
+    },
+    {
+     "canonical_sha256": "528eddb20225f6ac480adccea07fd797bd75fc88e966c84cde37a329c6369a91",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 1560
+     }
+    },
+    {
+     "canonical_sha256": "aa553e0c30503b4ceede3626251b39540b4247bcde3a8471bbcb9cb9b81097ee",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 1668
+     }
+    },
+    {
+     "canonical_sha256": "5548b0a838b7cc46fca6fd741bca637ab9c957fcde98abb74712c7c200b15cd3",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 1836
+     }
+    },
+    {
+     "canonical_sha256": "399cf36d78a903823df0fc14b1207e2f8cf0be2f634b052575d5b4d3ef9b8522",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 1944
+     }
+    },
+    {
+     "canonical_sha256": "173139612f0567c1f03812b736db330af19d32b20630fe8812223acb4b837035",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 2112
+     }
+    },
+    {
+     "canonical_sha256": "83cf4b28c1cf7a7cb7c78e572b556a77a7c489355798a3b6994531d4a75fca18",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 2220
+     }
+    },
+    {
+     "canonical_sha256": "4bddb4f36fa1b51023a61d69ff80faca525b40d665fa3c1ec46685fd07c745af",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 2388
+     }
+    },
+    {
+     "canonical_sha256": "22dcbc5b5094eea303562a44c8966b2c80e7eb0aad53aaea25881079baaf0874",
+     "trace": {
+      "call_mode": "sawtooth_pass",
+      "reason": null,
+      "cycle_id": null,
+      "calls_in_cycle": null,
+      "effective_tokens": 2496
+     }
+    },
+    {
+     "canonical_sha256": "3a765df1dc235e874e01c5fc5e488e381a2bf88cc51001892946eae3f5a617b4",
+     "trace": {
+      "call_mode": "sawtooth_rebuild",
+      "reason": "watermark",
+      "cycle_id": 0,
+      "calls_in_cycle": 0,
+      "effective_tokens": 1371
+     }
+    },
+    {
+     "canonical_sha256": "b13116c295a433e7da7c18cac1646572a78f4eb1048f814db02bce2bc18f2161",
+     "trace": {
+      "call_mode": "sawtooth_reuse",
+      "reason": null,
+      "cycle_id": 0,
+      "calls_in_cycle": 1,
+      "effective_tokens": 1479
+     }
+    },
+    {
+     "canonical_sha256": "5cf396afc116dacc86a1bf1d0e239b9fcb2a421d58f595dbac5b280528cd0fcc",
+     "trace": {
+      "call_mode": "sawtooth_reuse",
+      "reason": null,
+      "cycle_id": 0,
+      "calls_in_cycle": 2,
+      "effective_tokens": 1639
+     }
+    },
+    {
+     "canonical_sha256": "2f5995a4886b4e7fb9bb0bdfe8acf85ab691e54d908acc95934f876e5bc74c97",
+     "trace": {
+      "call_mode": "sawtooth_reuse",
+      "reason": null,
+      "cycle_id": 0,
+      "calls_in_cycle": 3,
+      "effective_tokens": 1780
+     }
+    },
+    {
+     "canonical_sha256": "8001d1aee6000db46d816870c8421c79b9ffe430a483b7b946ef08f983d17140",
+     "trace": {
+      "call_mode": "sawtooth_reuse",
+      "reason": null,
+      "cycle_id": 0,
+      "calls_in_cycle": 4,
+      "effective_tokens": 1921
+     }
+    },
+    {
+     "canonical_sha256": "237c362279ce9f6aeb6eee636973f241cd21986580be670b5d3debb74b956635",
+     "trace": {
+      "call_mode": "sawtooth_reuse",
+      "reason": null,
+      "cycle_id": 0,
+      "calls_in_cycle": 5,
+      "effective_tokens": 2062
+     }
+    },
+    {
+     "canonical_sha256": "0dc2804bb7ce6abae805ce15bc3fd160e0d4fc47959c702a558e580841b46692",
+     "trace": {
+      "call_mode": "sawtooth_reuse",
+      "reason": null,
+      "cycle_id": 0,
+      "calls_in_cycle": 6,
+      "effective_tokens": 2203
+     }
+    },
+    {
+     "canonical_sha256": "f4c630de67f543ab5688b9f485b32711964ac19dd8ffe63f6536634237156675",
+     "trace": {
+      "call_mode": "sawtooth_reuse",
+      "reason": null,
+      "cycle_id": 0,
+      "calls_in_cycle": 7,
+      "effective_tokens": 2344
+     }
+    },
+    {
+     "canonical_sha256": "8c04e89c1513393644a84b01d90f862e8c786738add2a1c50e5fda8c76b57e27",
+     "trace": {
+      "call_mode": "sawtooth_reuse",
+      "reason": null,
+      "cycle_id": 0,
+      "calls_in_cycle": 8,
+      "effective_tokens": 2485
+     }
+    },
+    {
+     "canonical_sha256": "ede63cfe658fe309a5e0be9e83c717ceaaa36e94628591d7523ac89708898e6e",
+     "trace": {
+      "call_mode": "sawtooth_rebuild",
+      "reason": "watermark",
+      "cycle_id": 1,
+      "calls_in_cycle": 0,
+      "effective_tokens": 1788
+     }
+    }
+   ]
+  }
+ }
+}

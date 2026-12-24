@@ -95,6 +95,27 @@ memory_tool_names:
 
 [`config.yaml.example`](../config.yaml.example) lists every setting in grouped form with a plain-Russian explanation, the default value and the old flat name. Copy it to `config.yaml` and keep only the lines you change. The file is generated from `config.py` and `config_docs.py` (`python scripts/gen_config_example.py`; `--check` fails when it is stale) and a unit test keeps it in sync, so edit the texts in `config_docs.py`, not the example.
 
+## Context preparation modes (`context_prepare`, SPEC-WEFTCTX-05 C5)
+
+Mode keys for the prepare→attach memory pipeline (REQ-05-28/31, ADR-C-05). All defaults are safe: they reproduce the previous legacy behaviour with **no hidden activation** — the shipped configuration is golden byte-identical to the pre-C baseline. The keys are configuration-only for now; wiring into `prepare`/`try_attach` behaviour arrives with C6+ and changes no default.
+
+| YAML key | Type | Default | Validation |
+|---|---|---|---|
+| `context_prepare.mode_text` | str | `inline` | enum `inline\|shadow\|prefetch\|off`; unknown → `inline` + warning (no crash) |
+| `context_prepare.mode_voice` | str | `off` | enum `inline\|shadow\|prefetch\|off`; explicit unknown/invalid → `inline` + warning (legacy fail-safe — a bad config must not silently suppress optional memory); key absent → `off`; **ignored until `voice_enabled=true`** |
+| `context_prepare.voice_enabled` | bool | `false` | explicit voice-policy opt-in, separate from the algorithm mode; maps to `PolicyConfig.voice_enabled` (C1 contract) |
+| `context_prepare.mnemosyne_skip_voice` | bool | `false` | independent Mnemosyne auto-skip toggler; independent of `voice_enabled` and of the WeftCtx modes |
+| `context_prepare.partial_rrf` | bool | `false` | partial RRF fallback stays off until its own WeftCtx gold gate |
+| `context_prepare.heavy_speculative` | bool | `false` | heavy speculative work stays disabled until the live gate (G3) |
+| `context_prepare.attach_deadline_ms` | int | `200` | valid range `[1, 200]` only; 0 / negative / >200 / NaN / bool / non-int → fallback `200` + warning (no hidden expansion, no bool→int coercion) |
+| `context_prepare.cap` | int | `1` | valid set `{0, 1}` only; >1 or invalid → fallback default + warning — `cap: 5` never yields cap-5 behaviour |
+
+Voice semantics (gate note 1): with `voice_enabled=false` (default) voice behaves as legacy inline and `mode_voice` is ignored. With `voice_enabled=true` and `mode_voice=off`, only the optional WeftCtx auto/background retrieval is disabled — mandatory history/safety, manual search, writes/archival and unrelated providers stay intact; this is a deliberate optional-memory suppression, not a silent default and not golden-equal to inline retrieval. Rollback is `mode_voice=inline` or `voice_enabled=false`.
+
+Independence and rollback: `layout.tail_state` (phase B) is independent of all C modes — a C-off/inline rollback does **not** undo B, and toggling C modes does not change the B flag. The rollback tumblers (Mnemosyne skip / WeftCtx voice / WeftCtx text / B) are independent. The static memory-access hint prefix changes once, at activation — not per turn.
+
+Migration/read: configs written before C5 carry no `context_prepare.*` keys and resolve to the defaults above (= legacy inline behaviour); old configs, unknown values and old hosts all fall back to the safe legacy path. Values are read from the usual `PLUGIN_DIR/config.yaml` → `~/.weftctx/config.yaml` chain with the standard `WEFTCTX_<KEY>` / `HERMES_CTX_<KEY>` environment overrides; enum/int/bool validation happens at load time (invalid → warning + default, never a crash).
+
 ## Hermes Main Config
 
 In `~/.hermes/config.yaml`, activate the plugin:
