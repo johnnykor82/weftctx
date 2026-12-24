@@ -46,9 +46,19 @@ C3c-2: races / atomicity / lost-signal fail-closed across the whole C3 chain
 blocks voice, duplicate/stale admits never grant a second permit, queued+
 active foreground atomicity, lost signals deny fail-closed (C3a+C3b
 invariants hold on BOTH the voice and text paths).
+
+C3-R2a: durable coordinator contract — the scope is unforgeable/immutable,
+ONE exact canonical machine namespace per authority (machine-wide singleton),
+explicit durable bootstrap vs lost/replaced namespace (anchor outside the
+namespace, never automatic re-init), host identity continuity fail-closed,
+and safe regular-file I/O (symlinked lock/temp/state/permit never followed
+or chmod'ed through). Offline synthetic only; the actual authoritative host
+configuration is the C10 wiring (safe disabled seam, no end-to-end claim).
 """
 import os
+import pathlib
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -73,16 +83,27 @@ EVIDENCE = "provider-task=synthetic;status=finished"
 class MockRootAuthority(ScopeAuthority):
     """Test-injected MOCK of the host's registered-root trust (C3a-2).
 
-    Accepts canonical paths inside the given registered roots. This is the
+    Accepts canonical paths inside the given registered root and exposes the
+    C3-R2a typed host configuration: ``registered_root()`` (the root itself)
+    and ``host_identity()`` (``self.identity``, default ``mock-host`` — a
+    distinct identity string per instance where a test needs it). This is the
     injected mock authority the card allows for a pure strict primitive —
-    it is NOT a claim of real provider/host proof.
+    it is NOT a claim of real provider/host proof; the actual authoritative
+    host configuration is the C10 wiring.
     """
 
-    def __init__(self, roots):
-        self.roots = [os.path.realpath(r) for r in roots]
+    def __init__(self, root, identity="mock-host"):
+        self.root = os.path.realpath(root)
+        self.identity = identity
 
     def verify(self, path):
-        return any(path == r or path.startswith(r + os.sep) for r in self.roots)
+        return path == self.root or path.startswith(self.root + os.sep)
+
+    def registered_root(self):
+        return self.root
+
+    def host_identity(self):
+        return self.identity
 
 
 class MockReadinessAuthority(ReadinessAuthority):
@@ -121,9 +142,15 @@ class MockCompletionVerifier(CompletionVerifier):
         return self.ok
 
 
-def _scope(tmp_path, name="ns"):
-    """One explicit registered scope over <tmp_path>/<name> (test dirs are explicit)."""
-    return registered_scope(str(tmp_path / name), MockRootAuthority([str(tmp_path)]))
+def _scope(tmp_path):
+    """One explicit registered scope: the ONE canonical machine namespace
+    <tmp_path>/heavy-coordinator (C3-R2a singleton — test dirs are explicit)."""
+    return registered_scope(str(tmp_path / "heavy-coordinator"),
+                            MockRootAuthority(str(tmp_path)))
+
+
+def _anchor_path(tmp_path):
+    return str(tmp_path / "heavy-coordinator.anchor")
 
 
 @pytest.fixture()
@@ -148,6 +175,10 @@ class _Roots(ScopeAuthority):
     def __init__(self, root): self.root = os.path.realpath(root)
     def verify(self, path):
         return path == self.root or path.startswith(self.root + os.sep)
+    def registered_root(self): return self.root
+    def host_identity(self): return "mock-host"   # same identity as the parent
+                                                 # MockRootAuthority (identity
+                                                 # continuity across processes)
 class _Ready(ReadinessAuthority):
     def readiness(self): return HostReadiness.READY
 class _Verifier(CompletionVerifier):
@@ -223,7 +254,7 @@ def test_eight_threads_share_one_slot(coord):
 
 
 def test_cap_one_across_processes_profiles_and_databases(tmp_path):
-    state_dir = str(tmp_path / "ns")
+    state_dir = str(tmp_path / "heavy-coordinator")
     children = [
         _spawn(CHILD_RACE, state_dir, "text", "prof-a", str(tmp_path / "db-a" / "plugin.db")),
         _spawn(CHILD_RACE, state_dir, "text", "prof-b", str(tmp_path / "db-b" / "plugin.db")),
@@ -260,7 +291,7 @@ def test_cap_one_across_processes_profiles_and_databases(tmp_path):
 
         # The completed job left no permit record behind.
         after = HeavyCoordinator(
-            registered_scope(state_dir, MockRootAuthority([str(tmp_path)]))).snapshot()
+            registered_scope(state_dir, MockRootAuthority(str(tmp_path)))).snapshot()
         assert after["permits"] == {}
     finally:
         for child in children:
@@ -337,7 +368,7 @@ def test_missing_or_self_attested_scope_disables_heavy(tmp_path):
 def test_scope_registration_requires_verified_registered_root(tmp_path):
     # An authority that does NOT cover the path (mismatched scope) -> deny,
     # and the namespace directory is NOT created (fail-closed, no mkdir).
-    outside = MockRootAuthority([str(tmp_path / "other-root")])
+    outside = MockRootAuthority(str(tmp_path / "other-root"))
     with pytest.raises(CoordinatorError) as excinfo:
         registered_scope(str(tmp_path / "ns"), outside)
     assert excinfo.value.reason == REASON_DISABLED
@@ -361,7 +392,7 @@ def test_scope_authority_must_be_typed_not_duck_typed(tmp_path):
 
 
 def test_scope_path_must_be_canonical_no_symlinks(tmp_path):
-    auth = MockRootAuthority([str(tmp_path)])
+    auth = MockRootAuthority(str(tmp_path))
     real = tmp_path / "real"
     real.mkdir()
     link = tmp_path / "link"
@@ -372,10 +403,17 @@ def test_scope_path_must_be_canonical_no_symlinks(tmp_path):
     with pytest.raises(CoordinatorError):
         registered_scope(str(link / "ns"), auth)
     assert not (real / "ns").exists()
-    # The canonical real path itself registers fine (test dirs are explicit).
-    scope = registered_scope(str(real / "ns"), auth)
+    # C3-R2a: even a canonical path registers ONLY as THE ONE canonical
+    # machine namespace <registered_root>/heavy-coordinator — a namespace
+    # anywhere else under the same authority is an alternative namespace
+    # and is refused (machine-wide singleton).
+    with pytest.raises(CoordinatorError) as excinfo:
+        registered_scope(str(real / "ns"), auth)
+    assert excinfo.value.reason == REASON_DISABLED
+    assert not (real / "ns").exists()
+    scope = registered_scope(str(tmp_path / "heavy-coordinator"), auth)
     assert isinstance(scope, CoordinatorScope)
-    assert scope.state_dir == str(real / "ns")
+    assert scope.state_dir == str(tmp_path / "heavy-coordinator")
 
 
 # ------------------------------------------------- (4) lock errors fail closed
@@ -446,7 +484,7 @@ def test_corrupt_state_denies_heavy_and_raises_for_signals(tmp_path):
 
 
 def test_crash_quarantines_the_permit_and_denies_new_heavy(tmp_path):
-    state_dir = str(tmp_path / "ns")
+    state_dir = str(tmp_path / "heavy-coordinator")
     child = _spawn(CHILD_CRASH, state_dir, "text", "prof-crash", "/stand/crash.db")
     try:
         job_id = child.stdout.readline().strip()   # type: ignore[union-attr]
@@ -456,7 +494,7 @@ def test_crash_quarantines_the_permit_and_denies_new_heavy(tmp_path):
         assert child.returncode == -signal.SIGKILL
 
         coord = HeavyCoordinator(
-            registered_scope(state_dir, MockRootAuthority([str(tmp_path)])),
+            registered_scope(state_dir, MockRootAuthority(str(tmp_path))),
             readiness=MockReadinessAuthority(), verifier=MockCompletionVerifier())
         # The OS dropped the dead holder's flock — but flock free is NOT proof
         # of the remote task ending: the permit is quarantined and new heavy
@@ -668,10 +706,10 @@ def test_strict_cap_zero_disables(tmp_path):
 
 
 def test_cap_zero_and_missing_fcntl_disable_heavy_fail_closed(coord, tmp_path, monkeypatch):
-    zero = HeavyCoordinator(_scope(tmp_path, "zero"), cap=0)
+    zero = HeavyCoordinator(_scope(tmp_path), cap=0)
     denied = zero.admit("text", profile_id="prof-1")
     assert not denied.allowed and denied.reason == REASON_DISABLED
-    broken = HeavyCoordinator(_scope(tmp_path, "broken"), cap="not-a-number")
+    broken = HeavyCoordinator(_scope(tmp_path), cap="not-a-number")
     assert broken.cap == 0
     monkeypatch.setattr(CM, "fcntl", None)
     denied2 = broken.admit("text", profile_id="prof-1")
@@ -713,7 +751,7 @@ def test_lost_state_with_live_holder_never_grants_a_second(tmp_path):
     assert not d2.allowed and d2.reason == REASON_STATE_ERROR   # never a silent allow
     # Re-registration must not erase the loss (registered init != lost state):
     with pytest.raises(CoordinatorError) as excinfo:
-        registered_scope(scope.state_dir, MockRootAuthority([str(tmp_path)]))
+        registered_scope(scope.state_dir, MockRootAuthority(str(tmp_path)))
     assert excinfo.value.reason == REASON_STATE_ERROR
     assert not os.path.exists(os.path.join(scope.state_dir, "state.json"))
 
@@ -765,13 +803,19 @@ def test_first_init_only_via_explicit_registered_authorization(tmp_path):
     ghost = HeavyCoordinator(str(tmp_path / "never"))
     assert not ghost.admit("text", profile_id="prof-1").allowed
     assert not os.path.exists(tmp_path / "never")
-    # registered_scope first-init writes the durable initial state:
-    scope = registered_scope(str(tmp_path / "fresh"), MockRootAuthority([str(tmp_path)]))
+    # registered_scope first-init writes the durable initial state (the ONE
+    # canonical machine namespace, C3-R2a):
+    scope = registered_scope(str(tmp_path / "heavy-coordinator"),
+                             MockRootAuthority(str(tmp_path)))
     assert os.path.isfile(os.path.join(scope.state_dir, "state.json"))
     snap = HeavyCoordinator(scope).snapshot()
     assert snap["version"] == CM.STATE_VERSION and snap["permits"] == {}
+    assert snap["host_identity"] == "mock-host"       # identity recorded (C3-R2a)
+    # The bootstrap anchor exists OUTSIDE the namespace (survives a lost one):
+    assert os.path.isfile(_anchor_path(tmp_path))
     # Re-registration over a healthy namespace is idempotent (same scope):
-    again = registered_scope(str(tmp_path / "fresh"), MockRootAuthority([str(tmp_path)]))
+    again = registered_scope(str(tmp_path / "heavy-coordinator"),
+                             MockRootAuthority(str(tmp_path)))
     assert again.state_dir == scope.state_dir
     assert HeavyCoordinator(scope).snapshot()["permits"] == {}
 
@@ -935,7 +979,7 @@ def test_recovery_needs_proven_gone_holder_and_verified_end(tmp_path):
     # Holder proven gone (flock free after the holder dies) + verifier-accepted
     # remote end -> release (recovery path b). Unknown end -> quarantine holds
     # until authoritative completion; elapsed time never releases (no TTL).
-    state_dir = str(tmp_path / "ns")
+    state_dir = str(tmp_path / "heavy-coordinator")
     child = _spawn(CHILD_CRASH, state_dir, "text", "prof-crash", "/stand/crash.db")
     try:
         job_id = child.stdout.readline().strip()   # type: ignore[union-attr]
@@ -943,7 +987,7 @@ def test_recovery_needs_proven_gone_holder_and_verified_end(tmp_path):
         os.kill(child.pid, signal.SIGKILL)         # kill the TEST child only
         child.wait(timeout=10)
         coord = HeavyCoordinator(
-            registered_scope(state_dir, MockRootAuthority([str(tmp_path)])),
+            registered_scope(state_dir, MockRootAuthority(str(tmp_path))),
             readiness=MockReadinessAuthority(),
             verifier=MockCompletionVerifier(ok=False))
         denied = coord.admit("text", profile_id="prof-new")
@@ -1114,7 +1158,7 @@ def test_voice_path_inherits_all_strict_gates(tmp_path):
     auth = MockReadinessAuthority()
     c = HeavyCoordinator(_scope(tmp_path), readiness=auth,
                          verifier=MockCompletionVerifier())
-    bare = HeavyCoordinator(_scope(tmp_path, "bare"))
+    bare = HeavyCoordinator(_scope(tmp_path))
     assert bare.admit("voice", profile_id="p").reason == REASON_DISABLED
     c.signal_foreground("op-1", "queued")
     assert c.admit("voice", profile_id="p").reason == REASON_FOREGROUND
@@ -1133,3 +1177,227 @@ def test_voice_path_inherits_all_strict_gates(tmp_path):
     auth.signal = HostReadiness.READY
     assert c.complete("vjob", HeavyOutcome.COMPLETED, EVIDENCE)
     assert c.admit("voice", profile_id="p2").allowed
+
+# --------- C3-R2a: durable coordinator contract (REQ-05-22/23/56) — closing
+# --------- the open C3a independent-review findings: the scope is
+# --------- unforgeable/immutable (no self-attested construction), ONE exact
+# --------- canonical machine namespace per authority (machine-wide singleton,
+# --------- no inadvertent alternative namespace), EXPLICIT durable bootstrap
+# --------- vs lost/replaced namespace (anchor outside the namespace, never
+# --------- automatic re-init), host identity continuity + fail-closed when
+# --------- identity/state is uncertain, and safe regular-file I/O (symlinked
+# --------- lock/temp/state/permit never followed or chmod'ed through).
+# --------- Offline synthetic only; the actual authoritative host configuration
+# --------- is the C10 wiring (safe disabled seam here, no end-to-end claim).
+
+
+def test_direct_scope_construction_is_refused(tmp_path):
+    # Reproduced regression (CASE direct_unverified_scope): a hand-built
+    # CoordinatorScope(path, None) was accepted by HeavyCoordinator. The
+    # scope is now unforgeable: the direct constructor refuses, and nothing
+    # is created by the attempt.
+    with pytest.raises(CoordinatorError) as excinfo:
+        CoordinatorScope(str(tmp_path / "forged"), None)
+    assert excinfo.value.reason == REASON_DISABLED
+    with pytest.raises(CoordinatorError):
+        CoordinatorScope(str(tmp_path / "forged"), MockRootAuthority(str(tmp_path)))
+    assert not os.path.exists(tmp_path / "forged")
+
+
+def test_registered_scope_is_immutable(tmp_path):
+    # The registered scope is not mutable: reassigning/deleting its verified
+    # fields fails — a scope cannot be turned into another namespace in place.
+    scope = _scope(tmp_path)
+    with pytest.raises(AttributeError):
+        scope.state_dir = str(tmp_path / "elsewhere")
+    with pytest.raises(AttributeError):
+        scope.authority = None
+    with pytest.raises(AttributeError):
+        del scope.state_dir
+    assert scope.state_dir == str(tmp_path / "heavy-coordinator")
+
+
+def test_alternative_namespace_under_same_authority_is_refused(tmp_path):
+    # Reproduced regression (CASE same_authority_two_namespaces): two
+    # namespaces under ONE authority each got a coordinator and BOTH
+    # admitted. Machine-wide singleton now: the ONE canonical machine
+    # namespace is the only registrable one — an alternative path is refused
+    # and never bootstrapped.
+    auth = MockRootAuthority(str(tmp_path))
+    first = registered_scope(str(tmp_path / "heavy-coordinator"), auth)
+    c1 = HeavyCoordinator(first, readiness=MockReadinessAuthority(),
+                          verifier=MockCompletionVerifier())
+    d1 = c1.admit("text", job_id="first")
+    assert d1.allowed
+    with pytest.raises(CoordinatorError) as excinfo:
+        registered_scope(str(tmp_path / "two"), auth)
+    assert excinfo.value.reason == REASON_DISABLED
+    assert not os.path.exists(tmp_path / "two")       # no alternative bootstrap
+    assert c1.complete("first", HeavyOutcome.COMPLETED, EVIDENCE)
+
+
+def test_lost_namespace_never_reinits_while_old_holder_live(tmp_path):
+    # Reproduced regression (CASE lost_namespace_reinit_live_old): the
+    # namespace directory was renamed away and re-registered over the same
+    # path -> a FRESH init while the old holder's permit was still live and
+    # BOTH admitted. Now the anchor survives OUTSIDE the namespace: a lost
+    # namespace is LOST durable state -> registration refuses, never re-inits.
+    scope = _scope(tmp_path)
+    old = HeavyCoordinator(scope, readiness=MockReadinessAuthority(),
+                           verifier=MockCompletionVerifier())
+    d1 = old.admit("text", job_id="old")
+    assert d1.allowed                                  # old holder LIVE
+    os.rename(scope.state_dir, str(tmp_path / "lost-old"))
+    with pytest.raises(CoordinatorError) as excinfo:
+        registered_scope(scope.state_dir, MockRootAuthority(str(tmp_path)))
+    assert excinfo.value.reason == REASON_STATE_ERROR
+    assert not os.path.isdir(scope.state_dir)          # no fresh re-init
+    assert os.path.isfile(_anchor_path(tmp_path))      # anchor evidence intact
+    # DURABLE RECOVERY: restoring the namespace at the same path (same inode,
+    # anchor still bound) re-registers — runtime recovery over the
+    # bootstrapped namespace — and the live permit evidence is intact.
+    os.rename(str(tmp_path / "lost-old"), scope.state_dir)
+    recovered = registered_scope(scope.state_dir, MockRootAuthority(str(tmp_path)))
+    assert recovered.state_dir == scope.state_dir
+    rc = HeavyCoordinator(recovered, readiness=MockReadinessAuthority(),
+                          verifier=MockCompletionVerifier())
+    blocked = rc.admit("text", job_id="new")
+    assert not blocked.allowed and blocked.reason == REASON_BUSY  # old permit live
+    assert old.complete("old", HeavyOutcome.COMPLETED, EVIDENCE)  # owner token
+    assert rc.admit("text", job_id="new").allowed
+
+
+def test_replaced_namespace_directory_fails_closed(tmp_path):
+    # The namespace was REPLACED at the same path (new dev/ino under the
+    # surviving anchor): the durable identity cannot be confirmed ->
+    # fail-closed, never a silent re-init over the replacement.
+    scope = _scope(tmp_path)
+    os.rename(scope.state_dir, str(tmp_path / "old-ns"))
+    os.mkdir(scope.state_dir, mode=0o700)              # same path, NEW inode
+    with pytest.raises(CoordinatorError) as excinfo:
+        registered_scope(scope.state_dir, MockRootAuthority(str(tmp_path)))
+    assert excinfo.value.reason == REASON_STATE_ERROR
+
+
+def test_anchor_missing_with_namespace_fails_closed(tmp_path, monkeypatch):
+    # The bootstrap anchor is GONE while the namespace exists: first bootstrap
+    # vs lost bootstrap cannot be told apart -> fail-closed, state untouched.
+    monkeypatch.setattr(CM, "MUTEX_TIMEOUT_SECONDS", 0.1)
+    scope = _scope(tmp_path)
+    os.remove(_anchor_path(tmp_path))
+    with pytest.raises(CoordinatorError) as excinfo:
+        registered_scope(scope.state_dir, MockRootAuthority(str(tmp_path)))
+    assert excinfo.value.reason == REASON_STATE_ERROR
+    assert os.path.isfile(os.path.join(scope.state_dir, "state.json"))
+
+
+def test_host_identity_mismatch_fails_closed(tmp_path):
+    # Identity continuity: the namespace was bootstrapped under identity A;
+    # an authority claiming identity B cannot register over it (anchor
+    # mismatch) and its coordinator denies every operation (durable state
+    # belongs to another host identity) — fail-closed, never a silent accept.
+    scope = _scope(tmp_path)                           # identity "mock-host"
+    other = MockRootAuthority(str(tmp_path), identity="other-host")
+    with pytest.raises(CoordinatorError) as excinfo:
+        registered_scope(scope.state_dir, other)
+    assert excinfo.value.reason == REASON_STATE_ERROR
+    forged = CoordinatorScope._create(scope.state_dir, other, CM._SCOPE_FACTORY)
+    c = HeavyCoordinator(forged, readiness=MockReadinessAuthority())
+    denied = c.admit("text", profile_id="prof-1")
+    assert not denied.allowed and denied.reason == REASON_STATE_ERROR
+    with pytest.raises(CoordinatorError):
+        c.snapshot()
+    # The mismatched authority changed NOTHING durably.
+    assert HeavyCoordinator(scope).snapshot()["permits"] == {}
+
+
+def test_unconfirmable_authority_identity_disables(tmp_path):
+    # Inability to confirm the authoritative identity: an authority whose
+    # host_identity() errors, or that does not expose the typed C3-R2a
+    # interface at all, is NOT an authority -> disabled, nothing created.
+    class BrokenIdentity(ScopeAuthority):
+        def __init__(self, root):
+            self.root = os.path.realpath(root)
+
+        def verify(self, path):
+            return True
+
+        def registered_root(self):
+            return self.root
+
+        def host_identity(self):
+            raise OSError(5, "identity store unreachable")
+
+    class NoIdentityInterface(ScopeAuthority):
+        pass
+
+    for auth in (BrokenIdentity(str(tmp_path)), NoIdentityInterface()):
+        with pytest.raises(CoordinatorError) as excinfo:
+            registered_scope(str(tmp_path / "heavy-coordinator"), auth)
+        assert excinfo.value.reason == REASON_DISABLED
+    assert not os.path.exists(tmp_path / "heavy-coordinator")
+
+
+def test_repeated_registration_keeps_durable_state_and_anchor(tmp_path):
+    # Repeated registration over a healthy namespace is idempotent: the
+    # anchor and the durable state (live permit evidence) are preserved —
+    # no duplicate bootstrap, no erased evidence.
+    scope = _scope(tmp_path)
+    c = HeavyCoordinator(scope, readiness=MockReadinessAuthority(),
+                         verifier=MockCompletionVerifier())
+    d = c.admit("text", job_id="job-re")
+    assert d.allowed
+    anchor_before = pathlib.Path(_anchor_path(tmp_path)).read_text(encoding="utf-8")
+    again = registered_scope(str(tmp_path / "heavy-coordinator"),
+                             MockRootAuthority(str(tmp_path)))
+    assert again.state_dir == scope.state_dir
+    assert pathlib.Path(_anchor_path(tmp_path)).read_text(encoding="utf-8") == anchor_before
+    snap = HeavyCoordinator(again, readiness=MockReadinessAuthority()).snapshot()
+    assert snap["permits"]["job-re"]["state"] == "in_flight"   # evidence intact
+    assert c.complete("job-re", HeavyOutcome.COMPLETED, EVIDENCE)
+
+
+def test_lock_symlink_is_refused_and_victim_untouched(tmp_path):
+    # Reproduced regression (CASE lock_symlink): state.lock replaced by a
+    # symlink -> the coordinator FOLLOWED it and chmod'ed the victim to
+    # 0600. Now: O_NOFOLLOW refuses the symlink (typed lock_error deny) and
+    # the permission fix is fchmod on the open descriptor — the victim's
+    # mode and content are untouched.
+    scope = _scope(tmp_path)
+    victim = tmp_path / "victim-lock"
+    victim.write_text("stand only")
+    victim.chmod(0o644)
+    lock = os.path.join(scope.state_dir, "state.lock")
+    os.remove(lock)
+    os.symlink(victim, lock)
+    c = HeavyCoordinator(scope, readiness=MockReadinessAuthority())
+    denied = c.admit("text", profile_id="prof-1")
+    assert not denied.allowed and denied.reason == REASON_LOCK_ERROR
+    assert victim.read_text(encoding="utf-8") == "stand only"
+    assert stat.S_IMODE(victim.stat().st_mode) == 0o644   # NOT chmod'ed through
+
+
+def test_state_write_never_follows_symlinked_temp(tmp_path):
+    # Reproduced regression (CASE tmp_symlink): a pre-planted symlink at the
+    # PREDICTABLE pid-named temp file -> the writer wrote THROUGH it (victim
+    # mutated) and renamed the symlink into state.json. Now: the temp name is
+    # randomized and opened O_EXCL|O_NOFOLLOW — the symlink/victim stay
+    # untouched, state.json stays a regular file, no temp residue remains.
+    scope = _scope(tmp_path)
+    victim = tmp_path / "victim-tmp"
+    victim.write_text("stand only")
+    legacy_tmp = os.path.join(scope.state_dir, f"state.json.tmp.{os.getpid()}")
+    os.symlink(victim, legacy_tmp)
+    c = HeavyCoordinator(scope, readiness=MockReadinessAuthority(),
+                         verifier=MockCompletionVerifier())
+    d = c.admit("text", profile_id="prof-1")
+    assert d.allowed and d.reason == REASON_OK          # write succeeds normally
+    assert victim.read_text(encoding="utf-8") == "stand only"   # victim NOT mutated
+    assert os.readlink(legacy_tmp) == str(victim)       # symlink untouched
+    assert not os.path.islink(os.path.join(scope.state_dir, "state.json"))
+    leftovers = [name for name in os.listdir(scope.state_dir)
+                 if "state.json.tmp." in name
+                 and name != os.path.basename(legacy_tmp)]
+    assert leftovers == []             # the coordinator leaves NO temp residue
+                                       # (the planted legacy symlink stays as is)
+    assert c.complete(d.job_id, HeavyOutcome.COMPLETED, EVIDENCE)

@@ -18,7 +18,42 @@ a host-injected ``ScopeAuthority`` (registered root, canonical path, no
 symlinks). A per-profile env (``WEFTCTX_HOME``/``HOME``) or a self-attested
 path string/bool is NOT an authority: missing or unverified scope DISABLES
 heavy fail-closed, and the module performs NO implicit mkdir outside a
-registered root. Inside the namespace:
+registered root.
+
+C3-R2a closes the durable coordinator contract (REQ-05-22/23/56) on that
+approved host/namespace boundary:
+
+  * the scope is UNFORGEABLE and IMMUTABLE — ``CoordinatorScope`` cannot be
+    constructed or mutated by hand; only ``registered_scope()`` produces it
+    (a hand-built scope/self-attested path is a ``disabled`` fail-closed);
+  * TYPED VERIFIED CANONICAL SCOPE TIED TO HOST IDENTITY — the authority
+    exposes ``registered_root()`` and ``host_identity()``; the ONE exact
+    canonical machine namespace is ``<registered_root>/heavy-coordinator``
+    (machine-wide singleton): an alternative namespace under the same
+    authority is REFUSED, and every durable record carries the host identity
+    (a state written under another identity denies, never a silent accept);
+  * EXPLICIT DURABLE BOOTSTRAP vs RUNTIME RECOVERY — the bootstrap anchor
+    (``<registered_root>/heavy-coordinator.anchor``, OUTSIDE the namespace,
+    surviving a lost namespace) records the host identity and the namespace
+    dev/ino. First bootstrap (no anchor + no namespace) creates namespace +
+    anchor + initial state; a namespace without its anchor, an anchor without
+    its namespace, a REPLACED namespace (dev/ino changed) or an identity
+    mismatch is LOST/UNCERTAIN durable state -> fail-closed error, NEVER an
+    automatic re-init. Runtime recovery (quarantine sweep, verified-end
+    release) operates only on an already-bootstrapped namespace;
+  * SAFE REGULAR-FILE I/O within the registered scope — every file the
+    module opens (mutex, state, anchor, permits) goes through O_NOFOLLOW +
+    S_ISREG checks, the state temp file is randomized with O_EXCL|O_NOFOLLOW,
+    permission fixes use fchmod on the open descriptor (never a path chmod
+    that follows a symlink), and writes stay atomic (tmp + os.replace +
+    fsync of file AND parent directory).
+
+The actual authoritative host configuration (real registered root/identity
+from the host) is NOT part of the C3 primitives: the injected interfaces are
+the safe disabled seam, bound and tested at C10 — production heavy stays
+disabled until then; nothing here claims end-to-end host proof.
+
+Inside the namespace:
 
   * ``state.lock``  — flock mutex serialising every state read-modify-write,
     so the admission decision (foreground queued+active, quarantine sweep,
@@ -113,6 +148,7 @@ import logging
 import os
 import random
 import re
+import stat
 import threading
 import time
 import uuid
@@ -142,7 +178,15 @@ NAMESPACE_DIR_NAME = "heavy-coordinator"
 STATE_FILE = "state.json"
 MUTEX_FILE = "state.lock"
 PERMIT_PREFIX = "permit-"
-STATE_VERSION = 2          # C3b-1: schema adds epoch + readiness observation
+STATE_VERSION = 3          # C3-R2a: schema adds host_identity (identity continuity)
+ANCHOR_FILE_NAME = "heavy-coordinator.anchor"   # C3-R2a: durable bootstrap anchor,
+                                                # registered root level, OUTSIDE the
+                                                # namespace (survives a lost namespace)
+_ANCHOR_VERSION = 1
+
+# Module-private factory token: a CoordinatorScope can ONLY be produced by
+# registered_scope() (C3-R2a: the scope is not self-attested/forgeable by hand).
+_SCOPE_FACTORY = object()
 
 KINDS = ("text", "voice")
 FOREGROUND_PHASES = ("queued", "active")
@@ -225,9 +269,23 @@ class ScopeAuthority:
     authority; what IS enforced here: the coordinator only ever operates
     inside a ``CoordinatorScope`` produced by ``registered_scope`` over a
     verified ``ScopeAuthority``, never a self-attested path string/bool.
+
+    C3-R2a (durable coordinator contract): the authority ALSO exposes the
+    typed host configuration the singleton/bootstrap need —
+    ``registered_root()`` (the canonical registered root directory) and
+    ``host_identity()`` (a stable non-empty host identity string). A missing,
+    untyped or empty value is NOT an authority: registration fails closed.
+    The actual authoritative host configuration is wired at C10; until then
+    this interface is the safe disabled seam, never a guess.
     """
 
     def verify(self, path: str) -> bool:
+        raise NotImplementedError
+
+    def registered_root(self) -> str:
+        raise NotImplementedError
+
+    def host_identity(self) -> str:
         raise NotImplementedError
 
 
@@ -236,14 +294,43 @@ class CoordinatorScope:
     directory shared machine-wide by every profile and database.
 
     Instances are produced ONLY by ``registered_scope`` — the instance itself
-    is the verification (C3a-2).
+    is the verification (C3a-2). C3-R2a: the scope is UNFORGEABLE and
+    IMMUTABLE — the direct constructor refuses (a hand-built scope is not a
+    verification), and the attributes cannot be reassigned or deleted after
+    registration (a scope is not mutable).
     """
 
-    __slots__ = ("state_dir", "authority")
+    __slots__ = ("_state_dir", "_authority")
 
-    def __init__(self, state_dir: str, authority: ScopeAuthority):
-        self.state_dir = state_dir
-        self.authority = authority
+    def __init__(self, *args: Any, **kwargs: Any):
+        raise CoordinatorError(
+            REASON_DISABLED,
+            "CoordinatorScope is produced ONLY by registered_scope(); "
+            "a hand-built scope is not an authority")
+
+    @classmethod
+    def _create(cls, state_dir: str, authority: ScopeAuthority,
+                token: Any) -> "CoordinatorScope":
+        if token is not _SCOPE_FACTORY:
+            raise CoordinatorError(REASON_DISABLED, "invalid scope factory token")
+        scope = cls.__new__(cls)
+        object.__setattr__(scope, "_state_dir", state_dir)
+        object.__setattr__(scope, "_authority", authority)
+        return scope
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("CoordinatorScope is immutable after registration")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("CoordinatorScope is immutable after registration")
+
+    @property
+    def state_dir(self) -> str:
+        return self._state_dir
+
+    @property
+    def authority(self) -> ScopeAuthority:
+        return self._authority
 
 
 class HostReadiness(enum.Enum):
@@ -292,56 +379,251 @@ def _canonical_no_symlink(path: str) -> Optional[str]:
 def registered_scope(state_dir: str, authority: ScopeAuthority) -> CoordinatorScope:
     """Explicit registered first-authorization — the ONLY way to obtain a scope.
 
-    Verifies the candidate namespace directory is canonical (no symlinks) and
-    accepted by the injected host authority (a registered root), then creates
-    the namespace directory INSIDE that registered root — the only mkdir this
-    module ever performs (C3a-2: NO implicit mkdir at runtime, and none
-    outside registered roots). Raises ``CoordinatorError`` (reason
-    ``disabled``) on anything missing, unverified or uncreatable — fail-closed.
+    C3-R2a (durable coordinator contract), on the approved host/namespace
+    boundary:
+
+      * the authority must be a typed ``ScopeAuthority`` exposing
+        ``registered_root()`` and ``host_identity()`` (anything else — a
+        duck-typed look-alike, a missing/empty identity — is ``disabled``,
+        fail-closed);
+      * the candidate must be canonical (no symlinks), accepted by the
+        authority, and be THE ONE exact canonical machine namespace
+        ``<registered_root>/heavy-coordinator`` (machine-wide singleton): an
+        alternative namespace under the same authority is REFUSED;
+      * EXPLICIT DURABLE BOOTSTRAP vs LOST/REPLACED state: the bootstrap
+        anchor (``<registered_root>/heavy-coordinator.anchor``, OUTSIDE the
+        namespace, so it survives a lost namespace) records the host identity
+        and the namespace dev/ino. First bootstrap (no anchor AND no
+        namespace) creates namespace + anchor + initial state under this
+        authorization; a namespace without its anchor, an anchor without its
+        namespace, a replaced namespace (dev/ino changed), a missing state.json
+        or an identity mismatch is LOST/UNCERTAIN durable state ->
+        ``CoordinatorError``, NEVER an automatic re-init (registered init !=
+        lost state, C3a-3).
+
+    Raises ``CoordinatorError`` (``disabled`` / ``state_error`` /
+    ``lock_error``) on anything missing, unverified or uncreatable —
+    fail-closed. The mkdir stays inside the registered root (C3a-2).
     """
     if fcntl is None:  # pragma: no cover - non-POSIX: no inter-process locks
         raise CoordinatorError(REASON_DISABLED, "fcntl unavailable; cannot register scope")
+    if not isinstance(authority, ScopeAuthority):
+        raise CoordinatorError(
+            REASON_DISABLED, "scope authority is not a typed ScopeAuthority")
+    try:
+        root = authority.registered_root()
+        identity = authority.host_identity()
+    except Exception as exc:
+        raise CoordinatorError(
+            REASON_DISABLED,
+            f"authority does not expose typed registered_root/host_identity: {exc}") from exc
+    canonical_root = _canonical_no_symlink(root) if isinstance(root, str) else None
+    if canonical_root is None or not os.path.isdir(canonical_root):
+        raise CoordinatorError(
+            REASON_DISABLED, f"registered root missing or not canonical: {root!r}")
+    if not isinstance(identity, str) or not identity:
+        raise CoordinatorError(
+            REASON_DISABLED, "host identity must be a non-empty string")
     canonical = _canonical_no_symlink(state_dir)
     if canonical is None:
         raise CoordinatorError(
             REASON_DISABLED, f"scope path is not canonical/no-symlink: {state_dir!r}")
-    if not isinstance(authority, ScopeAuthority) or not authority.verify(canonical):
+    if not authority.verify(canonical):
         raise CoordinatorError(
             REASON_DISABLED, f"scope not accepted by the registered authority: {canonical!r}")
+    canonical_namespace = os.path.join(canonical_root, NAMESPACE_DIR_NAME)
+    if canonical != canonical_namespace:
+        # C3-R2a machine-wide singleton: ONE exact canonical machine namespace
+        # per authority — an inadvertent alternative namespace is refused.
+        raise CoordinatorError(
+            REASON_DISABLED,
+            f"alternative namespace refused: the ONE canonical machine namespace "
+            f"is {canonical_namespace!r}, got {canonical!r}")
+    anchor_path = os.path.join(canonical_root, ANCHOR_FILE_NAME)
+    # Bounded bootstrap-vs-lost decision (never an unbounded wait, ADR-C-04):
+    # a transient "namespace without anchor" can only be a concurrent first
+    # bootstrap in progress; past the bound it is LOST/UNCERTAIN -> deny.
+    deadline = time.monotonic() + MUTEX_TIMEOUT_SECONDS
+    while True:
+        anchor_exists = os.path.lexists(anchor_path)
+        dir_exists = os.path.isdir(canonical)
+        if not dir_exists and os.path.lexists(canonical):
+            raise CoordinatorError(
+                REASON_DISABLED, f"namespace path exists but is not a directory: {canonical!r}")
+        if anchor_exists and not dir_exists:
+            # C3-R2a: the anchor OUTLIVES its namespace — the namespace is
+            # LOST. Re-initialization is refused (explicit durable bootstrap
+            # != automatic re-init; a live holder's evidence must never be
+            # erased by re-registering over a recreated path).
+            raise CoordinatorError(
+                REASON_STATE_ERROR,
+                "lost namespace: bootstrap anchor present without its namespace "
+                "directory; re-initialization is refused")
+        if dir_exists and not anchor_exists:
+            if time.monotonic() >= deadline:
+                raise CoordinatorError(
+                    REASON_STATE_ERROR,
+                    "bootstrap anchor missing while the namespace exists; host "
+                    "identity cannot be confirmed (fail-closed, no automatic re-init)")
+            time.sleep(MUTEX_PAUSE_SECONDS + random.random() * MUTEX_JITTER_SECONDS)
+            continue
+        if anchor_exists and dir_exists:
+            # Runtime recovery over an ALREADY bootstrapped namespace: the
+            # anchor must verify identity + namespace + dev/ino (a replaced
+            # namespace at the same path fails closed), and the durable state
+            # must still be present (a missing state.json is LOST, C3a-3).
+            anchor = _read_anchor(anchor_path)
+            _validate_anchor(anchor, identity, canonical)
+            try:
+                with _namespace_mutex(canonical):
+                    state_path = os.path.join(canonical, STATE_FILE)
+                    if os.path.islink(state_path) or not os.path.isfile(state_path):
+                        raise CoordinatorError(
+                            REASON_STATE_ERROR,
+                            "lost durable state: namespace exists without state.json; "
+                            "re-initialization is refused (registered init != lost state)")
+            except CoordinatorError:
+                raise
+            except OSError as exc:
+                raise CoordinatorError(
+                    REASON_STATE_ERROR,
+                    f"namespace not usable inside registered root: {exc}") from exc
+            return CoordinatorScope._create(canonical, authority, _SCOPE_FACTORY)
+        # Neither anchor nor namespace: the explicit registered FIRST bootstrap
+        # — the only path that ever creates the anchor and the initial state.
+        try:
+            os.mkdir(canonical, mode=0o700)
+        except FileExistsError:
+            continue          # a concurrent registrant won the mkdir; re-decide
+        except OSError as exc:
+            raise CoordinatorError(
+                REASON_DISABLED,
+                f"namespace not creatable inside registered root: {exc}") from exc
+        dir_stat = os.stat(canonical)
+        try:
+            _write_anchor_excl(anchor_path, {
+                "version": _ANCHOR_VERSION,
+                "host_identity": identity,
+                "namespace": canonical,
+                "namespace_dev": dir_stat.st_dev,
+                "namespace_ino": dir_stat.st_ino,
+                "created_at": time.time(),
+            })
+        except FileExistsError:
+            continue          # concurrent anchor writer; re-decide (validate)
+        except (OSError, CoordinatorError) as exc:
+            raise CoordinatorError(
+                REASON_STATE_ERROR, f"bootstrap anchor not writable: {exc}") from exc
+        # Explicit registered FIRST-INIT: the bootstrap creator writes the
+        # durable initial state under the namespace mutex (C3a-3).
+        try:
+            with _namespace_mutex(canonical):
+                state_path = os.path.join(canonical, STATE_FILE)
+                if os.path.islink(state_path) or not os.path.isfile(state_path):
+                    _atomic_write_state(canonical, _default_state(identity))
+        except CoordinatorError:
+            raise
+        except OSError as exc:
+            raise CoordinatorError(
+                REASON_STATE_ERROR,
+                f"namespace not usable inside registered root: {exc}") from exc
+        return CoordinatorScope._create(canonical, authority, _SCOPE_FACTORY)
+
+
+def _open_safe_lock(path: str):
+    """Open a lock file as a SAFE regular-file descriptor (C3-R2a).
+
+    ``O_NOFOLLOW`` refuses a symlinked lock (no follow, no chmod-through),
+    the ``S_ISREG`` check refuses any non-regular file, and the permission
+    fix is ``fchmod`` on the OPEN DESCRIPTOR — never a path chmod that could
+    follow a symlink into another file.
+    """
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise CoordinatorError(REASON_LOCK_ERROR, f"lock file is not a regular file: {path!r}")
+    os.fchmod(fd, 0o600)
+    return os.fdopen(fd, "a", encoding="utf-8")
+
+
+def _write_anchor_excl(anchor_path: str, payload: Dict[str, Any]) -> None:
+    """Create the bootstrap anchor exclusively (O_EXCL|O_NOFOLLOW) + fsync.
+
+    A concurrent first bootstrap can only ONE win the O_EXCL creation; the
+    loser re-decides. ``FileExistsError`` propagates to the caller.
+    """
+    fd = os.open(anchor_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     try:
-        os.mkdir(canonical, mode=0o700)
-        created = True
-    except FileExistsError:
-        created = False
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, sort_keys=True)
+            fh.flush()
+            os.fsync(fh.fileno())
+    except (TypeError, ValueError) as exc:
+        raise CoordinatorError(
+            REASON_STATE_ERROR, f"bootstrap anchor not serialisable: {exc}") from exc
+    dir_fd = os.open(os.path.dirname(anchor_path), os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def _read_anchor(anchor_path: str) -> Dict[str, Any]:
+    """Read the bootstrap anchor through a safe regular-file descriptor."""
+    try:
+        fd = os.open(anchor_path, os.O_RDONLY | os.O_NOFOLLOW)
     except OSError as exc:
         raise CoordinatorError(
-            REASON_DISABLED, f"namespace not creatable inside registered root: {exc}") from exc
-    state_path = os.path.join(canonical, STATE_FILE)
+            REASON_STATE_ERROR, f"bootstrap anchor unreadable: {exc}") from exc
     try:
-        # The first-init vs lost-state decision is serialised under the SAME
-        # namespace mutex as every runtime write, so concurrent registrants
-        # never mistake a concurrent initializer for a lost state.
-        with _namespace_mutex(canonical):
-            if os.path.islink(state_path) or not os.path.isfile(state_path):
-                if not created:
-                    # C3a-3: an existing namespace WITHOUT its state file is
-                    # LOST durable state, NOT a fresh init — re-registering
-                    # must never erase the evidence of live/quarantined
-                    # permits (no silent default-empty).
-                    raise CoordinatorError(
-                        REASON_STATE_ERROR,
-                        "lost durable state: namespace exists without state.json; "
-                        "re-initialization is refused (registered init != lost state)")
-                # Explicit registered FIRST-INIT: only the mkdir creator of
-                # this namespace writes the durable initial state, under this
-                # authorization (C3a-3).
-                _atomic_write_state(canonical, _default_state())
-    except CoordinatorError:
-        raise
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            raise CoordinatorError(
+                REASON_STATE_ERROR, "bootstrap anchor is not a regular file")
+        with os.fdopen(fd, encoding="utf-8") as fh:   # fd owned by fh here
+            raw_bytes = fh.read()
     except OSError as exc:
         raise CoordinatorError(
-            REASON_DISABLED, f"namespace not usable inside registered root: {exc}") from exc
-    return CoordinatorScope(canonical, authority)
+            REASON_STATE_ERROR, f"bootstrap anchor unreadable: {exc}") from exc
+    try:
+        anchor = json.loads(raw_bytes)
+    except ValueError as exc:
+        raise CoordinatorError(
+            REASON_STATE_ERROR, f"bootstrap anchor unreadable: {exc}") from exc
+    if not isinstance(anchor, dict):
+        raise CoordinatorError(REASON_STATE_ERROR, "bad bootstrap anchor shape")
+    return anchor
+
+
+def _validate_anchor(anchor: Dict[str, Any], identity: str, canonical: str) -> None:
+    """Verify the anchor binds THIS host identity and THIS exact namespace.
+
+    Identity mismatch, namespace mismatch or a REPLACED namespace directory
+    (dev/ino changed — the path was recreated) are uncertain durable state:
+    fail-closed, never a re-init (C3-R2a).
+    """
+    if anchor.get("version") != _ANCHOR_VERSION:
+        raise CoordinatorError(
+            REASON_STATE_ERROR, "bad bootstrap anchor version")
+    if anchor.get("host_identity") != identity:
+        raise CoordinatorError(
+            REASON_STATE_ERROR,
+            "bootstrap anchor host identity mismatch: the namespace was "
+            "bootstrapped under another authoritative host identity")
+    if anchor.get("namespace") != canonical:
+        raise CoordinatorError(
+            REASON_STATE_ERROR, "bootstrap anchor namespace mismatch")
+    try:
+        dir_stat = os.stat(canonical)
+    except OSError as exc:
+        raise CoordinatorError(
+            REASON_STATE_ERROR, f"namespace not statable: {exc}") from exc
+    if (dir_stat.st_dev != anchor.get("namespace_dev")
+            or dir_stat.st_ino != anchor.get("namespace_ino")):
+        raise CoordinatorError(
+            REASON_STATE_ERROR,
+            "namespace REPLACED: dev/ino changed under the surviving anchor; "
+            "identity cannot be confirmed (fail-closed)")
 
 
 @contextlib.contextmanager
@@ -350,12 +632,11 @@ def _namespace_mutex(state_dir: str) -> Iterator[None]:
     mechanism shared by ``registered_scope`` (first-init/lost-state decision)
     and ``HeavyCoordinator`` runtime writes, so registration serialises with
     every state read-modify-write. Bounded wait, never hangs (ADR-C-04).
+    C3-R2a: the mutex file opens through the safe regular-file descriptor
+    (O_NOFOLLOW + S_ISREG + fchmod), so a symlinked/replaced lock denies
+    instead of being followed or chmod'ed through.
     """
-    handle = open(os.path.join(state_dir, MUTEX_FILE), "a", encoding="utf-8")
-    try:
-        os.chmod(os.path.join(state_dir, MUTEX_FILE), 0o600)
-    except OSError:
-        pass  # best effort; the lock works regardless
+    handle = _open_safe_lock(os.path.join(state_dir, MUTEX_FILE))
     deadline = time.monotonic() + MUTEX_TIMEOUT_SECONDS
     while True:
         try:
@@ -460,8 +741,9 @@ class AdmissionDecision:
                 f"job_id={self.job_id!r}, kind={self.kind!r})")
 
 
-def _default_state() -> Dict[str, Any]:
-    return {"version": STATE_VERSION, "permits": {}, "foreground": {},
+def _default_state(host_identity: str) -> Dict[str, Any]:
+    return {"version": STATE_VERSION, "host_identity": host_identity,
+            "permits": {}, "foreground": {},
             "text_marker": None, "seq": 0, "epoch": 0, "readiness": None,
             "generations": {}}
 
@@ -473,15 +755,21 @@ def _atomic_write_state(state_dir: str, state: Dict[str, Any]) -> None:
     power loss can never leave the namespace pointing at a pre-rename (or
     missing) state file. Used by the runtime writer AND by the explicit
     registered first-init in ``registered_scope``.
+
+    C3-R2a (safe regular-file I/O): the temp file name is RANDOMIZED
+    (unpredictable, not pid-guessable) and opened O_EXCL|O_NOFOLLOW — a
+    pre-planted symlink can never be written through or renamed into
+    ``state.json``; the permission is fixed by the O_CREAT mode (no path
+    chmod). On any failure the temp file is removed (best effort).
     """
     path = os.path.join(state_dir, STATE_FILE)
-    tmp = f"{path}.tmp.{os.getpid()}"
+    tmp = f"{path}.tmp.{uuid.uuid4().hex}"
     try:
-        with open(tmp, "w", encoding="utf-8") as fh:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(state, fh, ensure_ascii=False, sort_keys=True)
             fh.flush()
             os.fsync(fh.fileno())
-        os.chmod(tmp, 0o600)
         os.replace(tmp, path)
         dir_fd = os.open(state_dir, os.O_RDONLY)
         try:
@@ -489,8 +777,16 @@ def _atomic_write_state(state_dir: str, state: Dict[str, Any]) -> None:
         finally:
             os.close(dir_fd)
     except OSError as exc:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
         raise CoordinatorError(REASON_STATE_ERROR, f"state write failed: {exc}") from exc
     except (TypeError, ValueError) as exc:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
         raise CoordinatorError(REASON_STATE_ERROR, f"state not serialisable: {exc}") from exc
 
 
@@ -897,32 +1193,60 @@ class HeavyCoordinator:
     def _open_mutex_file(self):
         # C3a-2: NO implicit mkdir at runtime — the namespace directory is
         # created only by registered_scope inside a registered root.
-        handle = open(os.path.join(self.state_dir, MUTEX_FILE), "a", encoding="utf-8")
-        try:
-            os.chmod(os.path.join(self.state_dir, MUTEX_FILE), 0o600)
-        except OSError:
-            pass  # best effort; the lock works regardless
-        return handle
+        # C3-R2a: safe regular-file descriptor (O_NOFOLLOW refuses a symlink,
+        # S_ISREG refuses a non-regular file, fchmod — never a path chmod).
+        return _open_safe_lock(os.path.join(self.state_dir, MUTEX_FILE))
 
     def _read_state(self) -> Dict[str, Any]:
         path = os.path.join(self.state_dir, STATE_FILE)
-        # C3a-3: safe state validation — a symlinked state file is refused.
-        if os.path.islink(path):
-            raise CoordinatorError(REASON_STATE_ERROR, "state.json must not be a symlink")
-        if not os.path.exists(path):
-            # C3a-3: LOST durable state — NOT a fresh namespace (the explicit
-            # registered first-init writes state.json in registered_scope).
-            # Never silently default-empty: a deleted/renamed state file while
-            # a permit is live must DENY, not grant a second heavy job.
-            raise CoordinatorError(
-                REASON_STATE_ERROR, "durable state lost: state.json missing")
+        # C3a-3 + C3-R2a: safe state read — a symlinked/non-regular state file
+        # is refused (O_NOFOLLOW, no follow-through), a missing state file is
+        # LOST durable state, NOT a fresh namespace: never silently
+        # default-empty while a permit could be live.
         try:
-            with open(path, encoding="utf-8") as fh:
-                raw = json.load(fh)
-        except (OSError, ValueError) as exc:
-            raise CoordinatorError(REASON_STATE_ERROR, f"state unreadable: {exc}") from exc
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        except FileNotFoundError as exc:
+            raise CoordinatorError(
+                REASON_STATE_ERROR, "durable state lost: state.json missing") from exc
+        except OSError as exc:
+            raise CoordinatorError(
+                REASON_STATE_ERROR, f"state unreadable: {exc}") from exc
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                os.close(fd)
+                raise CoordinatorError(
+                    REASON_STATE_ERROR, "state.json is not a regular file")
+            with os.fdopen(fd, encoding="utf-8") as fh:   # fd owned by fh here
+                raw_bytes = fh.read()
+        except OSError as exc:
+            raise CoordinatorError(
+                REASON_STATE_ERROR, f"state unreadable: {exc}") from exc
+        try:
+            raw = json.loads(raw_bytes)
+        except ValueError as exc:
+            raise CoordinatorError(
+                REASON_STATE_ERROR, f"state unreadable: {exc}") from exc
         if not isinstance(raw, dict) or raw.get("version") != STATE_VERSION:
             raise CoordinatorError(REASON_STATE_ERROR, "bad state shape/version")
+        # C3-R2a identity continuity: the durable state must carry the SAME
+        # authoritative host identity as the injected scope authority — a
+        # state written under another identity (or an unconfirmable identity)
+        # is fail-closed, never silently accepted.
+        ident = raw.get("host_identity")
+        if not isinstance(ident, str) or not ident:
+            raise CoordinatorError(
+                REASON_STATE_ERROR, "bad/missing host_identity in durable state")
+        try:
+            expected = self.scope.authority.host_identity()
+        except Exception as exc:
+            raise CoordinatorError(
+                REASON_STATE_ERROR,
+                f"cannot confirm authoritative host identity: {exc}") from exc
+        if ident != expected:
+            raise CoordinatorError(
+                REASON_STATE_ERROR,
+                "durable state belongs to another host identity; "
+                "identity continuity violated (fail-closed)")
         permits = raw.get("permits")
         foreground = raw.get("foreground")
         marker = raw.get("text_marker")
@@ -963,7 +1287,10 @@ class HeavyCoordinator:
         for op_id, fg in foreground.items():
             if not isinstance(fg, dict) or fg.get("phase") not in FOREGROUND_PHASES:
                 raise CoordinatorError(REASON_STATE_ERROR, f"bad foreground signal {op_id!r}")
-        return {"version": STATE_VERSION, "permits": permits, "foreground": foreground,
+        # host_identity is carried through EVERY read-modify-write (C3-R2a:
+        # identity continuity — a runtime write must never drop it).
+        return {"version": STATE_VERSION, "host_identity": ident,
+                "permits": permits, "foreground": foreground,
                 "text_marker": marker, "seq": seq, "epoch": epoch, "readiness": readiness,
                 "generations": generations}
 
@@ -978,10 +1305,18 @@ class HeavyCoordinator:
 
         Non-blocking: a fresh job_id has no holder, so BlockingIOError means a
         filesystem-level problem -> the caller denies (fail-closed).
+        C3-R2a: safe regular-file descriptor — O_NOFOLLOW refuses a symlinked
+        permit path, S_ISREG refuses a non-regular file, the permission comes
+        from the O_CREAT mode + fchmod on the descriptor (no path chmod).
         """
         path = self._permit_path(job_id)
         try:
-            handle = open(path, "a", encoding="utf-8")
+            fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                os.close(fd)
+                return None
+            os.fchmod(fd, 0o600)
+            handle = os.fdopen(fd, "a", encoding="utf-8")
         except OSError:
             return None
         try:
@@ -989,10 +1324,6 @@ class HeavyCoordinator:
         except OSError:
             handle.close()
             return None
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass  # best effort; the lock works regardless
         return handle
 
     def _holder_alive(self, job_id: str) -> bool:
@@ -1000,16 +1331,22 @@ class HeavyCoordinator:
 
         flock held (BlockingIOError) -> alive. flock free -> the holder died
         (or never locked): unknown remote end, the caller quarantines. Probe
-        errors are treated conservatively as alive (never invent a release).
+        errors are treated conservatively as alive (never invent a release);
+        C3-R2a: a symlinked/non-regular permit file is a probe error ->
+        alive (conservative), a MISSING permit file stays "gone".
         """
         path = self._permit_path(job_id)
         try:
-            handle = open(path, "a", encoding="utf-8")
-        except OSError:
+            fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
+        except FileNotFoundError:
             return False  # no permit file at all -> nobody can hold it -> gone
+        except OSError:
+            return True   # probe error (incl. symlink refusal) -> conservative: alive
         try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return True   # non-regular -> cannot prove gone -> conservative: alive
             try:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return True   # someone holds it -> alive
             except OSError:
@@ -1017,10 +1354,10 @@ class HeavyCoordinator:
             return False      # we got the lock -> the holder is gone
         finally:
             try:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                fcntl.flock(fd, fcntl.LOCK_UN)
             except OSError:
                 pass
-            handle.close()
+            os.close(fd)
 
     def _close_permit(self, job_id: str, handle) -> None:
         if handle is None:
