@@ -13,21 +13,28 @@ Guarantees (REQ-05-25/33; AC-05-25b/c offline part, AC-05-55a/b):
 
 * **monotonic hard deadline** (:func:`time.monotonic`, NEVER wall-clock) covering the lock
   + batch sqlite/read/render steps; **no unbounded wait** anywhere;
-* **bounded lock acquire** (deadline-bounded probe loop -> typed cancel), **bounded
-  busy_timeout** (never above the remaining deadline); **no local HTTP** -- this module
-  performs no HTTP calls of its own and runs only injected local steps;
-* **stages are explicit typed bounded adapters with finite limits** (contract narrowed
-  deliberately, FIX-2 R4' + C4-R3b): ONLY :class:`BoundedStage` adapters that declare a
-  CONCRETE LOCAL ROUTE from the closed set :data:`BOUNDED_STAGE_ROUTES` (reference
-  implementations: :func:`acquire_lock_bounded`, :func:`run_bounded_sqlite_read`,
-  :func:`run_chunked_render`) AND a finite batch/chunk limit are executed; an arbitrary
-  generic callback "approved" only by its type/signature is NON-EXECUTABLE -- it cannot
-  even be constructed as a bounded stage (fail-closed ValueError), and an unknown stage
-  at run level is skipped (optional) or refused (required) rather than called. No
-  preemption / hard bound of arbitrary Python is claimed (Python cannot preempt an
-  arbitrary blocking callback; no threads/queues/interruption are created). The real
-  provider-independent adapter boundary is C6/C7 wiring -- its integration acceptance
-  criteria are stated on :class:`BoundedStage`; the live p95 bound is G3/LIVE-GATED;
+* **bounded lock acquire** (deadline-bounded probe loop -> typed cancel; an optional
+  FINITE probe cap is enforced), **bounded busy_timeout** (never above the remaining
+  deadline); bounded-read cleanup is attempted UNCONDITIONALLY and a failed cleanup is
+  a typed failed read (:exc:`BoundedReadUncertainError`, no rows -- the exclusive
+  connection must then be discarded, documented caller contract); **no local HTTP** --
+  this module performs no HTTP calls of its own and runs only injected local steps;
+* **stages are typed descriptors of this module's CONCRETE bounded primitives with
+  ENFORCED finite limits** (contract narrowed deliberately, FIX-2 R4' + C4-R3b/R4): a
+  :class:`BoundedStage` names a route from the closed set :data:`BOUNDED_STAGE_ROUTES`
+  and carries a TYPED OPERATION DESCRIPTOR (:class:`LockOperation` /
+  :class:`SqliteReadOperation` / :class:`RenderOperation` -- explicit typed inputs for
+  :func:`acquire_lock_bounded`, :func:`run_bounded_sqlite_read`,
+  :func:`run_chunked_render`). The executor dispatches ONLY to those primitives and
+  ENFORCES the declared finite ``max_items`` (lock: probe cap; sqlite_read:
+  returned-row cap; render: chunk cap, rejected BEFORE any rendering -- never silently
+  truncated). An arbitrary generic callback CANNOT be constructed as a bounded stage
+  (fail-closed ValueError) and is NON-EXECUTABLE: an unknown stage at run level is
+  skipped (optional) or refused (required) rather than called. No preemption / hard
+  bound of arbitrary Python is claimed (Python cannot preempt an arbitrary blocking
+  callback; no threads/queues/interruption are created). The real provider-independent
+  adapter boundary is C6/C7 wiring -- its integration acceptance criteria are stated on
+  :class:`BoundedStage`; the live p95 bound is G3/LIVE-GATED;
 * **deadline fallback = mandatory tail**: a typed result that always carries the mandatory
   content (the current user/tool pairs) through -- never a silent drop;
 * **mandatory > hard cap -> explicit typed fail BEFORE provider dispatch** in the prefetch
@@ -62,7 +69,8 @@ __all__ = [
     "DEFAULT_ATTACH_DEADLINE_MS", "coerce_deadline_ms", "AttachDeadline",
     "bounded_busy_timeout_ms", "LockAcquireResult", "acquire_lock_bounded",
     "StageRunResult", "BOUNDED_STAGE_ROUTES", "BoundedStage", "run_bounded_stages",
-    "BoundedDeadlineExceeded",
+    "LockOperation", "SqliteReadOperation", "RenderOperation",
+    "BoundedDeadlineExceeded", "BoundedReadUncertainError", "BoundedStageLimitExceeded",
     "run_bounded_sqlite_read", "ChunkedRenderResult", "run_chunked_render",
     "PrefetchGateResult", "prefetch_gate", "post_assembly_gate",
     "PrefetchOutcomeKind", "PrefetchOutcome", "FALLBACK_MANDATORY_TAIL", "run_prefetch",
@@ -75,10 +83,14 @@ DEFAULT_ATTACH_DEADLINE_MS = MAX_ATTACH_BUDGET_MS
 # Default probe pause of the bounded lock acquire (seconds).
 _DEFAULT_POLL_SECONDS = 0.01
 
-# Supported progress-handler interval cap (C4-R3a): the SQLite progress handler takes a
-# C signed int -- anything above INT_MAX overflows during handler setup (OverflowError),
-# so such values must be refused BEFORE any DB access, not fail late in setup.
-_MAX_PROGRESS_CYCLES = 2 ** 31 - 1
+# Supported progress-handler interval cap (C4-R3a, NARROWED by C4-R4): a SMALL explicit
+# range justified against the default interval 100 -- the cap is 10x the default, so the
+# handler still ticks often enough to bound a scan inside the 200 ms attach budget. The
+# C signed INT_MAX (2**31-1) is REFUSED: a handler firing once per ~2 billion VM opcodes
+# would never fire inside any attach deadline (the "bounded" claim would be false), and
+# values above it overflow the handler setup (OverflowError). Rejected BEFORE any DB
+# access (typed rejection).
+_MAX_PROGRESS_CYCLES = 1000
 
 
 # --- parameter validation (strict; NO NaN/bool coercion) ---------------------------------
@@ -187,7 +199,8 @@ def _safe_release(handle: Any) -> None:
 
 def acquire_lock_bounded(try_acquire: Callable[[], Any], deadline: AttachDeadline,
                          poll_seconds: float = _DEFAULT_POLL_SECONDS,
-                         sleeper: Callable[[float], Any] = time.sleep) -> LockAcquireResult:
+                         sleeper: Callable[[float], Any] = time.sleep,
+                         max_probes: Optional[int] = None) -> LockAcquireResult:
     """Bounded, cooperative NONBLOCKING lock acquire for the attach path.
 
     ``try_acquire`` contract (typed handle): returns a TRUTHY handle when the lock is
@@ -210,7 +223,14 @@ def acquire_lock_bounded(try_acquire: Callable[[], Any], deadline: AttachDeadlin
     are rejected -> safe default + warning; the raw value is never echoed into the log).
     Each poll sleep is CLAMPED to the remaining deadline (or skipped when none is left):
     a 0.1 s poll with a 1 ms budget must NOT sleep 110 ms -- overshoot from the OS
-    scheduler is acceptable, an intentional long wait never is."""
+    scheduler is acceptable, an intentional long wait never is.
+
+    ``max_probes`` (C4-R4): an optional STRICT positive int cap on the number of probe
+    attempts -- the finite limit a :class:`BoundedStage` lock route ENFORCES through
+    this parameter. When the cap is reached without acquisition the typed
+    ``lock_probe_limit_exceeded`` is returned (fail-closed, never unbounded probing).
+    An invalid cap (bool/non-int/< 1) is rejected with a warning and treated as no cap
+    -- the deadline still bounds the loop."""
     if not deadline.started:
         return LockAcquireResult(False, "deadline_not_started", 0.0)
     if (isinstance(poll_seconds, bool) or not isinstance(poll_seconds, (int, float))
@@ -219,10 +239,22 @@ def acquire_lock_bounded(try_acquire: Callable[[], Any], deadline: AttachDeadlin
                        "using default %.3f s", type(poll_seconds).__name__,
                        _DEFAULT_POLL_SECONDS)
         poll_seconds = _DEFAULT_POLL_SECONDS
+    if max_probes is not None and (isinstance(max_probes, bool)
+                                   or not isinstance(max_probes, int) or max_probes < 1):
+        logger.warning("invalid max_probes (type %s): not a strict positive int; "
+                       "no probe cap applied (the deadline still bounds the loop)",
+                       type(max_probes).__name__)
+        max_probes = None
+    probes = 0
     while True:
         if deadline.expired():
             # precheck BEFORE every probe: never probe (or keep probing) past the bound
             return LockAcquireResult(False, "lock_deadline_exceeded", deadline.elapsed_ms())
+        if max_probes is not None and probes >= max_probes:
+            # C4-R4: the declared finite probe cap is ENFORCED -- typed fail-closed
+            return LockAcquireResult(False, "lock_probe_limit_exceeded",
+                                     deadline.elapsed_ms())
+        probes += 1
         try:
             handle = try_acquire()
         except BlockingIOError:
@@ -272,53 +304,112 @@ class StageRunResult:
 BOUNDED_STAGE_ROUTES = frozenset({"lock", "sqlite_read", "render"})
 
 
+# C4-R4: TYPED OPERATION DESCRIPTORS -- the concrete local inputs of this module's bounded
+# primitives. A :class:`BoundedStage` carries ONE of these (matching its route); the
+# executor dispatches ONLY to the module primitive of that route. There is NO unrestricted
+# ``fn`` route in the prefetch executor: an arbitrary callback cannot be wrapped as a
+# bounded stage at all (construction fails closed).
+
+@dataclass(frozen=True)
+class LockOperation:
+    """Typed input for the ``lock`` route: the caller's NONBLOCKING probe with the
+    :func:`acquire_lock_bounded` ``try_acquire`` contract (truthy handle = taken;
+    False/None/BlockingIOError = busy; other exception = typed lock error). The BOUND
+    is the module's own deadline-bounded probe loop (plus the stage's finite ``max_items``
+    probe cap) -- NOT the callback: the probe must be nonblocking by contract."""
+    try_acquire: Callable[[], Any]
+
+    def __post_init__(self):
+        if not callable(self.try_acquire):
+            raise ValueError("invalid_lock_probe")
+
+
+@dataclass(frozen=True)
+class SqliteReadOperation:
+    """Typed input for the ``sqlite_read`` route: explicit inputs of
+    :func:`run_bounded_sqlite_read` (an EXCLUSIVE read-only connection opened by the
+    caller for this operation, one batch read, bounded progress-handler interval)."""
+    conn: Any
+    sql: str
+    params: Tuple[Any, ...] = ()
+    progress_cycles: int = 100
+
+
+@dataclass(frozen=True)
+class RenderOperation:
+    """Typed input for the ``render`` route: the explicit chunk batch of
+    :func:`run_chunked_render` (identity chunk->part mapping; the executor enforces the
+    stage's finite ``max_items`` chunk cap BEFORE any rendering)."""
+    chunks: Tuple[Any, ...]
+
+
+_ROUTE_OPERATION_TYPES = {
+    "lock": LockOperation,
+    "sqlite_read": SqliteReadOperation,
+    "render": RenderOperation,
+}
+
+
 @dataclass(frozen=True)
 class BoundedStage:
-    """FIX-2 R4' + C4-R3b: explicit typed bounded stage adapter -- the ONLY stages
+    """FIX-2 R4' + C4-R3b + C4-R4: explicit typed bounded stage -- the ONLY stages
     :func:`run_bounded_stages` executes, and the ONLY way a local operation becomes
     runnable under the attach deadline.
 
-    CONTRACT (narrowed by C4-R3b): the adapter must declare
+    CONTRACT (narrowed by C4-R4): the stage must declare
 
     * ``route`` -- a CONCRETE LOCAL ROUTE from the closed set :data:`BOUNDED_STAGE_ROUTES`
       (``lock`` / ``sqlite_read`` / ``render``);
-    * ``fn`` -- the concrete local adapter ``fn(deadline)``: bounded work with
-      cooperative deadline checks against the shared absolute monotonic deadline;
+    * ``operation`` -- the TYPED OPERATION DESCRIPTOR of that route
+      (:class:`LockOperation` / :class:`SqliteReadOperation` / :class:`RenderOperation`):
+      explicit inputs for this module's concrete bounded primitive. There is NO generic
+      ``fn`` field: an arbitrary callback CANNOT be wrapped as a bounded stage;
     * ``max_items`` -- a FINITE batch/chunk limit: a STRICT positive int (bool,
-      non-int, 0 and negative are refused).
+      non-int, 0 and negative are refused). The executor ENFORCES it per route:
+      ``lock`` -> probe cap (:func:`acquire_lock_bounded` ``max_probes``);
+      ``sqlite_read`` -> returned-row cap; ``render`` -> chunk cap, rejected BEFORE any
+      rendering (never silently truncated).
 
-    Construction FAILS CLOSED (:exc:`ValueError``) on an unknown route or a non-finite /
-    non-positive limit: an arbitrary generic callback "approved" only by its
-    type/signature CANNOT be wrapped as a bounded stage. A deadline-shaped SIGNATURE is
-    NOT evidence of bounded/cancel-safe work -- Python cannot preempt an arbitrary
-    blocking callback -- so no preemption / hard bound of arbitrary Python is claimed and
-    no threads/queues/interruption are created here.
+    Construction FAILS CLOSED (:exc:`ValueError``) on an unknown route, an operation
+    descriptor that does not match the route, or a non-finite / non-positive limit. A
+    deadline-shaped SIGNATURE is NOT evidence of bounded/cancel-safe work -- Python
+    cannot preempt an arbitrary blocking callback -- so no preemption / hard bound of
+    arbitrary Python is claimed and no threads/queues/interruption are created here.
 
-    The route + finite limit is a typed CONTRACT, not a proof of the bound: the
-    provider-independent adapter boundary (serialized token count on an immutable final
-    payload, atomic ACL/forget revision/CAS, no late dispatch) is deferred to the C6/C7
-    wiring. C6/C7 INTEGRATION ACCEPTANCE CRITERIA -- what must be proven there before a
-    real adapter is wired (NOT claimed by this module):
+    The provider-independent adapter boundary (serialized token count on an immutable
+    final payload, atomic ACL/forget revision/CAS, no late dispatch) is deferred to the
+    C6/C7 wiring. C6/C7 INTEGRATION ACCEPTANCE CRITERIA -- what must be proven there
+    before a real adapter is wired (NOT claimed by this module):
 
-    1. every wired stage's ``fn`` IS (or delegates to) this module's concrete bounded
+    1. every wired stage's operation IS handled by this module's concrete bounded
        primitive for its declared route, with cooperative deadline checks;
-    2. the adapter HONORS its declared finite ``max_items`` limit (the batch/chunk count
-       can never exceed it);
+    2. the wired adapter HONORS its declared finite ``max_items`` limit end-to-end (the
+       real batch/chunk count can never exceed it);
     3. the downstream nonblocking enqueue never starts once ``dispatch_allowed`` is
        False or the deadline has expired.
 
-    Until then, stages with unknown routes (or a route that does not match the stage
+    Until then, stages with an unknown route (or a route that does not match the stage
     name) remain explicitly NON-EXECUTABLE: optional -> skipped, required -> refused."""
     route: str
-    fn: Callable[..., Any]
+    operation: Any
     max_items: int
 
     def __post_init__(self):
         if not isinstance(self.route, str) or self.route not in BOUNDED_STAGE_ROUTES:
             raise ValueError("unknown_bounded_stage_route")
+        expected = _ROUTE_OPERATION_TYPES[self.route]
+        if not isinstance(self.operation, expected):
+            raise ValueError("unknown_bounded_stage_operation")
         if (isinstance(self.max_items, bool) or not isinstance(self.max_items, int)
                 or self.max_items < 1):
             raise ValueError("invalid_bounded_stage_limit")
+
+
+class BoundedStageLimitExceeded(Exception):
+    """Raised by the stage executor (C4-R4) when a bounded stage's operation exceeds its
+    declared finite ``max_items`` limit -- the limit is ENFORCED, not decorative: an
+    oversize batch is rejected fail-closed (``stage_limit_exceeded:<stage>``), never
+    silently truncated and never reported as success."""
 
 
 def run_bounded_stages(stages: Sequence[Tuple[str, Any]],
@@ -326,17 +417,22 @@ def run_bounded_stages(stages: Sequence[Tuple[str, Any]],
     """Run the named local stages (e.g. ``lock``, ``sqlite_read``, ``render``) in order,
     each under the monotonic hard deadline.
 
-    CONTRACT (FIX-2 R4', narrowed further by C4-R3b): ONLY explicit typed bounded
-    stages -- :class:`BoundedStage` adapters declaring a CONCRETE LOCAL ROUTE from
-    :data:`BOUNDED_STAGE_ROUTES` (matching the stage name) and a finite batch/chunk
-    limit -- are executed. The signature of an arbitrary callable is NOT evidence of
-    bounded/cancel-safe work, and a route that does not match the stage name is not a
-    known route for that slot: an unknown stage is never called -- optional stages
-    (3-tuples ``(name, fn, True)``) are SKIPPED (listed in ``skipped``), required
-    stages fail closed with ``unbounded_stage:<name>``. No new threads/queues/preemption
-    and no hard bound of arbitrary Python: the bound is the adapter's own cooperative
-    checks (C6/C7 wiring proves the real adapters -- acceptance criteria on
-    :class:`BoundedStage`).
+    CONTRACT (FIX-2 R4', narrowed further by C4-R3b/R4): ONLY explicit typed bounded
+    stages -- :class:`BoundedStage` descriptors carrying a CONCRETE LOCAL ROUTE from
+    :data:`BOUNDED_STAGE_ROUTES` (matching the stage name), the matching TYPED OPERATION
+    DESCRIPTOR and a finite batch/chunk limit -- are executed, and the executor
+    dispatches ONLY to this module's concrete primitive of that route
+    (:func:`acquire_lock_bounded` / :func:`run_bounded_sqlite_read` /
+    :func:`run_chunked_render`), ENFORCING the finite ``max_items`` (lock: probe cap;
+    sqlite_read: returned-row cap; render: chunk cap, rejected BEFORE any rendering --
+    never silently truncated; an oversize batch is a typed ``stage_limit_exceeded``).
+    The signature of an arbitrary callable is NOT evidence of bounded/cancel-safe work,
+    and a route that does not match the stage name is not a known route for that slot:
+    an unknown stage is never called -- optional stages (3-tuples ``(name, stage,
+    True)``) are SKIPPED (listed in ``skipped``), required stages fail closed with
+    ``unbounded_stage:<name>``. No new threads/queues/preemption and no hard bound of
+    arbitrary Python: the bound is the primitive's own cooperative checks (C6/C7 wiring
+    proves the real adapters -- acceptance criteria on :class:`BoundedStage`).
 
     The deadline is checked BEFORE every stage: an expiry between steps stops the run
     with a typed ``deadline_exceeded:<stage>`` and the remaining stages are NOT
@@ -363,9 +459,13 @@ def run_bounded_stages(stages: Sequence[Tuple[str, Any]],
                 continue
             return StageRunResult(False, f"unbounded_stage:{name}", name,
                                   deadline.elapsed_ms(), tuple(skipped))
-        fn = raw.fn
         try:
-            returned = fn(deadline)
+            returned = _run_stage(raw, deadline)
+        except BoundedStageLimitExceeded:
+            # C4-R4: the declared finite max_items was ENFORCED and exceeded -- typed
+            # fail-closed rejection (never silently truncated, never a success)
+            return StageRunResult(False, f"stage_limit_exceeded:{name}", name,
+                                  deadline.elapsed_ms(), tuple(skipped))
         except Exception as exc:
             return StageRunResult(False, f"stage_error:{name}:{type(exc).__name__}", name,
                                   deadline.elapsed_ms(), tuple(skipped))
@@ -379,6 +479,37 @@ def run_bounded_stages(stages: Sequence[Tuple[str, Any]],
         return StageRunResult(False, "deadline_exceeded", None, deadline.elapsed_ms(),
                               tuple(skipped))
     return StageRunResult(True, "completed", None, deadline.elapsed_ms(), tuple(skipped))
+
+
+def _run_stage(stage: BoundedStage, deadline: AttachDeadline) -> Any:
+    """C4-R4: dispatch a typed bounded stage to this module's CONCRETE primitive for its
+    declared route -- the executor never invokes an arbitrary callback (there is none to
+    invoke: a :class:`BoundedStage` carries a typed operation descriptor, not ``fn``).
+
+    The finite ``max_items`` limit is ENFORCED per route:
+    * ``lock`` -> probe cap via :func:`acquire_lock_bounded` ``max_probes`` (typed
+      ``lock_probe_limit_exceeded`` on exhaustion);
+    * ``sqlite_read`` -> returned-row cap (checked after the bounded read; oversize is a
+      typed rejection, never a success);
+    * ``render`` -> chunk cap checked BEFORE any rendering (oversize is rejected, never
+      silently truncated -- a truncated batch could drop mandatory content)."""
+    op = stage.operation
+    if stage.route == "lock":
+        return acquire_lock_bounded(op.try_acquire, deadline, max_probes=stage.max_items)
+    if stage.route == "sqlite_read":
+        rows = run_bounded_sqlite_read(op.conn, op.sql, op.params, deadline,
+                                       op.progress_cycles)
+        if len(rows) > stage.max_items:
+            raise BoundedStageLimitExceeded(
+                f"sqlite_read returned {len(rows)} rows, over the finite limit "
+                f"{stage.max_items}")
+        return rows
+    # render
+    if len(op.chunks) > stage.max_items:
+        raise BoundedStageLimitExceeded(
+            f"render batch of {len(op.chunks)} chunks exceeds the finite limit "
+            f"{stage.max_items}")
+    return run_chunked_render(op.chunks, deadline)
 
 
 def _typed_result_failure(name: str, returned: Any) -> Optional[str]:
@@ -405,6 +536,19 @@ class BoundedDeadlineExceeded(Exception):
     (fail-closed: the bounded operation stops instead of continuing unbounded)."""
 
 
+class BoundedReadUncertainError(Exception):
+    """C4-R4: cleanup after a bounded read FAILED (progress-handler deactivation or
+    busy_timeout restore raised). The connection state is UNCERTAIN -- the read is a
+    typed FAILURE and NO rows are reported (a cleanup exception never returns a success,
+    even when the query itself completed).
+
+    DOCUMENTED CALLER CONTRACT: on ANY exception from :func:`run_bounded_sqlite_read`
+    the exclusive read-only connection is MARKED as uncertain and must be DISCARDED
+    (closed) by the caller -- it is never reused. When the operation body raised, its
+    ORIGINAL failure type/cause propagates unchanged (the cleanup failure is logged,
+    type only, and the same discard contract applies)."""
+
+
 def run_bounded_sqlite_read(conn: Any, sql: str, params: Sequence[Any] = (),
                             deadline: Optional[AttachDeadline] = None,
                             progress_cycles: int = 100) -> list:
@@ -426,18 +570,28 @@ def run_bounded_sqlite_read(conn: Any, sql: str, params: Sequence[Any] = (),
     * POST-READ expiry check (FIX-2 R5'): a read that COMPLETED past the bound is not
       success -- fail-closed even if the handler never fired.
 
-    ``progress_cycles`` must be a STRICT FINITE POSITIVE INT within the supported
-    range ``[1, _MAX_PROGRESS_CYCLES]``, validated BEFORE any DB access (FIX-2 R5' /
-    C4-R3a): ``0``/negative/bool/non-int/above-INT_MAX are REFUSED with ``ValueError``
-    before the connection is touched -- ``cycles=0`` would DISABLE the progress handler
-    and a value above INT_MAX overflows the handler setup (OverflowError AFTER the
-    bounded busy_timeout was set, leaking it onto the connection). There is no silent
-    safe-default here: an unsupported value is a typed rejection (the raw value is
-    never echoed into the log).
+    ``progress_cycles`` must be a STRICT FINITE POSITIVE INT within the SMALL supported
+    range ``[1, _MAX_PROGRESS_CYCLES]`` (cap 1000 = 10x the default interval 100 -- the
+    handler must tick often enough to bound a scan inside the attach budget), validated
+    BEFORE any DB access (FIX-2 R5' / C4-R3a / C4-R4): ``0``/negative/bool/non-int/above
+    the cap (INCLUDING the C signed INT_MAX) are REFUSED with ``ValueError`` before the
+    connection is touched -- ``cycles=0`` would DISABLE the progress handler, and a huge
+    interval would never fire inside any attach deadline (or overflow the handler setup
+    with OverflowError AFTER the bounded busy_timeout was set, leaking it onto the
+    connection). There is no silent safe-default here: an unsupported value is a typed
+    rejection (the raw value is never echoed into the log).
 
     The setup (bounded busy_timeout + progress handler) runs inside the protected
     cleanup path (C4-R3a): a partial setup failure still restores ``busy_timeout``
-    and removes the handler -- no state spill on partial failure.
+    and removes the handler -- no state spill on partial failure. Cleanup is attempted
+    UNCONDITIONALLY and INDEPENDENTLY (C4-R4): handler deactivation runs even when the
+    setup threw midway (a partially installed handler is still removed), and a failing
+    deactivation never skips the busy_timeout restore. A FAILED cleanup leaves the
+    connection state UNCERTAIN: the read is a typed failure (:exc:
+    ``BoundedReadUncertainError``) and NO rows are reported. DOCUMENTED CALLER CONTRACT:
+    on ANY exception from this helper the exclusive read-only connection must be
+    DISCARDED (closed) by the caller -- never reused. When the body raised, its
+    ORIGINAL failure type/cause propagates unchanged.
 
     Fail-closed when the deadline is unstarted or already consumed (the DB is not
     touched)."""
@@ -459,7 +613,7 @@ def run_bounded_sqlite_read(conn: Any, sql: str, params: Sequence[Any] = (),
     # save the connection's current busy_timeout: the temporary bounded value must not
     # spill onto the live shared connection (FIX-2 R5')
     prev_busy_timeout = int(conn.execute("PRAGMA busy_timeout").fetchone()[0])
-    handler_installed = False
+    cleanup_failures = []
     try:
         # C4-R3a: the WHOLE setup (bounded busy_timeout + progress handler) lives inside
         # the protected cleanup path -- a partial setup failure (e.g. the handler raising
@@ -476,7 +630,6 @@ def run_bounded_sqlite_read(conn: Any, sql: str, params: Sequence[Any] = (),
             conn.set_progress_handler(_progress, progress_cycles)
         else:
             conn.setprogress_handler(progress_cycles, _progress)
-        handler_installed = True
         rows = None
         cur = conn.execute(sql, params)
         try:
@@ -490,25 +643,36 @@ def run_bounded_sqlite_read(conn: Any, sql: str, params: Sequence[Any] = (),
             raise BoundedDeadlineExceeded("deadline_exceeded:during_read") from exc
         raise
     finally:
-        # deactivate the handler AND restore busy_timeout: no late effect / state spill
-        # on the shared connection (C4-R3a: each step protected, so a failing
-        # deactivation cannot skip the busy_timeout restore)
-        if handler_installed:
-            try:
-                if hasattr(conn, "set_progress_handler"):
-                    conn.set_progress_handler(None, 0)
-                else:
-                    conn.setprogress_handler(0, None)
-            except Exception as exc:
-                # log the TYPE only: the original outcome must still propagate
-                logger.warning("progress-handler deactivation failed (type %s) on the "
-                               "exclusive read-only connection", type(exc).__name__)
+        # C4-R4: BOTH cleanup steps are attempted UNCONDITIONALLY and INDEPENDENTLY
+        # (each in its own try): deactivation runs even when the setup threw midway --
+        # a partially installed handler is still removed (repro: a setup RuntimeError
+        # left the handler installed), and a failing deactivation never skips the
+        # busy_timeout restore. No late effect / state spill on the shared connection.
+        try:
+            if hasattr(conn, "set_progress_handler"):
+                conn.set_progress_handler(None, 0)
+            else:
+                conn.setprogress_handler(0, None)
+        except Exception as exc:
+            # log the TYPE only: the original outcome must still propagate
+            cleanup_failures.append(f"handler_deactivation:{type(exc).__name__}")
+            logger.warning("progress-handler deactivation failed (type %s) on the "
+                           "exclusive read-only connection", type(exc).__name__)
         try:
             conn.execute("PRAGMA busy_timeout = %d" % prev_busy_timeout)
         except Exception as exc:
             # log the TYPE only: never mask the setup/read outcome with a cleanup error
+            cleanup_failures.append(f"busy_timeout_restore:{type(exc).__name__}")
             logger.warning("busy_timeout restore failed (type %s) on the exclusive "
                            "read-only connection", type(exc).__name__)
+    # C4-R4: a failed cleanup leaves the connection state UNCERTAIN -- typed FAILED read,
+    # NO rows are reported (repro: a cleanup exception used to still return the rows).
+    # If the body raised instead, THIS code never runs: the ORIGINAL failure type/cause
+    # propagates unchanged (the same documented discard contract applies to it).
+    if cleanup_failures:
+        raise BoundedReadUncertainError(
+            "bounded read cleanup failed (" + ";".join(cleanup_failures) + ") -- "
+            "connection state uncertain; discard this exclusive connection")
     # FIX-2 R5': post-read expiry check -- a read completing past the bound is failure,
     # never success (covers queries that finish between handler ticks)
     if deadline.expired():
