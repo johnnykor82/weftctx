@@ -130,6 +130,33 @@ the bound). The text marker stays ONE latest-only bounded record
 (``{payload, updated_at}``, overwritten — never a queue); the module stores
 no prompt text of its own.
 
+C3-R2b closes the completion/admission/job-generation binding
+(REQ-05-22/23/56):
+
+  * completion is bound to the EXACT, MANDATORY admitted generation —
+    ``complete``/``complete_local`` REQUIRE the ``generation`` the admission
+    decision carried (``AdmissionDecision.generation``); there is NO unbound
+    completion and a stale generation never removes a newer permit;
+  * LOCAL worker ended and REMOTE provider ended evidence are SEPARATE typed
+    paths: ``complete`` is the remote provider end (verifier-accepted
+    ``ProviderProof``, releases ONLY with the holder PROVEN gone), and
+    ``complete_local`` is the explicit CPU-only local worker end (typed
+    ``LocalWorkerEnd``, custody process only) — nothing is guessed by
+    timeout anywhere;
+  * the owner fd is CUSTODY, NOT worker completion: a verified remote proof
+    while the local lifecycle is still active (fd held) NEVER releases; a
+    local end claimed by a non-custodian denies; unknown/foreign/stale
+    evidence denies and the permit/quarantine holds;
+  * authority interfaces used in the VOICE admit path have NONBLOCKING
+    SNAPSHOT semantics (``ReadinessAuthority.readiness_snapshot``) — the
+    voice path never performs a blocking readiness/provider lookup and never
+    adds a wait.
+
+The actual readiness/provider/WORKER authority wiring is tested separately
+at C7/C10 (provider/readiness) and G3 (worker end); real speculative heavy
+remains DISABLED until then — tests inject fakes, the primitive claims no
+end-to-end host proof.
+
 Boundary with later C tasks: config keys (``context_prepare.cap``,
 ``heavy_speculative``) are C5; the real wiring of prepare/attach and the
 host-side foreground/per-op signals are C6/C7/C10. Without an authoritative
@@ -166,7 +193,7 @@ __all__ = [
     "CoordinatorError", "coordinator_home",
     "ScopeAuthority", "CoordinatorScope", "registered_scope",
     "HostReadiness", "ReadinessAuthority",
-    "ProviderProof", "CompletionVerifier",
+    "ProviderProof", "CompletionVerifier", "LocalWorkerEnd",
     "REASON_OK", "REASON_BUSY", "REASON_FOREGROUND", "REASON_QUARANTINED",
     "REASON_LOCK_ERROR", "REASON_STATE_ERROR", "REASON_DISABLED", "REASON_BAD_REQUEST",
     "REASON_UNAVAILABLE",
@@ -353,9 +380,19 @@ class ReadinessAuthority:
     missing/untyped authority means the signal is LOST/UNKNOWN -> heavy
     admission DENIES fail-closed. The trust boundary is the same-machine host
     that injects the authority (same pattern as ``ScopeAuthority``).
+
+    C3-R2b: ``readiness_snapshot()`` is the NONBLOCKING SNAPSHOT of the same
+    signal — an instantaneous last-known answer that NEVER blocks and never
+    performs a provider lookup. It is the interface the VOICE admit path is
+    allowed to call (the voice path must not wait on the latency path); the
+    text background path keeps the ``readiness()`` poll. A missing, untyped,
+    erroring or non-READY snapshot denies exactly like a lost poll signal.
     """
 
     def readiness(self) -> HostReadiness:
+        raise NotImplementedError
+
+    def readiness_snapshot(self) -> HostReadiness:
         raise NotImplementedError
 
 
@@ -682,7 +719,8 @@ class HeavyOutcome(enum.Enum):
 
 
 class ProviderProof:
-    """Typed provider-task evidence BOUND to one admitted job (C3b-2).
+    """Typed REMOTE provider-task end evidence BOUND to one admitted job
+    (C3b-2, C3-R2b: the remote half of the local/remote evidence split).
 
     The proof carries the permit's ``job_id`` and ``generation`` (the permit
     record is regenerated on every re-admission of the same job_id), the
@@ -709,6 +747,37 @@ class ProviderProof:
         self.evidence = evidence
 
 
+class LocalWorkerEnd:
+    """Typed LOCAL worker-end evidence BOUND to one admitted generation
+    (C3-R2b: the local half of the local/remote evidence split).
+
+    The explicit CPU-only path: the local worker of an admitted job reported
+    ITS OWN end, bound to the exact ``job_id`` + ``generation`` of the
+    admission it belongs to. This is LOCAL lifecycle evidence ONLY — it never
+    proves a remote provider task ended (that is ``ProviderProof`` + the
+    injected verifier), and it is only accepted from the custody process that
+    holds the permit fd. The actual worker-end authority wiring is the C7/G3
+    gate; production heavy stays disabled until then.
+    """
+
+    __slots__ = ("job_id", "generation", "outcome", "evidence")
+
+    def __init__(self, job_id: str, generation: int,
+                 outcome: HeavyOutcome, evidence: str):
+        if not isinstance(job_id, str) or not _JOB_ID_RE.match(job_id):
+            raise ValueError(f"local end job_id invalid: {job_id!r}")
+        if type(generation) is not int or generation < 1:
+            raise ValueError(f"local end generation must be a positive int, got {generation!r}")
+        if not isinstance(outcome, HeavyOutcome):
+            raise ValueError(f"local end outcome must be a HeavyOutcome, got {outcome!r}")
+        if not isinstance(evidence, str) or not evidence.strip():
+            raise ValueError("local end evidence must be a non-empty string")
+        self.job_id = job_id
+        self.generation = generation
+        self.outcome = outcome
+        self.evidence = evidence
+
+
 class CompletionVerifier:
     """Typed host-injected verifier of provider-task evidence (C3b-2).
 
@@ -726,19 +795,27 @@ class CompletionVerifier:
 
 
 class AdmissionDecision:
-    """The typed result of one admission decision (allowed or a deny reason)."""
+    """The typed result of one admission decision (allowed or a deny reason).
 
-    __slots__ = ("allowed", "reason", "job_id", "kind")
+    C3-R2b: an ALLOWED decision carries the exact admitted ``generation`` —
+    the completion binding the worker must use (``complete``/
+    ``complete_local`` REQUIRE it). Denied decisions carry ``None``.
+    """
 
-    def __init__(self, allowed: bool, reason: str, job_id: str, kind: str):
+    __slots__ = ("allowed", "reason", "job_id", "kind", "generation")
+
+    def __init__(self, allowed: bool, reason: str, job_id: str, kind: str,
+                 generation: Optional[int] = None):
         self.allowed = allowed
         self.reason = reason
         self.job_id = job_id
         self.kind = kind
+        self.generation = generation
 
     def __repr__(self) -> str:
         return (f"AdmissionDecision(allowed={self.allowed}, reason={self.reason!r}, "
-                f"job_id={self.job_id!r}, kind={self.kind!r})")
+                f"job_id={self.job_id!r}, kind={self.kind!r}, "
+                f"generation={self.generation!r})")
 
 
 def _default_state(host_identity: str) -> Dict[str, Any]:
@@ -820,6 +897,15 @@ class HeavyCoordinator:
     ANY other value (None included) means ``complete`` DENIES every release:
     a non-empty evidence string alone is NOT authoritative, and production
     heavy stays disabled until the actual provider proof (C7/C10).
+
+    C3-R2b completion binding: ``complete`` (REMOTE provider end) and
+    ``complete_local`` (LOCAL worker end, explicit CPU-only typed path) both
+    REQUIRE the exact admitted ``generation`` from the admission decision.
+    The owner fd is custody, NOT worker completion: a verified remote proof
+    releases ONLY with the holder proven gone, and a local end is accepted
+    ONLY from the custody process. Unknown/foreign/stale evidence denies;
+    the permit/quarantine holds. The voice admit path uses the authority's
+    NONBLOCKING ``readiness_snapshot`` — never a blocking provider lookup.
     """
 
     def __init__(self, scope: Optional[CoordinatorScope] = None, cap: int = 1,
@@ -859,8 +945,10 @@ class HeavyCoordinator:
         Never raises and never fails open: every uncertainty (lock error,
         corrupt state, quarantined permit, live foreground/manual op, cap
         reached, missing/lost readiness authority) is a typed DENY. On ALLOW
-        the permit flock is already held; the job must end through
-        ``complete`` with an authoritative outcome.
+        the permit flock is already held and the decision carries the exact
+        admitted ``generation``; the job must end through ``complete``
+        (remote provider end) or ``complete_local`` (local worker end) bound
+        to that generation.
 
         C3c-1: ``admit("voice")`` NEVER waits — the mutex acquisition is ONE
         non-blocking attempt (a contended mutex is an immediate ``busy``
@@ -902,8 +990,15 @@ class HeavyCoordinator:
             #    signal proceeds. Missing authority was denied in admit();
             #    here an UNAVAILABLE / unknown / erroring signal is a typed
             #    deny recorded durably (epoch bump), never read as idle.
+            # C3-R2b: the VOICE path calls the NONBLOCKING SNAPSHOT
+            # (readiness_snapshot) — never a blocking readiness/provider
+            # lookup, so no wait is added to the voice latency path; the text
+            # background path keeps the readiness() poll.
             try:
-                signal = self.readiness.readiness()
+                if voice_skip:
+                    signal = self.readiness.readiness_snapshot()
+                else:
+                    signal = self.readiness.readiness()
             except Exception as exc:      # lost signal -> fail-closed, not idle
                 _warn_once("readiness", exc)
                 signal = None
@@ -972,35 +1067,43 @@ class HeavyCoordinator:
                 raise
             with self._fds_guard:
                 self._permits[job_id] = handle
-            return AdmissionDecision(True, REASON_OK, job_id, kind)
+            # C3-R2b: the decision carries the exact admitted generation —
+            # the completion binding the worker must use.
+            return AdmissionDecision(True, REASON_OK, job_id, kind, generation)
 
     # ---------------------------------------------------------------- complete
 
     def complete(self, job_id: str, outcome: HeavyOutcome, evidence: str, *,
-                 generation: Optional[int] = None) -> bool:
-        """Release a permit ONLY on a VERIFIED authoritative completion (C3b-2).
+                 generation: int) -> bool:
+        """Release a permit ONLY on a VERIFIED REMOTE provider end (C3-R2b).
 
-        ``outcome`` must be COMPLETED or FAILED and ``evidence`` a non-empty
-        string; empty/missing evidence raises ``ValueError`` and leaves the
-        state untouched (fail-closed). The string alone is NOT authoritative:
-        a typed ``ProviderProof`` bound to the permit's job_id + generation
-        must be accepted by the injected ``CompletionVerifier`` (literal
-        ``True``). ``generation`` (optional) pins the proof to one specific
-        admission — a stale generation NEVER removes a newer permit.
+        ``outcome`` must be COMPLETED or FAILED, ``evidence`` a non-empty
+        string and ``generation`` the EXACT admitted generation the
+        admission decision carried — the generation binding is MANDATORY
+        (C3-R2b): a bad/missing binding raises ``ValueError``/``TypeError``
+        and a stale generation NEVER removes a newer permit. The string alone
+        is NOT authoritative: a typed ``ProviderProof`` bound to the permit's
+        job_id + generation must be accepted by the injected
+        ``CompletionVerifier`` (literal ``True``).
 
-        Release happens ONLY on (a) actual local worker completion — this
-        process holds the permit fd (the owner token) — or (b) recovery with
-        the holder PROVEN gone (flock free) AND the verified remote end. A
-        verified remote end with a still-running holder does NOT release:
-        the permit stays busy. fd close + state write + unlink are atomic
-        under the SAME mutex. No verifier -> DENY (production heavy stays
-        disabled until the real provider proof). Returns False on any deny,
-        unknown/already-released job, or stale generation.
+        The owner fd is CUSTODY, NOT worker completion: a verified remote end
+        releases ONLY when the local lifecycle is PROVEN gone (holder flock
+        free). Remote proof alone while the local worker lifecycle is still
+        active NEVER releases — the local worker must end through
+        ``complete_local`` (or die, leaving recovery to this path). fd close
+        + state write + unlink are atomic under the SAME mutex. No verifier
+        -> DENY (production heavy stays disabled until the real provider
+        proof, C7/C10). Returns False on any deny, unknown/already-released
+        job, stale generation, or a still-active local lifecycle.
         """
         if not isinstance(outcome, HeavyOutcome):
             raise ValueError(f"outcome must be a HeavyOutcome, got {outcome!r}")
         if not isinstance(evidence, str) or not evidence.strip():
             raise ValueError("authoritative evidence is required to release a permit")
+        if type(generation) is not int or generation < 1:
+            raise ValueError(
+                "the exact admitted generation is required to complete a job, "
+                f"got {generation!r}")
         with self._mutex():
             state = self._read_state()
             rec = state["permits"].get(job_id)
@@ -1009,7 +1112,7 @@ class HeavyCoordinator:
             gen = rec.get("generation")
             if type(gen) is not int or gen < 1:
                 return False              # unbound record -> fail-closed deny
-            if generation is not None and generation != gen:
+            if generation != gen:
                 return False              # stale proof: a newer permit lives
             if self.verifier is None:
                 return False              # C3b-2: no verifier -> deny, no release
@@ -1021,12 +1124,11 @@ class HeavyCoordinator:
                 verified = False
             if verified is not True:
                 return False              # unverified provider end: no release
-            holder_alive = self._holder_alive(job_id)
-            with self._fds_guard:
-                owned_here = job_id in self._permits
-            if holder_alive and not owned_here:
-                # The remote end may be verified, but the actual worker is
-                # still running elsewhere: NEVER unlink / free the slot.
+            if self._holder_alive(job_id):
+                # C3-R2b: the local lifecycle is still active (the owner fd
+                # is custody, NOT worker completion): a verified remote end
+                # ALONE never frees the slot — the local worker must end
+                # through complete_local, or die and leave recovery here.
                 return False
             # Release: fd + state atomically under the SAME mutex.
             del state["permits"][job_id]
@@ -1037,6 +1139,60 @@ class HeavyCoordinator:
                 os.remove(self._permit_path(job_id))
             except OSError:
                 pass  # already gone / unlinked by a cross-process complete
+            return True
+
+    def complete_local(self, job_id: str, outcome: HeavyOutcome, evidence: str, *,
+                       generation: int) -> bool:
+        """Release a permit on the explicit CPU-only LOCAL worker end (C3-R2b).
+
+        The LOCAL half of the local/remote evidence split: the local worker
+        of an admitted job reports ITS OWN end through the typed
+        ``LocalWorkerEnd`` evidence bound to the EXACT admitted generation
+        (mandatory — same binding rules as ``complete``). Accepted ONLY from
+        the CUSTODY process that holds the permit fd: a local end claimed by
+        any other instance is unknown evidence -> DENY, the permit/quarantine
+        holds. No remote provider task is proven by this path (that is
+        ``complete``); no timeout is ever guessed. The actual worker-end
+        authority wiring is the C7/G3 gate — production heavy stays disabled
+        until then. Returns False on any deny, unknown/already-released job
+        or stale generation.
+        """
+        if not isinstance(outcome, HeavyOutcome):
+            raise ValueError(f"outcome must be a HeavyOutcome, got {outcome!r}")
+        if not isinstance(evidence, str) or not evidence.strip():
+            raise ValueError("authoritative evidence is required to release a permit")
+        if type(generation) is not int or generation < 1:
+            raise ValueError(
+                "the exact admitted generation is required to complete a job, "
+                f"got {generation!r}")
+        with self._mutex():
+            state = self._read_state()
+            rec = state["permits"].get(job_id)
+            if rec is None or rec["state"] not in PERMIT_STATES:
+                return False
+            gen = rec.get("generation")
+            if type(gen) is not int or gen < 1:
+                return False              # unbound record -> fail-closed deny
+            if generation != gen:
+                return False              # stale evidence: a newer permit lives
+            with self._fds_guard:
+                owned_here = job_id in self._permits
+            if not owned_here:
+                # C3-R2b: the owner fd is custody — a LOCAL end claimed by a
+                # non-custodian is unknown evidence: deny, nothing released.
+                return False
+            # Typed local-end evidence bound to the exact admission (the
+            # constructor validates the binding; a bad binding raises).
+            LocalWorkerEnd(job_id, generation, outcome, evidence)
+            # Release: fd + state atomically under the SAME mutex.
+            del state["permits"][job_id]
+            state["seq"] += 1
+            self._write_state(state)
+            self._close_permit(job_id, None)
+            try:
+                os.remove(self._permit_path(job_id))
+            except OSError:
+                pass  # already gone / unlinked
             return True
 
     # ------------------------------------------------------------ cooperative cancel

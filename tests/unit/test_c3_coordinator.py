@@ -54,6 +54,19 @@ namespace, never automatic re-init), host identity continuity fail-closed,
 and safe regular-file I/O (symlinked lock/temp/state/permit never followed
 or chmod'ed through). Offline synthetic only; the actual authoritative host
 configuration is the C10 wiring (safe disabled seam, no end-to-end claim).
+
+C3-R2b: completion/admission/job-generation binding — completion is bound to
+the EXACT MANDATORY admitted generation (the admission decision carries it);
+LOCAL worker ended (typed LocalWorkerEnd, custody-only complete_local, the
+explicit CPU-only path) and REMOTE provider ended (verifier-accepted
+ProviderProof, release ONLY with the holder proven gone) evidence are
+SEPARATE; the owner fd is custody, NOT worker completion — a verified remote
+proof alone while the local lifecycle is active never releases, and unknown/
+foreign/stale evidence denies with the permit/quarantine holding; no timeout
+is ever guessed. The VOICE admit path uses the authority's NONBLOCKING
+readiness_snapshot — never a blocking provider lookup, no new wait. The
+actual readiness/provider/worker authority wiring is tested separately at
+C7/C10 and G3; real speculative heavy stays disabled (fakes injected here).
 """
 import os
 import pathlib
@@ -71,6 +84,7 @@ from weftctx.coordinator import (
     HeavyCoordinator, HeavyOutcome, CoordinatorError, coordinator_home,
     ScopeAuthority, CoordinatorScope, registered_scope,
     HostReadiness, ReadinessAuthority, ProviderProof, CompletionVerifier,
+    LocalWorkerEnd,
     REASON_BAD_REQUEST, REASON_BUSY, REASON_DISABLED, REASON_FOREGROUND,
     REASON_LOCK_ERROR, REASON_OK, REASON_QUARANTINED, REASON_STATE_ERROR,
     REASON_UNAVAILABLE,
@@ -118,6 +132,13 @@ class MockReadinessAuthority(ReadinessAuthority):
         self.signal = HostReadiness.READY
 
     def readiness(self):
+        if isinstance(self.signal, BaseException):
+            raise self.signal
+        return self.signal
+
+    def readiness_snapshot(self):
+        # C3-R2b: NONBLOCKING snapshot for the voice admit path — same
+        # current signal, answered instantly (never a blocking lookup).
         if isinstance(self.signal, BaseException):
             raise self.signal
         return self.signal
@@ -181,6 +202,7 @@ class _Roots(ScopeAuthority):
                                                  # continuity across processes)
 class _Ready(ReadinessAuthority):
     def readiness(self): return HostReadiness.READY
+    def readiness_snapshot(self): return HostReadiness.READY   # C3-R2b nonblocking
 class _Verifier(CompletionVerifier):
     def verify(self, proof): return True
 state_dir = sys.argv[1]
@@ -195,7 +217,10 @@ print(("ALLOWED" if d.allowed else "DENIED:" + d.reason), d.job_id, flush=True)
 if d.allowed:
     line = sys.stdin.readline().strip()
     if line == "go":
-        ok = coord.complete(d.job_id, HeavyOutcome.COMPLETED, sys.argv[5])
+        # C3-R2b: the child IS the worker/custodian — its own end is the
+        # typed LOCAL worker end, bound to the exact admitted generation.
+        ok = coord.complete_local(d.job_id, HeavyOutcome.COMPLETED,
+                                  sys.argv[5], generation=d.generation)
         print("COMPLETED" if ok else "COMPLETE-FAILED", flush=True)
 """
 
@@ -203,7 +228,8 @@ CHILD_ONCE = CHILD_SCOPE_BOOT + """
 kind, profile, db = sys.argv[2:5]
 d = coord.admit(kind, profile_id=profile, db_path=db)
 if d.allowed:
-    ok = coord.complete(d.job_id, HeavyOutcome.COMPLETED, sys.argv[5])
+    ok = coord.complete_local(d.job_id, HeavyOutcome.COMPLETED,
+                              sys.argv[5], generation=d.generation)
     print("ALLOWED-COMPLETED" if ok else "COMPLETE-FAILED", flush=True)
 else:
     print("DENIED:" + d.reason, flush=True)
@@ -319,7 +345,8 @@ def test_cross_profiles_databases_share_one_namespace_in_process(coord):
     second = HeavyCoordinator(coord.scope, readiness=MockReadinessAuthority())
     denied = second.admit("text", profile_id="prof-2", db_path="/stand/db2/plugin.db")
     assert not denied.allowed and denied.reason == REASON_BUSY
-    assert coord.complete(first.job_id, HeavyOutcome.COMPLETED, EVIDENCE)
+    assert coord.complete_local(first.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                                generation=first.generation)
     assert second.admit("text", profile_id="prof-2",
                         db_path="/stand/db2/plugin.db").allowed
 
@@ -346,7 +373,8 @@ def test_two_profiles_different_env_share_one_registered_scope(monkeypatch, tmp_
     assert d1.allowed and d1.reason == REASON_OK
     d2 = second.admit("text", profile_id="prof-b", db_path=str(tmp_path / "db-b" / "p.db"))
     assert not d2.allowed and d2.reason == REASON_BUSY   # machine-wide cap=1 shared
-    assert first.complete(d1.job_id, HeavyOutcome.COMPLETED, EVIDENCE)
+    assert first.complete_local(d1.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                                generation=d1.generation)
     assert second.admit("text", profile_id="prof-b",
                         db_path=str(tmp_path / "db-b" / "p.db")).allowed
 
@@ -510,21 +538,27 @@ def test_crash_quarantines_the_permit_and_denies_new_heavy(tmp_path):
         assert not denied.allowed and denied.reason == REASON_QUARANTINED
         snapshot = coord.snapshot()
         assert snapshot["permits"][job_id]["state"] == "quarantined"
+        gen = snapshot["permits"][job_id]["generation"]
 
-        # Recovery ONLY with authoritative evidence.
+        # Recovery ONLY with authoritative evidence bound to the exact
+        # generation (C3-R2b: the generation binding is mandatory).
         with pytest.raises(ValueError):
-            coord.complete(job_id, HeavyOutcome.COMPLETED, "")
+            coord.complete(job_id, HeavyOutcome.COMPLETED, "", generation=gen)
         with pytest.raises(ValueError):
-            coord.complete(job_id, HeavyOutcome.COMPLETED, "   ")
+            coord.complete(job_id, HeavyOutcome.COMPLETED, "   ", generation=gen)
+        with pytest.raises(ValueError):
+            coord.complete(job_id, HeavyOutcome.COMPLETED, EVIDENCE, generation=0)
         still = coord.admit("text", profile_id="prof-new")
         assert not still.allowed and still.reason == REASON_QUARANTINED
 
-        assert coord.complete(job_id, HeavyOutcome.COMPLETED, EVIDENCE)
+        assert coord.complete(job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                              generation=gen)
         after = coord.snapshot()
         assert job_id not in after["permits"]
         recovered = coord.admit("text", profile_id="prof-new", db_path="/stand/new.db")
         assert recovered.allowed and recovered.reason == REASON_OK
-        coord.complete(recovered.job_id, HeavyOutcome.COMPLETED, EVIDENCE)
+        coord.complete_local(recovered.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                             generation=recovered.generation)
     finally:
         if child.poll() is None:
             child.kill()
@@ -545,7 +579,8 @@ def test_queued_and_active_foreground_block_admission(coord):
     coord.clear_foreground("op-manual")
     allowed = coord.admit("text", profile_id="prof-1")
     assert allowed.allowed and allowed.reason == REASON_OK
-    coord.complete(allowed.job_id, HeavyOutcome.COMPLETED, EVIDENCE)
+    coord.complete_local(allowed.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                         generation=allowed.generation)
 
 
 def test_late_foreground_does_not_preempt_a_running_heavy(coord):
@@ -560,7 +595,8 @@ def test_late_foreground_does_not_preempt_a_running_heavy(coord):
     second = coord.admit("text", profile_id="prof-2")
     assert not second.allowed and second.reason == REASON_FOREGROUND
     coord.clear_foreground("op-llm")
-    coord.complete(running.job_id, HeavyOutcome.COMPLETED, EVIDENCE)
+    coord.complete_local(running.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                         generation=running.generation)
 
 
 def test_foreground_signal_validation(coord):
@@ -584,16 +620,22 @@ def test_cooperative_cancel_holds_slot_until_authoritative_end(coord):
     # The worker has NOT exited: the slot is still held (no preemption, no kill).
     blocked = coord.admit("text", profile_id="prof-2")
     assert not blocked.allowed and blocked.reason == REASON_BUSY
-    # Worker exits and reports the authoritative remote end -> slot released.
-    assert coord.complete(first.job_id, HeavyOutcome.FAILED,
-                          "provider-task=synthetic;status=confirmed-failed")
+    # Worker exits and reports its authoritative LOCAL end (typed, bound to
+    # the exact admitted generation) -> slot released.
+    assert coord.complete_local(first.job_id, HeavyOutcome.FAILED,
+                                "worker=synthetic;status=exited",
+                                generation=first.generation)
     second = coord.admit("text", profile_id="prof-2")
     assert second.allowed
-    coord.complete(second.job_id, HeavyOutcome.COMPLETED, EVIDENCE)
+    coord.complete_local(second.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                         generation=second.generation)
     # Unknown jobs: cancel is a no-op False, never touches other records.
     assert coord.request_cancel("no-such-job") is False
     assert coord.cancel_requested("no-such-job") is False
-    assert coord.complete("no-such-job", HeavyOutcome.COMPLETED, EVIDENCE) is False
+    assert coord.complete("no-such-job", HeavyOutcome.COMPLETED, EVIDENCE,
+                          generation=1) is False
+    assert coord.complete_local("no-such-job", HeavyOutcome.COMPLETED, EVIDENCE,
+                                generation=1) is False
 
 
 # ---------------------------------- (9) text latest-only marker (AC-05-22a)
@@ -631,10 +673,12 @@ def test_voice_skips_immediately_when_busy_and_pends_nothing(coord):
     pending_voice = [rec for rec in coord.snapshot()["permits"].values()
                      if rec["kind"] == "voice"]
     assert pending_voice == []                          # voice pending = 0
-    coord.complete(busy.job_id, HeavyOutcome.COMPLETED, EVIDENCE)
+    coord.complete_local(busy.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                         generation=busy.generation)
     free = coord.admit("voice", profile_id="prof-2")
     assert free.allowed and free.reason == REASON_OK
-    coord.complete(free.job_id, HeavyOutcome.COMPLETED, EVIDENCE)
+    coord.complete_local(free.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                         generation=free.generation)
 
 
 # --------------------- (11) isolated cancellation, no global kill (AC-05-56b, offline)
@@ -648,7 +692,8 @@ def test_cancellation_is_isolated_and_nothing_global_is_killed(coord, monkeypatc
     coord.request_cancel(first.job_id)
     coord.signal_foreground("op-1", "active")
     coord.clear_foreground("op-1")
-    coord.complete(first.job_id, HeavyOutcome.COMPLETED, EVIDENCE)
+    coord.complete_local(first.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                         generation=first.generation)
     assert kill_calls == []                             # no global process kill
     # The whole lifecycle touched ONLY the coordinator's own namespace.
     entries = set(os.listdir(coord.state_dir))
@@ -694,7 +739,8 @@ def test_strict_cap_one_is_the_only_enabled_value(tmp_path):
     assert first.allowed and first.reason == REASON_OK
     second = one.admit("text", profile_id="prof-2")   # cap=1 -> single slot
     assert not second.allowed and second.reason == REASON_BUSY
-    assert one.complete(first.job_id, HeavyOutcome.COMPLETED, EVIDENCE)
+    assert one.complete_local(first.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                              generation=first.generation)
     assert one.admit("text", profile_id="prof-2").allowed
 
 
@@ -728,9 +774,14 @@ def test_bad_requests_deny_without_raising(coord):
     job = coord.admit("text", profile_id="prof-1")
     assert job.allowed
     with pytest.raises(ValueError):
-        coord.complete(job.job_id, "completed", EVIDENCE)   # not a HeavyOutcome
+        coord.complete(job.job_id, "completed", EVIDENCE,   # not a HeavyOutcome
+                       generation=job.generation)
+    with pytest.raises(ValueError):
+        coord.complete_local(job.job_id, "completed", EVIDENCE,
+                             generation=job.generation)
     assert coord.snapshot()["permits"][job.job_id]["state"] == "in_flight"
-    coord.complete(job.job_id, HeavyOutcome.COMPLETED, EVIDENCE)
+    coord.complete_local(job.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                         generation=job.generation)
 
 
 # --------- C3a-3 (FIX-1 Regression 5): durable state — registered first-init
@@ -856,7 +907,8 @@ def test_explicit_ready_signal_admits_and_is_recorded(tmp_path):
     assert snap["readiness"]["state"] == "ready"
     assert snap["readiness"]["epoch"] >= 1               # authority epoch recorded
     assert snap["permits"][d.job_id]["epoch"] == snap["readiness"]["epoch"]
-    c.complete(d.job_id, HeavyOutcome.COMPLETED, EVIDENCE)
+    c.complete_local(d.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                     generation=d.generation)
 
 
 def test_unavailable_signal_denies_and_is_recorded_durably(tmp_path):
@@ -888,14 +940,17 @@ def test_lost_readiness_signal_mid_flight_fails_closed(tmp_path):
     # The running holder is untouched (no preemption); recovery once ready again.
     assert c.snapshot()["permits"][first.job_id]["state"] == "in_flight"
     auth.signal = HostReadiness.READY
-    assert c.complete(first.job_id, HeavyOutcome.COMPLETED, EVIDENCE)
+    assert c.complete_local(first.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                            generation=first.generation)
     assert c.admit("text", profile_id="prof-2").allowed
 
 
 # --------- C3b-2 (FIX-1 Regression 4): provider completion is VERIFIED —
 # --------- a nonempty string is not authoritative; a foreign instance cannot
-# --------- release a live permit; release only on actual worker completion or
-# --------- a proven-gone holder with a verifier-accepted remote end.
+# --------- release a live permit; C3-R2b: release only on the typed LOCAL
+# --------- worker end (custody) or a proven-gone holder with a
+# --------- verifier-accepted remote end — a remote proof ALONE never frees
+# --------- an active local lifecycle.
 
 
 def test_foreign_instance_cannot_complete_a_live_permit(tmp_path):
@@ -908,17 +963,24 @@ def test_foreign_instance_cannot_complete_a_live_permit(tmp_path):
     # string used to free the slot while the original holder was alive.
     no_verifier = HeavyCoordinator(scope, readiness=MockReadinessAuthority())
     assert no_verifier.complete(d1.job_id, HeavyOutcome.COMPLETED,
-                                "not verified provider end") is False
+                                "not verified provider end",
+                                generation=d1.generation) is False
     with_verifier = HeavyCoordinator(scope, readiness=MockReadinessAuthority(),
                                      verifier=MockCompletionVerifier())
-    # Verified remote end BUT the live worker has not finished -> still busy,
-    # no unlink, and NO second permit while the holder runs.
-    assert with_verifier.complete(d1.job_id, HeavyOutcome.COMPLETED, EVIDENCE) is False
+    # C3-R2b: verified remote end BUT the local lifecycle is still active
+    # (the owner fd is custody, NOT worker completion) -> still busy, no
+    # unlink, and NO second permit while the holder runs.
+    assert with_verifier.complete(d1.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                                  generation=d1.generation) is False
+    # A foreign LOCAL end claim (non-custodian) is unknown evidence -> deny.
+    assert with_verifier.complete_local(d1.job_id, HeavyOutcome.COMPLETED,
+                                        EVIDENCE, generation=d1.generation) is False
     assert holder.snapshot()["permits"][d1.job_id]["state"] == "in_flight"
     second = with_verifier.admit("text", profile_id="prof-2")
     assert not second.allowed and second.reason == REASON_BUSY
-    # Actual local worker completion (owner token) releases the permit.
-    assert holder.complete(d1.job_id, HeavyOutcome.COMPLETED, EVIDENCE) is True
+    # The custody worker's OWN typed local end releases the permit.
+    assert holder.complete_local(d1.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                                 generation=d1.generation) is True
     assert with_verifier.admit("text", profile_id="prof-2").allowed
 
 
@@ -928,16 +990,24 @@ def test_verifier_rejection_or_error_denies_release(tmp_path):
     d1 = c.admit("text", profile_id="prof-1")
     assert d1.allowed
     # Proof rejected by the verifier -> deny, state untouched.
-    assert c.complete(d1.job_id, HeavyOutcome.COMPLETED, EVIDENCE) is False
+    assert c.complete(d1.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                      generation=d1.generation) is False
     assert c.snapshot()["permits"][d1.job_id]["state"] == "in_flight"
     # A broken verifier (error) is also a deny, never a release.
     c.verifier.ok = True
     c.verifier.error = OSError(5, "provider unreachable")
-    assert c.complete(d1.job_id, HeavyOutcome.COMPLETED, EVIDENCE) is False
+    assert c.complete(d1.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                      generation=d1.generation) is False
     assert c.snapshot()["permits"][d1.job_id]["state"] == "in_flight"
-    # Accepted proof from the actual worker -> release.
+    # C3-R2b: even an ACCEPTED remote proof does not free an ACTIVE local
+    # lifecycle — the custody worker's typed local end releases instead
+    # (the verified-remote release path is the proven-gone recovery below).
     c.verifier.error = None
-    assert c.complete(d1.job_id, HeavyOutcome.COMPLETED, EVIDENCE) is True
+    assert c.complete(d1.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                      generation=d1.generation) is False
+    assert c.snapshot()["permits"][d1.job_id]["state"] == "in_flight"
+    assert c.complete_local(d1.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                            generation=d1.generation) is True
 
 
 def test_duck_typed_verifier_is_not_trusted(tmp_path):
@@ -952,7 +1022,8 @@ def test_duck_typed_verifier_is_not_trusted(tmp_path):
     assert c.verifier is None
     d1 = c.admit("text", profile_id="prof-1")
     assert d1.allowed
-    assert c.complete(d1.job_id, HeavyOutcome.COMPLETED, EVIDENCE) is False
+    assert c.complete(d1.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                      generation=d1.generation) is False
     assert c.snapshot()["permits"][d1.job_id]["state"] == "in_flight"
 
 
@@ -960,19 +1031,24 @@ def test_stale_generation_proof_never_removes_a_new_permit(tmp_path):
     c = HeavyCoordinator(_scope(tmp_path), readiness=MockReadinessAuthority(),
                          verifier=MockCompletionVerifier())
     d1 = c.admit("text", job_id="job-fixed")
-    assert d1.allowed
-    assert c.complete("job-fixed", HeavyOutcome.COMPLETED, EVIDENCE) is True
+    assert d1.allowed and d1.generation == 1
+    assert c.complete_local("job-fixed", HeavyOutcome.COMPLETED, EVIDENCE,
+                            generation=d1.generation) is True
     d2 = c.admit("text", job_id="job-fixed")          # same job_id re-admitted
-    assert d2.allowed
+    assert d2.allowed and d2.generation == 2
     assert c.snapshot()["permits"]["job-fixed"]["generation"] == 2
-    # A stale generation-1 proof must NOT delete the live generation-2 permit.
+    # A stale generation-1 proof must NOT delete the live generation-2 permit
+    # — on EITHER evidence path (C3-R2b: the binding is mandatory).
     assert c.complete("job-fixed", HeavyOutcome.COMPLETED, EVIDENCE,
                       generation=1) is False
+    assert c.complete_local("job-fixed", HeavyOutcome.COMPLETED, EVIDENCE,
+                            generation=1) is False
     assert c.snapshot()["permits"]["job-fixed"]["state"] == "in_flight"
     blocked = c.admit("text", profile_id="prof-2")
     assert not blocked.allowed and blocked.reason == REASON_BUSY
     # The current generation releases normally.
-    assert c.complete("job-fixed", HeavyOutcome.COMPLETED, EVIDENCE) is True
+    assert c.complete_local("job-fixed", HeavyOutcome.COMPLETED, EVIDENCE,
+                            generation=d2.generation) is True
 
 
 def test_recovery_needs_proven_gone_holder_and_verified_end(tmp_path):
@@ -992,15 +1068,24 @@ def test_recovery_needs_proven_gone_holder_and_verified_end(tmp_path):
             verifier=MockCompletionVerifier(ok=False))
         denied = coord.admit("text", profile_id="prof-new")
         assert not denied.allowed and denied.reason == REASON_QUARANTINED
+        gen = coord.snapshot()["permits"][job_id]["generation"]
         # Holder is gone, but the proof is NOT verified -> quarantine holds.
-        assert coord.complete(job_id, HeavyOutcome.COMPLETED, EVIDENCE) is False
+        assert coord.complete(job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                              generation=gen) is False
+        assert coord.snapshot()["permits"][job_id]["state"] == "quarantined"
+        # A LOCAL end claim on the dead holder's permit: no custody here ->
+        # unknown evidence, quarantine STILL holds (C3-R2b).
+        assert coord.complete_local(job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                                    generation=gen) is False
         assert coord.snapshot()["permits"][job_id]["state"] == "quarantined"
         # Verified remote end + proven-gone holder -> release, slot free again.
         coord.verifier.ok = True
-        assert coord.complete(job_id, HeavyOutcome.COMPLETED, EVIDENCE) is True
+        assert coord.complete(job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                              generation=gen) is True
         recovered = coord.admit("text", profile_id="prof-new")
         assert recovered.allowed and recovered.reason == REASON_OK
-        coord.complete(recovered.job_id, HeavyOutcome.COMPLETED, EVIDENCE)
+        coord.complete_local(recovered.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                             generation=recovered.generation)
     finally:
         if child.poll() is None:
             child.kill()
@@ -1104,7 +1189,8 @@ def test_concurrent_voice_and_text_admission_respects_cap_one(coord):
     assert sum(1 for rec in snapshot["permits"].values()
                if rec["state"] != "in_flight") == 0
     for _kind, d in allowed:
-        assert coord.complete(d.job_id, HeavyOutcome.COMPLETED, EVIDENCE)
+        assert coord.complete_local(d.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                                    generation=d.generation)
 
 
 def test_concurrent_duplicate_admit_same_job_id_grants_one_permit(coord):
@@ -1129,7 +1215,8 @@ def test_concurrent_duplicate_admit_same_job_id_grants_one_permit(coord):
     snapshot = coord.snapshot()
     assert list(snapshot["permits"]) == ["job-dup"]
     assert snapshot["permits"]["job-dup"]["generation"] == 1
-    assert coord.complete("job-dup", HeavyOutcome.COMPLETED, EVIDENCE)
+    assert coord.complete_local("job-dup", HeavyOutcome.COMPLETED, EVIDENCE,
+                                generation=1)
     assert coord.snapshot()["permits"] == {}
 
 
@@ -1147,7 +1234,8 @@ def test_atomic_queued_and_active_foreground(coord):
     coord.clear_foreground("op-b")
     ok = coord.admit("text", profile_id="prof-1")
     assert ok.allowed and ok.reason == REASON_OK
-    coord.complete(ok.job_id, HeavyOutcome.COMPLETED, EVIDENCE)
+    coord.complete_local(ok.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                         generation=ok.generation)
 
 
 def test_voice_path_inherits_all_strict_gates(tmp_path):
@@ -1175,7 +1263,8 @@ def test_voice_path_inherits_all_strict_gates(tmp_path):
     auth.signal = None
     assert c.admit("voice", profile_id="p2").reason == REASON_UNAVAILABLE
     auth.signal = HostReadiness.READY
-    assert c.complete("vjob", HeavyOutcome.COMPLETED, EVIDENCE)
+    assert c.complete_local("vjob", HeavyOutcome.COMPLETED, EVIDENCE,
+                            generation=d1.generation)
     assert c.admit("voice", profile_id="p2").allowed
 
 # --------- C3-R2a: durable coordinator contract (REQ-05-22/23/56) — closing
@@ -1233,7 +1322,8 @@ def test_alternative_namespace_under_same_authority_is_refused(tmp_path):
         registered_scope(str(tmp_path / "two"), auth)
     assert excinfo.value.reason == REASON_DISABLED
     assert not os.path.exists(tmp_path / "two")       # no alternative bootstrap
-    assert c1.complete("first", HeavyOutcome.COMPLETED, EVIDENCE)
+    assert c1.complete_local("first", HeavyOutcome.COMPLETED, EVIDENCE,
+                             generation=d1.generation)
 
 
 def test_lost_namespace_never_reinits_while_old_holder_live(tmp_path):
@@ -1263,7 +1353,10 @@ def test_lost_namespace_never_reinits_while_old_holder_live(tmp_path):
                           verifier=MockCompletionVerifier())
     blocked = rc.admit("text", job_id="new")
     assert not blocked.allowed and blocked.reason == REASON_BUSY  # old permit live
-    assert old.complete("old", HeavyOutcome.COMPLETED, EVIDENCE)  # owner token
+    # C3-R2b: the custody worker's typed LOCAL end (owner fd = custody)
+    # releases the recovered permit.
+    assert old.complete_local("old", HeavyOutcome.COMPLETED, EVIDENCE,
+                              generation=d1.generation)
     assert rc.admit("text", job_id="new").allowed
 
 
@@ -1354,7 +1447,8 @@ def test_repeated_registration_keeps_durable_state_and_anchor(tmp_path):
     assert pathlib.Path(_anchor_path(tmp_path)).read_text(encoding="utf-8") == anchor_before
     snap = HeavyCoordinator(again, readiness=MockReadinessAuthority()).snapshot()
     assert snap["permits"]["job-re"]["state"] == "in_flight"   # evidence intact
-    assert c.complete("job-re", HeavyOutcome.COMPLETED, EVIDENCE)
+    assert c.complete_local("job-re", HeavyOutcome.COMPLETED, EVIDENCE,
+                            generation=d.generation)
 
 
 def test_lock_symlink_is_refused_and_victim_untouched(tmp_path):
@@ -1400,4 +1494,156 @@ def test_state_write_never_follows_symlinked_temp(tmp_path):
                  and name != os.path.basename(legacy_tmp)]
     assert leftovers == []             # the coordinator leaves NO temp residue
                                        # (the planted legacy symlink stays as is)
-    assert c.complete(d.job_id, HeavyOutcome.COMPLETED, EVIDENCE)
+    assert c.complete_local(d.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                            generation=d.generation)
+
+
+# --------- C3-R2b: completion/admission/job-generation binding — completion
+# --------- is bound to the EXACT MANDATORY admitted generation (the decision
+# --------- carries it); LOCAL worker ended (typed LocalWorkerEnd, custody-
+# --------- only) and REMOTE provider ended (verifier-accepted ProviderProof,
+# --------- release ONLY with the holder proven gone) evidence are SEPARATE;
+# --------- the owner fd is custody, NOT worker completion; unknown/foreign/
+# --------- stale evidence denies and the permit/quarantine holds; no timeout
+# --------- guess. The VOICE admit path uses the NONBLOCKING readiness
+# --------- snapshot — never a blocking provider lookup, no new wait. Offline
+# --------- synthetic only; the actual authority wiring is C7/C10/G3.
+
+
+def test_admission_decision_carries_the_mandatory_generation(coord):
+    d = coord.admit("text", job_id="job-bind")
+    assert d.allowed and d.generation == 1          # the decision binds it ...
+    denied = coord.admit("text", profile_id="prof-2")
+    assert not denied.allowed and denied.generation is None  # denies carry none
+    # ... and completion REQUIRES it: no unbound completion exists.
+    with pytest.raises(TypeError):
+        coord.complete(d.job_id, HeavyOutcome.COMPLETED, EVIDENCE)
+    with pytest.raises(TypeError):
+        coord.complete_local(d.job_id, HeavyOutcome.COMPLETED, EVIDENCE)
+    # A wrong-typed generation is a bad request, never a release.
+    with pytest.raises(ValueError):
+        coord.complete(d.job_id, HeavyOutcome.COMPLETED, EVIDENCE, generation=True)
+    with pytest.raises(ValueError):
+        coord.complete_local(d.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                             generation="1")
+    assert coord.snapshot()["permits"]["job-bind"]["state"] == "in_flight"
+    assert coord.complete_local(d.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                                generation=d.generation) is True
+    # Already-released / unknown jobs deny on BOTH paths.
+    assert coord.complete_local(d.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                                generation=d.generation) is False
+    assert coord.complete(d.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                          generation=d.generation) is False
+
+
+def test_local_worker_end_evidence_is_typed_and_bound():
+    # LocalWorkerEnd validates the binding exactly like ProviderProof:
+    # traversal-safe job_id, positive int generation (bool excluded), typed
+    # outcome, non-empty evidence — the LOCAL half of the evidence split.
+    with pytest.raises(ValueError):
+        LocalWorkerEnd("../evil", 1, HeavyOutcome.COMPLETED, "x")
+    with pytest.raises(ValueError):
+        LocalWorkerEnd("job-1", 0, HeavyOutcome.COMPLETED, "x")
+    with pytest.raises(ValueError):
+        LocalWorkerEnd("job-1", True, HeavyOutcome.COMPLETED, "x")
+    with pytest.raises(ValueError):
+        LocalWorkerEnd("job-1", 1, "completed", "x")
+    with pytest.raises(ValueError):
+        LocalWorkerEnd("job-1", 1, HeavyOutcome.COMPLETED, "  ")
+    end = LocalWorkerEnd("job-1", 2, HeavyOutcome.FAILED, "worker exited")
+    assert (end.job_id, end.generation) == ("job-1", 2)
+    assert end.outcome is HeavyOutcome.FAILED
+
+
+def test_complete_local_is_the_custody_only_local_end_path(coord):
+    # The explicit CPU-only typed path: ONLY the custody process (the one
+    # that holds the permit fd) may report the local worker end; a foreign
+    # instance is unknown evidence -> deny, the permit stays live.
+    d = coord.admit("text", job_id="job-cust")
+    assert d.allowed
+    other = HeavyCoordinator(coord.scope, readiness=MockReadinessAuthority(),
+                             verifier=MockCompletionVerifier())
+    assert other.complete_local("job-cust", HeavyOutcome.COMPLETED, EVIDENCE,
+                                generation=d.generation) is False
+    assert coord.snapshot()["permits"]["job-cust"]["state"] == "in_flight"
+    # The custody worker's own end releases (no verifier involved — the
+    # remote proof path is separate; no timeout is guessed anywhere).
+    assert coord.complete_local("job-cust", HeavyOutcome.COMPLETED, EVIDENCE,
+                                generation=d.generation) is True
+    assert coord.snapshot()["permits"] == {}
+
+
+def test_voice_admit_uses_the_nonblocking_readiness_snapshot(coord):
+    # C3-R2b: the authority interface used in the VOICE admit path is a
+    # NONBLOCKING SNAPSHOT — a blocking readiness/provider lookup must NEVER
+    # run there (no new unbounded wait in the voice path).
+    calls = []
+
+    class SnapshotReady(ReadinessAuthority):
+        def readiness(self):
+            calls.append("blocking-poll")
+            time.sleep(2)              # a blocking lookup must NEVER run here
+            return HostReadiness.READY
+
+        def readiness_snapshot(self):
+            calls.append("snapshot")
+            return HostReadiness.READY
+
+    c = HeavyCoordinator(coord.scope, readiness=SnapshotReady(),
+                         verifier=MockCompletionVerifier())
+    started = time.monotonic()
+    d = c.admit("voice", profile_id="prof-v")
+    elapsed = time.monotonic() - started
+    assert d.allowed and d.reason == REASON_OK
+    assert elapsed < 1.0                              # instant, never waited
+    assert calls == ["snapshot"]                      # blocking poll NOT called
+    c.complete_local(d.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                     generation=d.generation)
+
+
+def test_voice_snapshot_error_denies_unavailable_fail_closed(coord):
+    # A lost/erroring SNAPSHOT is unknown, never idle: the voice admit
+    # denies unavailable exactly like a lost poll signal (fail-closed).
+    class BrokenSnapshot(ReadinessAuthority):
+        def readiness(self):
+            return HostReadiness.READY
+
+        def readiness_snapshot(self):
+            raise OSError(5, "snapshot unreachable")
+
+    c = HeavyCoordinator(coord.scope, readiness=BrokenSnapshot(),
+                         verifier=MockCompletionVerifier())
+    decision = c.admit("voice", profile_id="prof-v")
+    assert not decision.allowed and decision.reason == REASON_UNAVAILABLE
+    assert c.snapshot()["readiness"]["state"] == "unavailable"
+    # The TEXT path keeps the authoritative poll — it is unaffected by the
+    # broken voice snapshot (the two interfaces stay separate).
+    text = c.admit("text", profile_id="prof-t")
+    assert text.allowed and text.reason == REASON_OK
+    c.complete_local(text.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                     generation=text.generation)
+
+
+def test_text_admit_keeps_the_poll_voice_keeps_the_snapshot(coord):
+    # The two authority interfaces stay separate: text admission polls
+    # readiness(), voice admission snapshots — each exactly once per admit.
+    calls = []
+
+    class Counting(ReadinessAuthority):
+        def readiness(self):
+            calls.append("poll")
+            return HostReadiness.READY
+
+        def readiness_snapshot(self):
+            calls.append("snapshot")
+            return HostReadiness.READY
+
+    c = HeavyCoordinator(coord.scope, readiness=Counting(),
+                         verifier=MockCompletionVerifier())
+    text = c.admit("text", profile_id="prof-t")
+    assert text.allowed and calls == ["poll"]
+    voice = c.admit("voice", profile_id="prof-v")     # cap=1 -> busy, but the
+    assert not voice.allowed and voice.reason == REASON_BUSY
+    assert calls == ["poll", "snapshot"]              # snapshot ran FIRST (gate)
+    c.complete_local(text.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                     generation=text.generation)
