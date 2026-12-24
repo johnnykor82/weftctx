@@ -67,6 +67,20 @@ is ever guessed. The VOICE admit path uses the authority's NONBLOCKING
 readiness_snapshot — never a blocking provider lookup, no new wait. The
 actual readiness/provider/worker authority wiring is tested separately at
 C7/C10 and G3; real speculative heavy stays disabled (fakes injected here).
+
+C3-R3: joint local/remote end evidence + continuous verified scope boundary —
+the CPU-only fast completion exists ONLY for jobs the trusted injected
+DispatchAuthority (MockDispatchAuthority = the mock) explicitly classifies
+CPU_ONLY with an independently verified local end; a REMOTE_DISPATCHED job
+persists the verified local end and the verified provider end as SEPARATE
+durable facts bound to the exact same admission/generation (either may arrive
+first) and releases ONLY when BOTH are confirmed — each single end keeps the
+cap/quarantine, custody-only or unverified local events can never release,
+and an unknown CPU-vs-remote classification denies. The runtime scope
+re-validates the authoritative namespace identity (registered root, canonical
+machine namespace, anchor incarnation dev/ino, host identity) on every state
+operation and explicitly invalidates on continuity loss — new use requires
+the verified recovery. Offline synthetic only; real C7/C10/G3 stay disabled.
 """
 import os
 import pathlib
@@ -84,7 +98,7 @@ from weftctx.coordinator import (
     HeavyCoordinator, HeavyOutcome, CoordinatorError, coordinator_home,
     ScopeAuthority, CoordinatorScope, registered_scope,
     HostReadiness, ReadinessAuthority, ProviderProof, CompletionVerifier,
-    LocalWorkerEnd,
+    LocalWorkerEnd, JobExecutionClass, DispatchAuthority,
     REASON_BAD_REQUEST, REASON_BUSY, REASON_DISABLED, REASON_FOREGROUND,
     REASON_LOCK_ERROR, REASON_OK, REASON_QUARANTINED, REASON_STATE_ERROR,
     REASON_UNAVAILABLE,
@@ -163,6 +177,34 @@ class MockCompletionVerifier(CompletionVerifier):
         return self.ok
 
 
+class MockDispatchAuthority(DispatchAuthority):
+    """Test-injected MOCK of the trusted admission/dispatch authority (C3-R3).
+
+    ``classify`` returns the current ``klass`` (default CPU_ONLY — the
+    explicit CPU-only/no-remote classification; an Exception instance in
+    ``error`` is raised, an unknown value like ``"cpu-only"`` is NOT a
+    classification), ``verify_local_end`` returns ``local_ok`` (an unverified
+    local event). NOT a claim of real dispatch/worker authority — the actual
+    wiring is the C7/C10/G3 gate.
+    """
+
+    def __init__(self, klass=JobExecutionClass.CPU_ONLY, local_ok=True):
+        self.klass = klass
+        self.local_ok = local_ok
+        self.error = None
+
+    def classify(self, job_id, generation):
+        if self.error is not None:
+            raise self.error
+        return self.klass
+
+    def verify_local_end(self, end):
+        assert isinstance(end, LocalWorkerEnd)
+        if self.error is not None:
+            raise self.error
+        return self.local_ok
+
+
 def _scope(tmp_path):
     """One explicit registered scope: the ONE canonical machine namespace
     <tmp_path>/heavy-coordinator (C3-R2a singleton — test dirs are explicit)."""
@@ -182,7 +224,8 @@ def scope(tmp_path):
 @pytest.fixture()
 def coord(scope):
     return HeavyCoordinator(scope, readiness=MockReadinessAuthority(),
-                            verifier=MockCompletionVerifier())
+                            verifier=MockCompletionVerifier(),
+                            dispatch=MockDispatchAuthority())
 
 
 # --------------------------------------------------------------- child scripts
@@ -191,6 +234,7 @@ CHILD_SCOPE_BOOT = """
 import os, sys
 from weftctx.coordinator import (HeavyCoordinator, HeavyOutcome, HostReadiness,
                                  ReadinessAuthority, CompletionVerifier,
+                                 DispatchAuthority, JobExecutionClass,
                                  registered_scope, ScopeAuthority)
 class _Roots(ScopeAuthority):
     def __init__(self, root): self.root = os.path.realpath(root)
@@ -205,9 +249,15 @@ class _Ready(ReadinessAuthority):
     def readiness_snapshot(self): return HostReadiness.READY   # C3-R2b nonblocking
 class _Verifier(CompletionVerifier):
     def verify(self, proof): return True
+class _Dispatch(DispatchAuthority):
+    # C3-R3 mock: these test children ARE CPU-only local workers — the
+    # explicit CPU_ONLY classification and the verified own end. NOT a claim
+    # of real dispatch/worker authority (the C7/C10/G3 wiring).
+    def classify(self, job_id, generation): return JobExecutionClass.CPU_ONLY
+    def verify_local_end(self, end): return True
 state_dir = sys.argv[1]
 coord = HeavyCoordinator(registered_scope(state_dir, _Roots(os.path.dirname(state_dir))),
-                         readiness=_Ready(), verifier=_Verifier())
+                         readiness=_Ready(), verifier=_Verifier(), dispatch=_Dispatch())
 """
 
 CHILD_RACE = CHILD_SCOPE_BOOT + """
@@ -363,7 +413,8 @@ def test_two_profiles_different_env_share_one_registered_scope(monkeypatch, tmp_
     monkeypatch.setenv("WEFTCTX_HOME", str(tmp_path / "home-a"))
     monkeypatch.setenv("HOME", str(tmp_path / "home-a"))
     first = HeavyCoordinator(scope, readiness=MockReadinessAuthority(),
-                             verifier=MockCompletionVerifier())
+                             verifier=MockCompletionVerifier(),
+                             dispatch=MockDispatchAuthority())
     monkeypatch.setenv("WEFTCTX_HOME", str(tmp_path / "home-b"))
     monkeypatch.setenv("HOME", str(tmp_path / "home-b"))
     second = HeavyCoordinator(scope, readiness=MockReadinessAuthority())
@@ -523,7 +574,8 @@ def test_crash_quarantines_the_permit_and_denies_new_heavy(tmp_path):
 
         coord = HeavyCoordinator(
             registered_scope(state_dir, MockRootAuthority(str(tmp_path))),
-            readiness=MockReadinessAuthority(), verifier=MockCompletionVerifier())
+            readiness=MockReadinessAuthority(), verifier=MockCompletionVerifier(),
+            dispatch=MockDispatchAuthority(JobExecutionClass.REMOTE_DISPATCHED))
         # The OS dropped the dead holder's flock — but flock free is NOT proof
         # of the remote task ending: the permit is quarantined and new heavy
         # admission is denied (no false slot release).
@@ -551,14 +603,17 @@ def test_crash_quarantines_the_permit_and_denies_new_heavy(tmp_path):
         still = coord.admit("text", profile_id="prof-new")
         assert not still.allowed and still.reason == REASON_QUARANTINED
 
+        # C3-R3: the crashed worker NEVER reported its verified local end —
+        # the remote end ALONE does not release (flock/custody/timeout are
+        # NOT completion evidence): the verified provider end is stored as a
+        # separate durable fact and the quarantine HOLDS (owner intervention).
         assert coord.complete(job_id, HeavyOutcome.COMPLETED, EVIDENCE,
-                              generation=gen)
+                              generation=gen) is False
         after = coord.snapshot()
-        assert job_id not in after["permits"]
-        recovered = coord.admit("text", profile_id="prof-new", db_path="/stand/new.db")
-        assert recovered.allowed and recovered.reason == REASON_OK
-        coord.complete_local(recovered.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
-                             generation=recovered.generation)
+        assert after["permits"][job_id]["state"] == "quarantined"
+        assert after["permits"][job_id]["provider_end"]["generation"] == gen
+        held = coord.admit("text", profile_id="prof-new")
+        assert not held.allowed and held.reason == REASON_QUARANTINED
     finally:
         if child.poll() is None:
             child.kill()
@@ -733,7 +788,8 @@ def test_strict_cap_any_value_outside_0_1_disables_fail_closed(tmp_path, bad_cap
 
 def test_strict_cap_one_is_the_only_enabled_value(tmp_path):
     one = HeavyCoordinator(_scope(tmp_path), cap=1, readiness=MockReadinessAuthority(),
-                           verifier=MockCompletionVerifier())
+                           verifier=MockCompletionVerifier(),
+                           dispatch=MockDispatchAuthority())
     assert one.cap == 1
     first = one.admit("text", profile_id="prof-1")
     assert first.allowed and first.reason == REASON_OK
@@ -900,7 +956,8 @@ def test_duck_typed_readiness_authority_is_not_trusted(tmp_path):
 
 def test_explicit_ready_signal_admits_and_is_recorded(tmp_path):
     c = HeavyCoordinator(_scope(tmp_path), readiness=MockReadinessAuthority(),
-                         verifier=MockCompletionVerifier())
+                         verifier=MockCompletionVerifier(),
+                         dispatch=MockDispatchAuthority())
     d = c.admit("text", profile_id="prof-1")
     assert d.allowed and d.reason == REASON_OK
     snap = c.snapshot()
@@ -925,7 +982,8 @@ def test_unavailable_signal_denies_and_is_recorded_durably(tmp_path):
 def test_lost_readiness_signal_mid_flight_fails_closed(tmp_path):
     auth = MockReadinessAuthority()
     c = HeavyCoordinator(_scope(tmp_path), readiness=auth,
-                         verifier=MockCompletionVerifier())
+                         verifier=MockCompletionVerifier(),
+                         dispatch=MockDispatchAuthority())
     first = c.admit("text", profile_id="prof-1")
     assert first.allowed
     # Signal lost mid-flight (unknown value / erroring authority): every
@@ -947,16 +1005,18 @@ def test_lost_readiness_signal_mid_flight_fails_closed(tmp_path):
 
 # --------- C3b-2 (FIX-1 Regression 4): provider completion is VERIFIED —
 # --------- a nonempty string is not authoritative; a foreign instance cannot
-# --------- release a live permit; C3-R2b: release only on the typed LOCAL
-# --------- worker end (custody) or a proven-gone holder with a
-# --------- verifier-accepted remote end — a remote proof ALONE never frees
-# --------- an active local lifecycle.
+# --------- release a live permit. C3-R3: the JOINT end-evidence contract — a
+# --------- remote-dispatched job releases ONLY when the verified local end
+# --------- (custody + authority-verified) AND the verifier-accepted provider
+# --------- end are BOTH stored for the exact generation; each single end
+# --------- alone (in either order) never frees the slot.
 
 
 def test_foreign_instance_cannot_complete_a_live_permit(tmp_path):
     scope = _scope(tmp_path)
+    dispatch = MockDispatchAuthority(JobExecutionClass.REMOTE_DISPATCHED)
     holder = HeavyCoordinator(scope, readiness=MockReadinessAuthority(),
-                              verifier=MockCompletionVerifier())
+                              verifier=MockCompletionVerifier(), dispatch=dispatch)
     d1 = holder.admit("text", profile_id="prof-1")
     assert d1.allowed
     # Reproduced regression: ANY other instance with an arbitrary nonempty
@@ -966,19 +1026,24 @@ def test_foreign_instance_cannot_complete_a_live_permit(tmp_path):
                                 "not verified provider end",
                                 generation=d1.generation) is False
     with_verifier = HeavyCoordinator(scope, readiness=MockReadinessAuthority(),
-                                     verifier=MockCompletionVerifier())
-    # C3-R2b: verified remote end BUT the local lifecycle is still active
-    # (the owner fd is custody, NOT worker completion) -> still busy, no
-    # unlink, and NO second permit while the holder runs.
+                                     verifier=MockCompletionVerifier(),
+                                     dispatch=dispatch)
+    # C3-R3: a verified remote end while the local end is UNKNOWN never
+    # frees the slot — it is stored as a separate durable fact; no unlink,
+    # and NO second permit while the job runs.
     assert with_verifier.complete(d1.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
                                   generation=d1.generation) is False
+    fact = with_verifier.snapshot()["permits"][d1.job_id]["provider_end"]
+    assert (fact["generation"], fact["outcome"], fact["evidence"]) == (
+        d1.generation, "completed", EVIDENCE)
     # A foreign LOCAL end claim (non-custodian) is unknown evidence -> deny.
     assert with_verifier.complete_local(d1.job_id, HeavyOutcome.COMPLETED,
                                         EVIDENCE, generation=d1.generation) is False
     assert holder.snapshot()["permits"][d1.job_id]["state"] == "in_flight"
     second = with_verifier.admit("text", profile_id="prof-2")
     assert not second.allowed and second.reason == REASON_BUSY
-    # The custody worker's OWN typed local end releases the permit.
+    # The custody worker's OWN VERIFIED local end is the joint second fact:
+    # both ends confirmed on the exact generation -> release.
     assert holder.complete_local(d1.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
                                  generation=d1.generation) is True
     assert with_verifier.admit("text", profile_id="prof-2").allowed
@@ -986,28 +1051,35 @@ def test_foreign_instance_cannot_complete_a_live_permit(tmp_path):
 
 def test_verifier_rejection_or_error_denies_release(tmp_path):
     c = HeavyCoordinator(_scope(tmp_path), readiness=MockReadinessAuthority(),
-                         verifier=MockCompletionVerifier(ok=False))
+                         verifier=MockCompletionVerifier(ok=False),
+                         dispatch=MockDispatchAuthority(JobExecutionClass.REMOTE_DISPATCHED))
     d1 = c.admit("text", profile_id="prof-1")
     assert d1.allowed
-    # Proof rejected by the verifier -> deny, state untouched.
+    # Proof rejected by the verifier -> deny, state untouched (no fact).
     assert c.complete(d1.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
                       generation=d1.generation) is False
     assert c.snapshot()["permits"][d1.job_id]["state"] == "in_flight"
+    assert "provider_end" not in c.snapshot()["permits"][d1.job_id]
     # A broken verifier (error) is also a deny, never a release.
     c.verifier.ok = True
     c.verifier.error = OSError(5, "provider unreachable")
     assert c.complete(d1.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
                       generation=d1.generation) is False
     assert c.snapshot()["permits"][d1.job_id]["state"] == "in_flight"
-    # C3-R2b: even an ACCEPTED remote proof does not free an ACTIVE local
-    # lifecycle — the custody worker's typed local end releases instead
-    # (the verified-remote release path is the proven-gone recovery below).
+    # C3-R3: even an ACCEPTED remote proof does not free the job while the
+    # local end is unknown — the verified provider end is stored as a
+    # separate durable fact, the slot stays held.
     c.verifier.error = None
     assert c.complete(d1.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
                       generation=d1.generation) is False
-    assert c.snapshot()["permits"][d1.job_id]["state"] == "in_flight"
+    snap = c.snapshot()
+    assert snap["permits"][d1.job_id]["state"] == "in_flight"
+    assert snap["permits"][d1.job_id]["provider_end"]["generation"] == d1.generation
+    # The custody worker's VERIFIED local end is the joint second fact ->
+    # both confirmed on the exact generation -> release.
     assert c.complete_local(d1.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
                             generation=d1.generation) is True
+    assert c.snapshot()["permits"] == {}
 
 
 def test_duck_typed_verifier_is_not_trusted(tmp_path):
@@ -1029,7 +1101,8 @@ def test_duck_typed_verifier_is_not_trusted(tmp_path):
 
 def test_stale_generation_proof_never_removes_a_new_permit(tmp_path):
     c = HeavyCoordinator(_scope(tmp_path), readiness=MockReadinessAuthority(),
-                         verifier=MockCompletionVerifier())
+                         verifier=MockCompletionVerifier(),
+                         dispatch=MockDispatchAuthority())
     d1 = c.admit("text", job_id="job-fixed")
     assert d1.allowed and d1.generation == 1
     assert c.complete_local("job-fixed", HeavyOutcome.COMPLETED, EVIDENCE,
@@ -1051,45 +1124,45 @@ def test_stale_generation_proof_never_removes_a_new_permit(tmp_path):
                             generation=d2.generation) is True
 
 
-def test_recovery_needs_proven_gone_holder_and_verified_end(tmp_path):
-    # Holder proven gone (flock free after the holder dies) + verifier-accepted
-    # remote end -> release (recovery path b). Unknown end -> quarantine holds
-    # until authoritative completion; elapsed time never releases (no TTL).
-    state_dir = str(tmp_path / "heavy-coordinator")
-    child = _spawn(CHILD_CRASH, state_dir, "text", "prof-crash", "/stand/crash.db")
-    try:
-        job_id = child.stdout.readline().strip()   # type: ignore[union-attr]
-        assert job_id
-        os.kill(child.pid, signal.SIGKILL)         # kill the TEST child only
-        child.wait(timeout=10)
-        coord = HeavyCoordinator(
-            registered_scope(state_dir, MockRootAuthority(str(tmp_path))),
-            readiness=MockReadinessAuthority(),
-            verifier=MockCompletionVerifier(ok=False))
-        denied = coord.admit("text", profile_id="prof-new")
-        assert not denied.allowed and denied.reason == REASON_QUARANTINED
-        gen = coord.snapshot()["permits"][job_id]["generation"]
-        # Holder is gone, but the proof is NOT verified -> quarantine holds.
-        assert coord.complete(job_id, HeavyOutcome.COMPLETED, EVIDENCE,
-                              generation=gen) is False
-        assert coord.snapshot()["permits"][job_id]["state"] == "quarantined"
-        # A LOCAL end claim on the dead holder's permit: no custody here ->
-        # unknown evidence, quarantine STILL holds (C3-R2b).
-        assert coord.complete_local(job_id, HeavyOutcome.COMPLETED, EVIDENCE,
-                                    generation=gen) is False
-        assert coord.snapshot()["permits"][job_id]["state"] == "quarantined"
-        # Verified remote end + proven-gone holder -> release, slot free again.
-        coord.verifier.ok = True
-        assert coord.complete(job_id, HeavyOutcome.COMPLETED, EVIDENCE,
-                              generation=gen) is True
-        recovered = coord.admit("text", profile_id="prof-new")
-        assert recovered.allowed and recovered.reason == REASON_OK
-        coord.complete_local(recovered.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
-                             generation=recovered.generation)
-    finally:
-        if child.poll() is None:
-            child.kill()
-            child.wait(timeout=10)
+def test_restart_recovery_uses_stored_joint_end_facts(tmp_path):
+    # C3-R3: a proven-gone holder is NOT completion evidence. A remote-
+    # dispatched job stores its VERIFIED local end as a durable fact, the
+    # custody process then exits (its permit fd goes) and the sweep
+    # quarantines; AFTER a restart the verified provider end + the STORED
+    # local fact (exact same generation) -> release. End facts survive the
+    # restart; nothing is inferred from the gone holder, and elapsed time
+    # never releases (no TTL).
+    scope = _scope(tmp_path)
+    dispatch = MockDispatchAuthority(JobExecutionClass.REMOTE_DISPATCHED)
+    first = HeavyCoordinator(scope, readiness=MockReadinessAuthority(),
+                             verifier=MockCompletionVerifier(), dispatch=dispatch)
+    d1 = first.admit("text", job_id="job-restart")
+    assert d1.allowed
+    # Verified local end: stored as a durable fact, NOT released (the remote
+    # outcome is still unknown — the slot keeps holding).
+    assert first.complete_local("job-restart", HeavyOutcome.COMPLETED, EVIDENCE,
+                                generation=d1.generation) is True
+    snap = first.snapshot()
+    assert snap["permits"]["job-restart"]["state"] == "in_flight"
+    assert snap["permits"]["job-restart"]["local_end"]["generation"] == d1.generation
+    # The custody process exits: its permit fd goes (holder proven gone).
+    first._close_permit("job-restart", None)      # simulate the process exit
+    # RESTART: a fresh coordinator over the same registered scope.
+    second = HeavyCoordinator(
+        registered_scope(scope.state_dir, MockRootAuthority(str(tmp_path))),
+        readiness=MockReadinessAuthority(),
+        verifier=MockCompletionVerifier(), dispatch=dispatch)
+    # The sweep quarantines the gone holder; the new admit denies meanwhile.
+    blocked = second.admit("text", profile_id="prof-new")
+    assert not blocked.allowed and blocked.reason == REASON_QUARANTINED
+    assert second.snapshot()["permits"]["job-restart"]["state"] == "quarantined"
+    # Verified provider end + the STORED verified local fact (exact same
+    # generation) -> BOTH confirmed -> release from the quarantine.
+    assert second.complete("job-restart", HeavyOutcome.COMPLETED, EVIDENCE,
+                           generation=d1.generation) is True
+    assert "job-restart" not in second.snapshot()["permits"]
+    recovered = second.admit("text", profile_id="prof-new")
+    assert recovered.allowed and recovered.reason == REASON_OK
 
 
 # --------- C3c-1 (FIX-1 Regression 6): the voice path NEVER waits — not even
@@ -1245,7 +1318,8 @@ def test_voice_path_inherits_all_strict_gates(tmp_path):
     # fail-closed; recovery once the authoritative end is reported.
     auth = MockReadinessAuthority()
     c = HeavyCoordinator(_scope(tmp_path), readiness=auth,
-                         verifier=MockCompletionVerifier())
+                         verifier=MockCompletionVerifier(),
+                         dispatch=MockDispatchAuthority())
     bare = HeavyCoordinator(_scope(tmp_path))
     assert bare.admit("voice", profile_id="p").reason == REASON_DISABLED
     c.signal_foreground("op-1", "queued")
@@ -1315,7 +1389,8 @@ def test_alternative_namespace_under_same_authority_is_refused(tmp_path):
     auth = MockRootAuthority(str(tmp_path))
     first = registered_scope(str(tmp_path / "heavy-coordinator"), auth)
     c1 = HeavyCoordinator(first, readiness=MockReadinessAuthority(),
-                          verifier=MockCompletionVerifier())
+                          verifier=MockCompletionVerifier(),
+                          dispatch=MockDispatchAuthority())
     d1 = c1.admit("text", job_id="first")
     assert d1.allowed
     with pytest.raises(CoordinatorError) as excinfo:
@@ -1334,7 +1409,8 @@ def test_lost_namespace_never_reinits_while_old_holder_live(tmp_path):
     # namespace is LOST durable state -> registration refuses, never re-inits.
     scope = _scope(tmp_path)
     old = HeavyCoordinator(scope, readiness=MockReadinessAuthority(),
-                           verifier=MockCompletionVerifier())
+                           verifier=MockCompletionVerifier(),
+                           dispatch=MockDispatchAuthority())
     d1 = old.admit("text", job_id="old")
     assert d1.allowed                                  # old holder LIVE
     os.rename(scope.state_dir, str(tmp_path / "lost-old"))
@@ -1437,7 +1513,8 @@ def test_repeated_registration_keeps_durable_state_and_anchor(tmp_path):
     # no duplicate bootstrap, no erased evidence.
     scope = _scope(tmp_path)
     c = HeavyCoordinator(scope, readiness=MockReadinessAuthority(),
-                         verifier=MockCompletionVerifier())
+                         verifier=MockCompletionVerifier(),
+                         dispatch=MockDispatchAuthority())
     d = c.admit("text", job_id="job-re")
     assert d.allowed
     anchor_before = pathlib.Path(_anchor_path(tmp_path)).read_text(encoding="utf-8")
@@ -1483,7 +1560,8 @@ def test_state_write_never_follows_symlinked_temp(tmp_path):
     legacy_tmp = os.path.join(scope.state_dir, f"state.json.tmp.{os.getpid()}")
     os.symlink(victim, legacy_tmp)
     c = HeavyCoordinator(scope, readiness=MockReadinessAuthority(),
-                         verifier=MockCompletionVerifier())
+                         verifier=MockCompletionVerifier(),
+                         dispatch=MockDispatchAuthority())
     d = c.admit("text", profile_id="prof-1")
     assert d.allowed and d.reason == REASON_OK          # write succeeds normally
     assert victim.read_text(encoding="utf-8") == "stand only"   # victim NOT mutated
@@ -1562,12 +1640,14 @@ def test_complete_local_is_the_custody_only_local_end_path(coord):
     d = coord.admit("text", job_id="job-cust")
     assert d.allowed
     other = HeavyCoordinator(coord.scope, readiness=MockReadinessAuthority(),
-                             verifier=MockCompletionVerifier())
+                             verifier=MockCompletionVerifier(),
+                             dispatch=MockDispatchAuthority())
     assert other.complete_local("job-cust", HeavyOutcome.COMPLETED, EVIDENCE,
                                 generation=d.generation) is False
     assert coord.snapshot()["permits"]["job-cust"]["state"] == "in_flight"
-    # The custody worker's own end releases (no verifier involved — the
-    # remote proof path is separate; no timeout is guessed anywhere).
+    # The custody worker's own AUTHORITY-VERIFIED end releases (C3-R3:
+    # explicit CPU_ONLY classification + verified local end; the remote
+    # proof path is separate; no timeout is guessed anywhere).
     assert coord.complete_local("job-cust", HeavyOutcome.COMPLETED, EVIDENCE,
                                 generation=d.generation) is True
     assert coord.snapshot()["permits"] == {}
@@ -1590,7 +1670,8 @@ def test_voice_admit_uses_the_nonblocking_readiness_snapshot(coord):
             return HostReadiness.READY
 
     c = HeavyCoordinator(coord.scope, readiness=SnapshotReady(),
-                         verifier=MockCompletionVerifier())
+                         verifier=MockCompletionVerifier(),
+                         dispatch=MockDispatchAuthority())
     started = time.monotonic()
     d = c.admit("voice", profile_id="prof-v")
     elapsed = time.monotonic() - started
@@ -1612,7 +1693,8 @@ def test_voice_snapshot_error_denies_unavailable_fail_closed(coord):
             raise OSError(5, "snapshot unreachable")
 
     c = HeavyCoordinator(coord.scope, readiness=BrokenSnapshot(),
-                         verifier=MockCompletionVerifier())
+                         verifier=MockCompletionVerifier(),
+                         dispatch=MockDispatchAuthority())
     decision = c.admit("voice", profile_id="prof-v")
     assert not decision.allowed and decision.reason == REASON_UNAVAILABLE
     assert c.snapshot()["readiness"]["state"] == "unavailable"
@@ -1639,7 +1721,8 @@ def test_text_admit_keeps_the_poll_voice_keeps_the_snapshot(coord):
             return HostReadiness.READY
 
     c = HeavyCoordinator(coord.scope, readiness=Counting(),
-                         verifier=MockCompletionVerifier())
+                         verifier=MockCompletionVerifier(),
+                         dispatch=MockDispatchAuthority())
     text = c.admit("text", profile_id="prof-t")
     assert text.allowed and calls == ["poll"]
     voice = c.admit("voice", profile_id="prof-v")     # cap=1 -> busy, but the
@@ -1647,3 +1730,285 @@ def test_text_admit_keeps_the_poll_voice_keeps_the_snapshot(coord):
     assert calls == ["poll", "snapshot"]              # snapshot ran FIRST (gate)
     c.complete_local(text.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
                      generation=text.generation)
+
+
+# --------- C3-R3: joint local/remote end evidence + continuous verified
+# --------- scope boundary. CPU-only fast completion ONLY for an explicitly
+# --------- CPU_ONLY-classified job with an independently verified local end;
+# --------- remote-dispatched jobs persist the verified local end and provider
+# --------- end as SEPARATE durable facts (either first) and release ONLY when
+# --------- BOTH are confirmed; custody-only/unverified local events never
+# --------- release; unknown classification denies; the runtime scope
+# --------- re-validates the authoritative namespace identity and explicitly
+# --------- invalidates on continuity loss (verified recovery required).
+# --------- Offline synthetic only; mock authorities, real C7/C10/G3 disabled.
+
+
+def test_cpu_only_verified_local_completion_releases(tmp_path):
+    # The CPU-only fast completion: explicit CPU_ONLY classification +
+    # independently verified local end -> release. The remote provider path
+    # does NOT apply to an explicitly CPU-only job (classification mismatch).
+    c = HeavyCoordinator(_scope(tmp_path), readiness=MockReadinessAuthority(),
+                         verifier=MockCompletionVerifier(),
+                         dispatch=MockDispatchAuthority(JobExecutionClass.CPU_ONLY))
+    j = c.admit("text", job_id="job-cpu")
+    assert j.allowed
+    assert c.complete("job-cpu", HeavyOutcome.COMPLETED, EVIDENCE,
+                      generation=j.generation) is False
+    assert c.snapshot()["permits"]["job-cpu"]["state"] == "in_flight"
+    assert c.complete_local("job-cpu", HeavyOutcome.COMPLETED, EVIDENCE,
+                            generation=j.generation) is True
+    assert c.snapshot()["permits"] == {}
+
+
+def test_unknown_cpu_vs_remote_classification_denies(tmp_path):
+    # Unknown classification -> BOTH completion paths deny, the permit holds:
+    # a missing authority (None), a duck-typed look-alike, an untyped return
+    # value and an erroring authority are ALL unknown (fail-closed).
+    class DuckDispatch:
+        def classify(self, job_id, generation):
+            return JobExecutionClass.CPU_ONLY
+
+        def verify_local_end(self, end):
+            return True
+
+    unknowns = [None, DuckDispatch(),
+                MockDispatchAuthority(klass="cpu-only"),      # not typed
+                MockDispatchAuthority(klass=None)]
+    for index, dispatch in enumerate(unknowns):
+        case_root = tmp_path / f"case-{index}"
+        case_root.mkdir()
+        c = HeavyCoordinator(_scope(case_root), readiness=MockReadinessAuthority(),
+                             verifier=MockCompletionVerifier(), dispatch=dispatch)
+        if isinstance(dispatch, DispatchAuthority):
+            assert c.dispatch is dispatch
+        else:
+            assert c.dispatch is None            # untyped -> not trusted
+        j = c.admit("text", profile_id="prof-1")
+        assert j.allowed
+        assert c.complete_local(j.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                                generation=j.generation) is False
+        assert c.complete(j.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                          generation=j.generation) is False
+        assert c.snapshot()["permits"][j.job_id]["state"] == "in_flight"
+    # An erroring classify is unknown too (never guessed).
+    broken_root = tmp_path / "case-broken"
+    broken_root.mkdir()
+    broken = MockDispatchAuthority()
+    broken.error = OSError(5, "dispatch store unreachable")
+    c = HeavyCoordinator(_scope(broken_root), readiness=MockReadinessAuthority(),
+                         verifier=MockCompletionVerifier(), dispatch=broken)
+    j = c.admit("text", profile_id="prof-1")
+    assert c.complete_local(j.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                            generation=j.generation) is False
+    assert c.complete(j.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                      generation=j.generation) is False
+
+
+def test_duck_typed_dispatch_authority_is_not_trusted(tmp_path):
+    # A self-attested look-alike is NOT a DispatchAuthority -> no dispatch
+    # authority -> both completion paths deny (production heavy stays
+    # disabled until the real C7/C10/G3 wiring).
+    class DuckDispatch:
+        def classify(self, job_id, generation):
+            return JobExecutionClass.REMOTE_DISPATCHED
+
+        def verify_local_end(self, end):
+            return True
+
+    c = HeavyCoordinator(_scope(tmp_path), readiness=MockReadinessAuthority(),
+                         verifier=MockCompletionVerifier(), dispatch=DuckDispatch())
+    assert c.dispatch is None
+    j = c.admit("text", profile_id="prof-1")
+    assert j.allowed
+    assert c.complete_local(j.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                            generation=j.generation) is False
+    assert c.snapshot()["permits"][j.job_id]["state"] == "in_flight"
+
+
+def test_unverified_local_event_cannot_release(tmp_path):
+    # Custody alone is NOT completion: a local end the authority does NOT
+    # verify (literal-False or erroring) never releases — on EITHER
+    # classification (CPU-only fast completion or the remote joint fact).
+    for index, klass in enumerate((JobExecutionClass.CPU_ONLY,
+                                   JobExecutionClass.REMOTE_DISPATCHED)):
+        case_root = tmp_path / f"case-{index}"
+        case_root.mkdir()
+        d = MockDispatchAuthority(klass, local_ok=False)
+        c = HeavyCoordinator(_scope(case_root), readiness=MockReadinessAuthority(),
+                             verifier=MockCompletionVerifier(), dispatch=d)
+        j = c.admit("text", profile_id="prof-1")
+        assert j.allowed
+        assert c.complete_local(j.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                                generation=j.generation) is False
+        assert c.snapshot()["permits"][j.job_id]["state"] == "in_flight"
+        assert "local_end" not in c.snapshot()["permits"][j.job_id]
+    err_root = tmp_path / "case-error"
+    err_root.mkdir()
+    d = MockDispatchAuthority(JobExecutionClass.CPU_ONLY)
+    d.error = OSError(5, "worker-end store unreachable")
+    c = HeavyCoordinator(_scope(err_root), readiness=MockReadinessAuthority(),
+                         verifier=MockCompletionVerifier(), dispatch=d)
+    j = c.admit("text", profile_id="prof-1")
+    assert c.complete_local(j.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                            generation=j.generation) is False
+    assert c.snapshot()["permits"][j.job_id]["state"] == "in_flight"
+
+
+def test_remote_job_local_end_then_provider_end_releases(tmp_path):
+    # Remote-dispatched, LOCAL end FIRST: each single end keeps the cap —
+    # the verified local end is stored as a durable fact, the remote outcome
+    # is unknown, so the slot keeps holding; the verified provider end
+    # second confirms BOTH on the exact generation -> release.
+    d = MockDispatchAuthority(JobExecutionClass.REMOTE_DISPATCHED)
+    c = HeavyCoordinator(_scope(tmp_path), readiness=MockReadinessAuthority(),
+                         verifier=MockCompletionVerifier(), dispatch=d)
+    j = c.admit("text", job_id="job-lr")
+    assert j.allowed
+    assert c.complete_local(j.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                            generation=j.generation) is True
+    snap = c.snapshot()
+    assert snap["permits"][j.job_id]["state"] == "in_flight"   # cap holds
+    assert snap["permits"][j.job_id]["local_end"]["generation"] == j.generation
+    blocked = c.admit("text", profile_id="prof-2")
+    assert not blocked.allowed and blocked.reason == REASON_BUSY
+    assert c.complete(j.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                      generation=j.generation) is True
+    assert c.snapshot()["permits"] == {}
+    assert c.admit("text", profile_id="prof-2").allowed
+
+
+def test_remote_job_provider_end_first_duplicate_and_stale_are_idempotent(tmp_path):
+    # REMOTE end FIRST (reverse order): stored as a durable fact, no release;
+    # duplicates are idempotent; the verified local end second releases.
+    # After the release a re-admission bumps the generation — stale facts of
+    # the OLD generation never touch the NEW permit.
+    d = MockDispatchAuthority(JobExecutionClass.REMOTE_DISPATCHED)
+    c = HeavyCoordinator(_scope(tmp_path), readiness=MockReadinessAuthority(),
+                         verifier=MockCompletionVerifier(), dispatch=d)
+    j = c.admit("text", job_id="job-dup")
+    assert j.allowed
+    assert c.complete(j.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                      generation=j.generation) is False
+    assert c.complete(j.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                      generation=j.generation) is False      # duplicate: idempotent
+    snap = c.snapshot()
+    assert snap["permits"][j.job_id]["state"] == "in_flight"  # cap holds
+    assert snap["permits"][j.job_id]["provider_end"]["generation"] == j.generation
+    assert c.complete_local(j.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                            generation=j.generation) is True  # joint -> release
+    # Duplicate after release: denies on BOTH paths (the record is gone).
+    assert c.complete_local(j.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                            generation=j.generation) is False
+    assert c.complete(j.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                      generation=j.generation) is False
+    j2 = c.admit("text", job_id="job-dup")
+    assert j2.allowed and j2.generation == 2
+    # Stale generation-1 ends never affect the live generation-2 permit.
+    assert c.complete_local(j2.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                            generation=1) is False
+    assert c.complete(j2.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                      generation=1) is False
+    assert c.snapshot()["permits"][j2.job_id]["state"] == "in_flight"
+    # The verified local end is ACCEPTED (durable fact recorded) — but a
+    # remote-dispatched job does NOT release on the local end alone.
+    assert c.complete_local(j2.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                            generation=j2.generation) is True
+    assert c.snapshot()["permits"][j2.job_id]["state"] == "in_flight"
+    assert c.complete(j2.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                      generation=j2.generation) is True          # joint -> release
+
+
+def test_voice_admit_stays_nonblocking_under_the_continuity_check(coord):
+    # C3-R3: the continuous scope re-validation is local host-configuration
+    # I/O — the voice path stays ONE non-blocking admission attempt + the
+    # nonblocking readiness snapshot (no synchronous provider/remote
+    # identity lookup, no new wait on the latency path).
+    started = time.monotonic()
+    d = coord.admit("voice", profile_id="prof-v")
+    elapsed = time.monotonic() - started
+    assert d.allowed and d.reason == REASON_OK
+    assert elapsed < 1.0
+    coord.complete_local(d.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                         generation=d.generation)
+
+
+def test_runtime_continuity_loss_invalidates_scope_fail_closed(tmp_path):
+    # C3-R3 continuous verified scope boundary: the anchor/canonical
+    # incarnation was checked only at registration; a runtime authoritative
+    # continuity loss (the authority's host identity reconfigured under the
+    # cached scope) is caught by the runtime re-validation, EXPLICITLY
+    # invalidates the scope (fail-closed deny) and is STICKY — new use
+    # requires the verified recovery. A missing/erroring identity is the
+    # same continuity loss. Existing healthy registration/recovery intact.
+    scope = _scope(tmp_path)
+
+    class FlakyIdentity(MockRootAuthority):
+        def __init__(self, root):
+            super().__init__(root)
+            self.broken = False
+
+        def host_identity(self):
+            if self.broken:
+                raise OSError(5, "identity store unreachable")
+            return self.identity
+
+    auth = FlakyIdentity(str(tmp_path))
+    scope = registered_scope(scope.state_dir, auth)
+    c = HeavyCoordinator(scope, readiness=MockReadinessAuthority(),
+                         verifier=MockCompletionVerifier(),
+                         dispatch=MockDispatchAuthority())
+    d = c.admit("text", profile_id="prof-1")
+    assert d.allowed
+    assert c.complete_local(d.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                            generation=d.generation) is True
+    # Authoritative reconfiguration: identity B under the cached scope — the
+    # anchor still binds identity A -> continuity lost, scope invalidated.
+    auth.identity = "reconfigured-host"
+    denied = c.admit("text", profile_id="prof-2")
+    assert not denied.allowed and denied.reason == REASON_STATE_ERROR
+    with pytest.raises(CoordinatorError):
+        c.snapshot()
+    # Fail-closed and STICKY: even after the authority settles back, new use
+    # requires the explicit verified recovery.
+    auth.identity = "mock-host"
+    denied2 = c.admit("text", profile_id="prof-2")
+    assert not denied2.allowed and denied2.reason == REASON_STATE_ERROR
+    assert c.verify_scope_recovery() is True
+    # Verified recovery: new use works again (no alternate scope, no second
+    # coordinator — the SAME cached scope recovered).
+    again = c.admit("text", profile_id="prof-2")
+    assert again.allowed and again.reason == REASON_OK
+    assert c.complete_local(again.job_id, HeavyOutcome.COMPLETED, EVIDENCE,
+                            generation=again.generation) is True
+    # An UNCONFIRMABLE identity (erroring authority) is the same loss while
+    # broken; recovery is denied until the authority confirms again.
+    auth.broken = True
+    denied3 = c.admit("text", profile_id="prof-3")
+    assert not denied3.allowed and denied3.reason == REASON_STATE_ERROR
+    assert c.verify_scope_recovery() is False
+    assert not c.admit("text", profile_id="prof-3").allowed
+    auth.broken = False
+    assert c.verify_scope_recovery() is True
+    assert c.admit("text", profile_id="prof-3").allowed
+
+
+def test_runtime_namespace_replacement_invalidates_scope_fail_closed(tmp_path):
+    # The namespace is REPLACED at the same path AFTER registration (new
+    # dev/ino under the surviving anchor): the runtime re-validation catches
+    # the incarnation loss — fail-closed deny, and verified recovery is
+    # impossible while the replacement stands (the loss is durable).
+    scope = _scope(tmp_path)
+    c = HeavyCoordinator(scope, readiness=MockReadinessAuthority(),
+                         verifier=MockCompletionVerifier(),
+                         dispatch=MockDispatchAuthority())
+    d = c.admit("text", profile_id="prof-1")
+    assert d.allowed
+    os.rename(scope.state_dir, str(tmp_path / "moved-ns"))
+    os.mkdir(scope.state_dir, mode=0o700)              # same path, NEW inode
+    denied = c.admit("text", profile_id="prof-2")
+    assert not denied.allowed and denied.reason == REASON_STATE_ERROR
+    with pytest.raises(CoordinatorError):
+        c.snapshot()
+    assert c.verify_scope_recovery() is False          # still replaced
+    assert not c.admit("text", profile_id="prof-2").allowed

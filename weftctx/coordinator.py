@@ -152,6 +152,38 @@ C3-R2b closes the completion/admission/job-generation binding
     voice path never performs a blocking readiness/provider lookup and never
     adds a wait.
 
+C3-R3 closes the final narrow lifecycle/continuity contract
+(REQ-05-22/23/56):
+
+  * JOINT local/remote end evidence: ``complete_local`` (CPU-only fast
+    completion) is restricted to jobs the trusted injected ``DispatchAuthority``
+    EXPLICITLY classifies as ``CPU_ONLY`` (no remote operation), with the
+    local-worker end INDEPENDENTLY VERIFIED (``verify_local_end``, literal
+    ``True``) and bound to the exact admission/generation; an unknown
+    classification or an unverified local event DENIES — the custody fd and a
+    non-empty string are NOT worker completion;
+  * a ``REMOTE_DISPATCHED`` job persists the verified LOCAL end and the
+    verified PROVIDER end (``complete``) as SEPARATE durable facts bound to
+    the exact same admission/generation; either may arrive first and release
+    happens ONLY when BOTH are confirmed. A local end while the remote outcome
+    is unknown keeps the permit/quarantine (never freed on the local end
+    alone); a verified provider end while the local end is unknown is recorded
+    durably but NEVER frees the slot. After crash/unknown, only authoritative
+    lifecycle evidence releases — completion is never inferred from
+    timeout/PID/flock/custody;
+  * missing/untyped ``DispatchAuthority`` (the real C7/C10/G3 wiring) keeps
+    production heavy DISABLED — both completion paths deny by default;
+  * CONTINUOUS verified scope boundary (completing R2a): every runtime state
+    operation re-validates the authoritative namespace identity — the
+    registered root, the canonical machine namespace and the bootstrap anchor
+    incarnation (dev/ino) + host identity — not only at registration.
+    Authoritative continuity loss EXPLICITLY invalidates the scope
+    (fail-closed deny/raise); new use requires the explicit verified recovery
+    (``HeavyCoordinator.verify_scope_recovery``). No alternate scope and no
+    second coordinator are introduced; the voice path stays one non-blocking
+    admission attempt + non-blocking authority snapshot (the continuity check
+    is local host-configuration I/O, never a provider/remote lookup).
+
 The actual readiness/provider/WORKER authority wiring is tested separately
 at C7/C10 (provider/readiness) and G3 (worker end); real speculative heavy
 remains DISABLED until then — tests inject fakes, the primitive claims no
@@ -194,6 +226,7 @@ __all__ = [
     "ScopeAuthority", "CoordinatorScope", "registered_scope",
     "HostReadiness", "ReadinessAuthority",
     "ProviderProof", "CompletionVerifier", "LocalWorkerEnd",
+    "JobExecutionClass", "DispatchAuthority",
     "REASON_OK", "REASON_BUSY", "REASON_FOREGROUND", "REASON_QUARANTINED",
     "REASON_LOCK_ERROR", "REASON_STATE_ERROR", "REASON_DISABLED", "REASON_BAD_REQUEST",
     "REASON_UNAVAILABLE",
@@ -794,6 +827,51 @@ class CompletionVerifier:
         raise NotImplementedError
 
 
+class JobExecutionClass(enum.Enum):
+    """Typed authoritative EXECUTION classification of one admitted job
+    (C3-R3: the CPU-only vs remote-dispatched distinction).
+
+    CPU_ONLY means the job was explicitly classified as having NO remote
+    operation — the ONLY class that may take the CPU-only fast completion in
+    ``complete_local``. REMOTE_DISPATCHED means the job needs the JOINT
+    local+remote end evidence (both durable facts) before release. ANY other
+    value — a missing authority, an unknown return, an error — is UNKNOWN and
+    denies fail-closed; nothing is ever guessed.
+    """
+    CPU_ONLY = "cpu_only"
+    REMOTE_DISPATCHED = "remote_dispatched"
+
+
+class DispatchAuthority:
+    """Typed host-injected trusted admission/dispatch authority (C3-R3).
+
+    Two responsibilities, both fail-closed on anything but a literal typed
+    answer:
+
+      * ``classify(job_id, generation)`` — the EXECUTION classification of one
+        admitted job (``JobExecutionClass``); ONLY CPU_ONLY / REMOTE_DISPATCHED
+        are classifications, anything else (unknown value, error, a missing
+        authority) denies both completion paths;
+      * ``verify_local_end(end)`` — INDEPENDENT verification of a typed
+        ``LocalWorkerEnd``: the custody fd and a non-empty string are NOT
+        worker completion, so the local end must be verified here (literal
+        ``True``) before it releases (CPU-only) or is persisted as a durable
+        fact (remote-dispatched).
+
+    The trust boundary is the same-machine host that injects the authority
+    (same pattern as ``ScopeAuthority``/``ReadinessAuthority``/
+    ``CompletionVerifier``); tests inject a mock. The actual dispatch/worker
+    authority wiring is the C7/C10/G3 gate — production heavy stays DISABLED
+    until then: no authority means both completion paths deny by default.
+    """
+
+    def classify(self, job_id: str, generation: int) -> JobExecutionClass:
+        raise NotImplementedError
+
+    def verify_local_end(self, end: "LocalWorkerEnd") -> bool:
+        raise NotImplementedError
+
+
 class AdmissionDecision:
     """The typed result of one admission decision (allowed or a deny reason).
 
@@ -901,16 +979,33 @@ class HeavyCoordinator:
     C3-R2b completion binding: ``complete`` (REMOTE provider end) and
     ``complete_local`` (LOCAL worker end, explicit CPU-only typed path) both
     REQUIRE the exact admitted ``generation`` from the admission decision.
-    The owner fd is custody, NOT worker completion: a verified remote proof
-    releases ONLY with the holder proven gone, and a local end is accepted
-    ONLY from the custody process. Unknown/foreign/stale evidence denies;
-    the permit/quarantine holds. The voice admit path uses the authority's
-    NONBLOCKING ``readiness_snapshot`` — never a blocking provider lookup.
+    The owner fd is custody, NOT worker completion. Unknown/foreign/stale
+    evidence denies; the permit/quarantine holds. The voice admit path uses
+    the authority's NONBLOCKING ``readiness_snapshot`` — never a blocking
+    provider lookup.
+
+    C3-R3 joint end evidence: ``dispatch`` must be a typed injected
+    ``DispatchAuthority``; ANY other value (None included) means BOTH
+    completion paths DENY every end — a CPU-only fast completion exists ONLY
+    for jobs the authority explicitly classifies CPU_ONLY with an
+    independently verified local end, and a remote-dispatched job releases
+    ONLY when the verified local end AND the verified provider end are BOTH
+    persisted as durable facts bound to the exact same admission/generation
+    (either may arrive first). Production heavy stays disabled until the real
+    C7/C10/G3 wiring.
+
+    C3-R3 continuous scope boundary: every runtime state operation re-validates
+    the authoritative namespace identity (registered root, canonical machine
+    namespace, bootstrap anchor incarnation dev/ino, host identity) — not only
+    at registration. Continuity loss EXPLICITLY invalidates the coordinator
+    scope (every operation denies/raises fail-closed); new use requires the
+    explicit ``verify_scope_recovery()``.
     """
 
     def __init__(self, scope: Optional[CoordinatorScope] = None, cap: int = 1,
                  readiness: Optional[ReadinessAuthority] = None,
-                 verifier: Optional[CompletionVerifier] = None):
+                 verifier: Optional[CompletionVerifier] = None,
+                 dispatch: Optional[DispatchAuthority] = None):
         if isinstance(scope, CoordinatorScope):
             self.state_dir = scope.state_dir
         else:
@@ -922,6 +1017,14 @@ class HeavyCoordinator:
         # (complete() then DENIES every release — production heavy stays
         # disabled until the actual provider proof wiring, C7/C10).
         self.verifier = verifier if isinstance(verifier, CompletionVerifier) else None
+        # C3-R3: typed injected admission/dispatch authority (execution
+        # classification + independent local-end verification); anything else
+        # -> none, and BOTH completion paths then DENY every end (production
+        # heavy stays disabled until the real C7/C10/G3 wiring).
+        self.dispatch = dispatch if isinstance(dispatch, DispatchAuthority) else None
+        # C3-R3: sticky scope invalidation on authoritative continuity loss —
+        # cleared ONLY by an explicit verified recovery (verify_scope_recovery).
+        self._scope_lost = False
         # C3a-1: strict typed cap — exactly int 0 or 1, bool excluded.
         # Everything else -> 0 (DISABLED, fail-closed deny of all heavy).
         if type(cap) is int and cap in (0, 1):
@@ -1075,7 +1178,7 @@ class HeavyCoordinator:
 
     def complete(self, job_id: str, outcome: HeavyOutcome, evidence: str, *,
                  generation: int) -> bool:
-        """Release a permit ONLY on a VERIFIED REMOTE provider end (C3-R2b).
+        """Record/act on a VERIFIED REMOTE provider end (C3-R3 joint contract).
 
         ``outcome`` must be COMPLETED or FAILED, ``evidence`` a non-empty
         string and ``generation`` the EXACT admitted generation the
@@ -1086,15 +1189,20 @@ class HeavyCoordinator:
         job_id + generation must be accepted by the injected
         ``CompletionVerifier`` (literal ``True``).
 
-        The owner fd is CUSTODY, NOT worker completion: a verified remote end
-        releases ONLY when the local lifecycle is PROVEN gone (holder flock
-        free). Remote proof alone while the local worker lifecycle is still
-        active NEVER releases — the local worker must end through
-        ``complete_local`` (or die, leaving recovery to this path). fd close
-        + state write + unlink are atomic under the SAME mutex. No verifier
-        -> DENY (production heavy stays disabled until the real provider
-        proof, C7/C10). Returns False on any deny, unknown/already-released
-        job, stale generation, or a still-active local lifecycle.
+        C3-R3: the remote end applies ONLY to a job the trusted
+        ``DispatchAuthority`` explicitly classifies REMOTE_DISPATCHED — a
+        CPU-only or unknown classification DENIES (no release, no fact).
+        The verified provider end and the verified local end are SEPARATE
+        durable facts bound to the exact same admission/generation; either
+        may arrive first and the permit releases ONLY when BOTH are
+        confirmed. A verified provider end while the local end is still
+        unknown is persisted durably but NEVER frees the slot (no release on
+        the remote end alone; flock/custody/timeout are never completion
+        evidence). No verifier or no dispatch authority -> DENY (production
+        heavy stays disabled until the real provider proof, C7/C10). Returns
+        True ONLY on an actual release; False on any deny, unknown/already-
+        released job, stale generation, or a not-yet-confirmed local end
+        (the provider fact is then stored for the joint check).
         """
         if not isinstance(outcome, HeavyOutcome):
             raise ValueError(f"outcome must be a HeavyOutcome, got {outcome!r}")
@@ -1124,26 +1232,29 @@ class HeavyCoordinator:
                 verified = False
             if verified is not True:
                 return False              # unverified provider end: no release
-            if self._holder_alive(job_id):
-                # C3-R2b: the local lifecycle is still active (the owner fd
-                # is custody, NOT worker completion): a verified remote end
-                # ALONE never frees the slot — the local worker must end
-                # through complete_local, or die and leave recovery here.
+            # C3-R3: the remote end is for REMOTE_DISPATCHED jobs only; a
+            # CPU-only or unknown classification denies (fail-closed).
+            if self._classify_dispatch(job_id, gen) is not JobExecutionClass.REMOTE_DISPATCHED:
                 return False
-            # Release: fd + state atomically under the SAME mutex.
-            del state["permits"][job_id]
+            local = rec.get("local_end")
+            if isinstance(local, dict) and local.get("generation") == gen:
+                # BOTH verified ends confirmed on the exact same admission ->
+                # release: fd + state atomically under the SAME mutex.
+                self._release(state, job_id)
+                return True
+            # Verified remote end, local end still unknown: persist it as a
+            # SEPARATE durable fact bound to this generation — never free on
+            # the remote end alone (the local end may arrive first later, or
+            # the local worker may die: the quarantine then holds).
+            rec["provider_end"] = {"outcome": outcome.value, "evidence": evidence,
+                                   "generation": gen, "verified_at": time.time()}
             state["seq"] += 1
             self._write_state(state)
-            self._close_permit(job_id, None)
-            try:
-                os.remove(self._permit_path(job_id))
-            except OSError:
-                pass  # already gone / unlinked by a cross-process complete
-            return True
+            return False
 
     def complete_local(self, job_id: str, outcome: HeavyOutcome, evidence: str, *,
                        generation: int) -> bool:
-        """Release a permit on the explicit CPU-only LOCAL worker end (C3-R2b).
+        """Report the LOCAL worker end of an admitted job (C3-R3 joint contract).
 
         The LOCAL half of the local/remote evidence split: the local worker
         of an admitted job reports ITS OWN end through the typed
@@ -1151,11 +1262,24 @@ class HeavyCoordinator:
         (mandatory — same binding rules as ``complete``). Accepted ONLY from
         the CUSTODY process that holds the permit fd: a local end claimed by
         any other instance is unknown evidence -> DENY, the permit/quarantine
-        holds. No remote provider task is proven by this path (that is
-        ``complete``); no timeout is ever guessed. The actual worker-end
+        holds. The end is INDEPENDENTLY VERIFIED by the trusted injected
+        ``DispatchAuthority`` (literal ``True``) — the custody fd and a
+        non-empty string are NOT worker completion (C3-R3).
+
+        C3-R3 classification gate: the CPU-only FAST completion (release on
+        the local end alone) exists ONLY for a job the authority explicitly
+        classifies ``CPU_ONLY`` (no remote operation); an unknown/missing
+        classification DENIES. A ``REMOTE_DISPATCHED`` job persists the
+        verified local end as a SEPARATE durable fact bound to the exact
+        admission/generation — it releases ONLY when the verified provider
+        end (``complete``) is confirmed TOO (either may arrive first; a local
+        end with the remote outcome still unknown keeps the permit/
+        quarantine). No timeout is ever guessed. The actual worker-end
         authority wiring is the C7/G3 gate — production heavy stays disabled
-        until then. Returns False on any deny, unknown/already-released job
-        or stale generation.
+        until then. Returns True when the verified local end is ACCEPTED
+        (CPU-only: the permit released; remote-dispatched: the durable fact
+        recorded, releasing only with the confirmed provider end); False on
+        any deny, unknown/already-released job or stale generation.
         """
         if not isinstance(outcome, HeavyOutcome):
             raise ValueError(f"outcome must be a HeavyOutcome, got {outcome!r}")
@@ -1183,16 +1307,41 @@ class HeavyCoordinator:
                 return False
             # Typed local-end evidence bound to the exact admission (the
             # constructor validates the binding; a bad binding raises).
-            LocalWorkerEnd(job_id, generation, outcome, evidence)
-            # Release: fd + state atomically under the SAME mutex.
-            del state["permits"][job_id]
-            state["seq"] += 1
-            self._write_state(state)
-            self._close_permit(job_id, None)
+            end = LocalWorkerEnd(job_id, generation, outcome, evidence)
+            # C3-R3: authoritative execution classification — unknown/missing
+            # classification denies (fail-closed, no fast completion).
+            klass = self._classify_dispatch(job_id, generation)
+            if klass is None:
+                return False
+            # C3-R3: INDEPENDENT verification of the local-worker end — an
+            # unverified local event (rejected, erroring or unknown answer)
+            # can NEVER release, custody alone is not completion.
             try:
-                os.remove(self._permit_path(job_id))
-            except OSError:
-                pass  # already gone / unlinked
+                verified = self.dispatch.verify_local_end(end)
+            except Exception as exc:
+                _warn_once("complete-local-verify", exc)
+                verified = False
+            if verified is not True:
+                return False
+            if klass is JobExecutionClass.CPU_ONLY:
+                # Explicit CPU-only/no-remote job with a verified local end:
+                # the fast completion — release, fd + state atomically.
+                self._release(state, job_id)
+                return True
+            # REMOTE_DISPATCHED: persist the verified local end as a SEPARATE
+            # durable fact bound to this exact generation — the local end
+            # alone NEVER frees the slot (the remote outcome may still be
+            # unknown: the permit/quarantine holds).
+            rec["local_end"] = {"outcome": outcome.value, "evidence": evidence,
+                                "generation": generation, "verified_at": time.time()}
+            provider = rec.get("provider_end")
+            if isinstance(provider, dict) and provider.get("generation") == generation:
+                # The verified provider end already confirmed -> BOTH ends are
+                # confirmed on the exact same admission -> release now.
+                self._release(state, job_id)
+            else:
+                state["seq"] += 1
+                self._write_state(state)
             return True
 
     # ------------------------------------------------------------ cooperative cancel
@@ -1297,6 +1446,110 @@ class HeavyCoordinator:
     def _deny(self, reason: str, operation: str, job_id: str, kind: str) -> AdmissionDecision:
         return AdmissionDecision(False, reason, job_id or "", kind if isinstance(kind, str) else "")
 
+    def _classify_dispatch(self, job_id: str,
+                           generation: int) -> Optional[JobExecutionClass]:
+        """The authoritative execution classification (C3-R3).
+
+        ONLY a literal ``JobExecutionClass.CPU_ONLY`` /
+        ``JobExecutionClass.REMOTE_DISPATCHED`` from the typed dispatch
+        authority is a classification. A missing/untyped authority, an
+        unknown return value or an erroring authority is UNKNOWN -> None,
+        and BOTH completion paths deny fail-closed (nothing is guessed).
+        """
+        if self.dispatch is None:
+            return None
+        try:
+            klass = self.dispatch.classify(job_id, generation)
+        except Exception as exc:
+            _warn_once("dispatch-classify", exc)
+            return None
+        if klass is JobExecutionClass.CPU_ONLY or klass is JobExecutionClass.REMOTE_DISPATCHED:
+            return klass
+        return None                       # unknown classification -> deny
+
+    def _release(self, state: Dict[str, Any], job_id: str) -> None:
+        """Release an admitted permit: the durable record goes, the owned
+        custody fd closes and the permit file unlinks — atomically under the
+        SAME mutex (callers hold it)."""
+        del state["permits"][job_id]
+        state["seq"] += 1
+        self._write_state(state)
+        self._close_permit(job_id, None)
+        try:
+            os.remove(self._permit_path(job_id))
+        except OSError:
+            pass  # already gone / unlinked by a cross-process release
+
+    def verify_scope_recovery(self) -> bool:
+        """Explicit VERIFIED RECOVERY after a scope invalidation (C3-R3).
+
+        A runtime authoritative continuity loss (registered root changed,
+        canonical namespace replaced/recreated, bootstrap-anchor identity or
+        dev/ino mismatch, host identity missing/erroring) EXPLICITLY
+        invalidates the coordinator scope: every operation then denies/raises
+        fail-closed until this recovery succeeds. It re-runs the full
+        authoritative continuity verification and returns True ONLY when
+        everything verifies — new use is allowed only after verified
+        recovery. A still-uncertain authority keeps the scope invalidated
+        (False); the durable state itself stays enforced per operation
+        (a lost state.json is still LOST, never re-initialized here).
+        """
+        if self.state_dir is None:
+            return False
+        try:
+            self._verify_scope_continuity()
+        except CoordinatorError:
+            return False                  # still uncertain -> stays invalid
+        with self._fds_guard:
+            self._scope_lost = False
+        return True
+
+    def _verify_scope_continuity(self) -> None:
+        """Continuous verified scope boundary (C3-R3, completing R2a).
+
+        The anchor/canonical-namespace incarnation was checked ONLY at
+        registration; every runtime operation on a cached scope now
+        RE-VALIDATES the stable authoritative namespace identity:
+        ``registered_root()`` still canonical and a directory, the scope is
+        still THE ONE canonical machine namespace under it, the host identity
+        is still present, and the bootstrap anchor still binds this identity
+        to this exact namespace incarnation (dev/ino). Any loss is EXPLICIT
+        invalidation (``_invalidate_scope``: sticky flag + fail-closed
+        ``CoordinatorError``); uncertainty fails closed. Local host-
+        configuration I/O only — never a provider/remote lookup (the voice
+        path stays non-blocking).
+        """
+        try:
+            root = self.scope.authority.registered_root()
+            identity = self.scope.authority.host_identity()
+        except Exception as exc:
+            self._invalidate_scope(
+                f"authoritative host configuration unavailable: {exc}")
+        canonical_root = _canonical_no_symlink(root) if isinstance(root, str) else None
+        if canonical_root is None or not os.path.isdir(canonical_root):
+            self._invalidate_scope("registered root missing or not canonical")
+        if os.path.join(canonical_root, NAMESPACE_DIR_NAME) != self.state_dir:
+            self._invalidate_scope(
+                "scope no longer matches the registered machine namespace")
+        if not isinstance(identity, str) or not identity:
+            self._invalidate_scope("authoritative host identity missing or empty")
+        try:
+            anchor = _read_anchor(os.path.join(canonical_root, ANCHOR_FILE_NAME))
+            _validate_anchor(anchor, identity, self.state_dir)
+        except CoordinatorError as exc:
+            self._invalidate_scope(f"bootstrap anchor continuity violated: {exc}")
+
+    def _invalidate_scope(self, message: str) -> None:
+        """Explicitly invalidate the coordinator scope on authoritative
+        continuity loss (C3-R3): sticky until ``verify_scope_recovery``;
+        every subsequent operation fails closed."""
+        with self._fds_guard:
+            self._scope_lost = True
+        raise CoordinatorError(
+            REASON_STATE_ERROR,
+            f"coordinator scope continuity lost; scope INVALIDATED until "
+            f"verified recovery: {message}")
+
     def _permit_path(self, job_id: str) -> str:
         return os.path.join(self.state_dir, f"{PERMIT_PREFIX}{job_id}.lock")
 
@@ -1354,6 +1607,16 @@ class HeavyCoordinator:
         return _open_safe_lock(os.path.join(self.state_dir, MUTEX_FILE))
 
     def _read_state(self) -> Dict[str, Any]:
+        # C3-R3 continuous verified scope boundary: an invalidated scope stays
+        # invalid fail-closed, and every runtime read RE-VALIDATES the
+        # authoritative namespace identity (not only at registration).
+        with self._fds_guard:
+            if self._scope_lost:
+                raise CoordinatorError(
+                    REASON_STATE_ERROR,
+                    "coordinator scope is INVALIDATED: authoritative continuity "
+                    "lost; verified recovery is required before new use")
+        self._verify_scope_continuity()
         path = os.path.join(self.state_dir, STATE_FILE)
         # C3a-3 + C3-R2a: safe state read — a symlinked/non-regular state file
         # is refused (O_NOFOLLOW, no follow-through), a missing state file is
@@ -1440,6 +1703,21 @@ class HeavyCoordinator:
                 raise CoordinatorError(REASON_STATE_ERROR, f"bad permit kind {job_id!r}")
             if type(rec.get("generation")) is not int or rec.get("generation") < 1:
                 raise CoordinatorError(REASON_STATE_ERROR, f"bad generation {job_id!r}")
+            # C3-R3: the joint end-evidence facts (verified local / provider
+            # end) are well-formed when present — a malformed fact is LOST
+            # durable evidence, never silently accepted.
+            for fact_name in ("local_end", "provider_end"):
+                fact = rec.get(fact_name)
+                if fact is None:
+                    continue
+                if (not isinstance(fact, dict)
+                        or type(fact.get("generation")) is not int
+                        or fact.get("generation") < 1
+                        or fact.get("outcome") not in ("completed", "failed")
+                        or not isinstance(fact.get("evidence"), str)
+                        or not fact.get("evidence").strip()):
+                    raise CoordinatorError(
+                        REASON_STATE_ERROR, f"bad {fact_name} fact for {job_id!r}")
         for op_id, fg in foreground.items():
             if not isinstance(fg, dict) or fg.get("phase") not in FOREGROUND_PHASES:
                 raise CoordinatorError(REASON_STATE_ERROR, f"bad foreground signal {op_id!r}")
