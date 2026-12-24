@@ -19,7 +19,12 @@ Guarantees (REQ-05-25/33; AC-05-25b/c offline part, AC-05-55a/b):
 * **deadline fallback = mandatory tail**: a typed result that always carries the mandatory
   content (the current user/tool pairs) through -- never a silent drop;
 * **mandatory > hard cap -> explicit typed fail BEFORE provider dispatch** in the prefetch
-  path (the legacy fail-open is NOT safe: no oversize, no silent drop of pairs);
+  path (the legacy fail-open is NOT safe: no oversize, no silent drop of pairs). The cap
+  comparison is a TOKEN count -- an explicit trusted ``mandatory_size_tokens`` computed by
+  the wiring layer (C6), NEVER ``len(messages)`` (a single 2000-word message is one
+  message but far over any cap); post-assembly total token size is validated the same way
+  BEFORE dispatch. Unavailable/invalid token counts fail closed -- the primitive never
+  guesses;
 * **failed attach -> zero canonical mutation**: the primitive is pure w.r.t. caller state
   -- every outcome is typed and carries the mandatory tail unchanged (AC-05-55a/b).
 
@@ -43,7 +48,7 @@ __all__ = [
     "DEFAULT_ATTACH_DEADLINE_MS", "coerce_deadline_ms", "AttachDeadline",
     "bounded_busy_timeout_ms", "LockAcquireResult", "acquire_lock_bounded",
     "StageRunResult", "run_bounded_stages",
-    "PrefetchGateResult", "prefetch_gate",
+    "PrefetchGateResult", "prefetch_gate", "post_assembly_gate",
     "PrefetchOutcomeKind", "PrefetchOutcome", "FALLBACK_MANDATORY_TAIL", "run_prefetch",
 ]
 
@@ -221,19 +226,44 @@ class PrefetchGateResult:
     reason: str
 
 
-def prefetch_gate(mandatory_size: Any, hard_cap: Any) -> PrefetchGateResult:
+def prefetch_gate(mandatory_size_tokens: Any, hard_cap: Any) -> PrefetchGateResult:
     """Explicit typed feasibility gate of the prefetch path (REQ-05-25): if the mandatory
     part alone exceeds the hard cap, the request cannot be built without an oversize or a
     silent drop of the current user/tool pairs -- so this is an explicit fail-safe that
-    MUST run BEFORE any provider dispatch (the legacy fail-open is not safe). Strict
-    parameters (no bool/NaN coercion); invalid input fails closed, never dispatches."""
-    if (isinstance(mandatory_size, bool) or not isinstance(mandatory_size, int)
-            or mandatory_size < 0):
+    MUST run BEFORE any provider dispatch (the legacy fail-open is not safe).
+
+    ``mandatory_size_tokens`` is the TRUSTED TOKEN COUNT of the mandatory part -- computed
+    by the wiring layer (C6, e.g. via the real tokenizer); it is NEVER ``len(messages)``
+    (a single 2000-word message is one message but far over any token cap). Strict
+    parameters (no bool/NaN coercion); missing (``None`` = unavailable) or invalid token
+    counts fail closed -- the gate never guesses a size."""
+    if (isinstance(mandatory_size_tokens, bool)
+            or not isinstance(mandatory_size_tokens, int)
+            or mandatory_size_tokens < 0):
         return PrefetchGateResult(False, "invalid_mandatory_size")
     if isinstance(hard_cap, bool) or not isinstance(hard_cap, int) or hard_cap < 1:
         return PrefetchGateResult(False, "invalid_hard_cap")
-    if mandatory_size > hard_cap:
+    if mandatory_size_tokens > hard_cap:
         return PrefetchGateResult(False, "mandatory_exceeds_hard_cap")
+    return PrefetchGateResult(True, "ok")
+
+
+def post_assembly_gate(assembled_size_tokens: Any, hard_cap: Any) -> PrefetchGateResult:
+    """Post-assembly total token size validation, BEFORE provider dispatch (no oversize may
+    leave the prefetch path). ``assembled_size_tokens`` is the trusted token count of the
+    fully assembled request (mandatory + optional parts), computed by the wiring layer
+    (C6); ``None`` (unavailable) or an invalid value fails closed -- it is never guessed
+    and never compared against ``len(messages)``."""
+    if assembled_size_tokens is None:
+        return PrefetchGateResult(False, "unavailable_assembled_size")
+    if (isinstance(assembled_size_tokens, bool)
+            or not isinstance(assembled_size_tokens, int)
+            or assembled_size_tokens < 0):
+        return PrefetchGateResult(False, "invalid_assembled_size")
+    if isinstance(hard_cap, bool) or not isinstance(hard_cap, int) or hard_cap < 1:
+        return PrefetchGateResult(False, "invalid_hard_cap")
+    if assembled_size_tokens > hard_cap:
+        return PrefetchGateResult(False, "assembled_exceeds_hard_cap")
     return PrefetchGateResult(True, "ok")
 
 
@@ -267,24 +297,32 @@ class PrefetchOutcome:
 
 def run_prefetch(mandatory: Sequence[Dict[str, Any]], hard_cap: int,
                  stages: Sequence[Tuple[str, Callable[[], Any]]],
-                 deadline: AttachDeadline, dispatch: Callable[[], Any]) -> PrefetchOutcome:
+                 deadline: AttachDeadline, dispatch: Callable[[], Any], *,
+                 mandatory_size_tokens: Any, assembled_size_tokens: Any) -> PrefetchOutcome:
     """Bounded prefetch attach path (offline primitive; activation wiring is C6/C11).
+
+    ``mandatory_size_tokens`` / ``assembled_size_tokens`` are REQUIRED trusted TOKEN
+    counts (computed by the wiring layer, C6 -- never ``len(messages)``); unavailable or
+    invalid counts fail closed instead of guessing a size.
 
     Ordered steps -- first failure wins; the mandatory tail survives EVERY status:
 
-    1. **gate** -- :func:`prefetch_gate`: mandatory > hard cap (or invalid parameters) ->
-       ``TYPED_FAIL`` BEFORE any work and BEFORE provider dispatch (no oversize, no silent
-       drop; the legacy fail-open is not safe);
+    1. **gate** -- :func:`prefetch_gate`: mandatory token count > hard cap (or invalid /
+       unavailable parameters) -> ``TYPED_FAIL`` BEFORE any work and BEFORE provider
+       dispatch (no oversize, no silent drop; the legacy fail-open is not safe);
     2. **stages** -- the lock + batch sqlite/read/render steps under the monotonic hard
        deadline (:func:`run_bounded_stages`): expiry/failure -> ``MANDATORY_TAIL``
        (typed fallback = mandatory tail, never a silent drop, dispatch never attempted);
-    3. **dispatch** -- the injected provider dispatch (local; this module makes no HTTP
+    3. **post-assembly token validation** -- :func:`post_assembly_gate`: the assembled
+       request's total token count > hard cap (or invalid/unavailable) -> ``TYPED_FAIL``
+       BEFORE provider dispatch (an oversize never leaves the path, pairs preserved);
+    4. **dispatch** -- the injected provider dispatch (local; this module makes no HTTP
        calls itself): a raise -> ``DISPATCH_FAILED`` (typed, mandatory preserved).
 
     The primitive mutates no caller/canonical state -- it only returns typed results
     (REQ-05-55a: a failed attach leaves canonical state untouched)."""
     deadline.start()
-    gate = prefetch_gate(len(mandatory), hard_cap)
+    gate = prefetch_gate(mandatory_size_tokens, hard_cap)
     if not gate.ok:
         return PrefetchOutcome(PrefetchOutcomeKind.TYPED_FAIL, gate.reason, False,
                                FALLBACK_MANDATORY_TAIL, tuple(mandatory),
@@ -292,6 +330,12 @@ def run_prefetch(mandatory: Sequence[Dict[str, Any]], hard_cap: int,
     run = run_bounded_stages(stages, deadline)
     if not run.ok:
         return PrefetchOutcome(PrefetchOutcomeKind.MANDATORY_TAIL, run.reason, False,
+                               FALLBACK_MANDATORY_TAIL, tuple(mandatory),
+                               deadline.elapsed_ms())
+    agate = post_assembly_gate(assembled_size_tokens, hard_cap)
+    if not agate.ok:
+        # post-assembly oversize/invalid/unavailable: reject BEFORE any dispatch
+        return PrefetchOutcome(PrefetchOutcomeKind.TYPED_FAIL, agate.reason, False,
                                FALLBACK_MANDATORY_TAIL, tuple(mandatory),
                                deadline.elapsed_ms())
     if deadline.expired():

@@ -22,8 +22,8 @@ import weftctx.attach_deadline as mod
 from weftctx.attach_deadline import (
     DEFAULT_ATTACH_DEADLINE_MS, FALLBACK_MANDATORY_TAIL, AttachDeadline,
     PrefetchOutcomeKind, acquire_lock_bounded,
-    bounded_busy_timeout_ms, coerce_deadline_ms, prefetch_gate, run_bounded_stages,
-    run_prefetch,
+    bounded_busy_timeout_ms, coerce_deadline_ms, post_assembly_gate, prefetch_gate,
+    run_bounded_stages, run_prefetch,
 )
 from weftctx.prepare_attach import MAX_ATTACH_BUDGET_MS
 
@@ -171,7 +171,8 @@ class TestDeadlineExpiryMidStages:
             stages=[("lock", lambda: clock.advance_ms(150)),
                     ("sqlite_read", lambda: clock.advance_ms(100)),
                     ("render", lambda: None)],
-            deadline=d, dispatch=lambda: dispatched.append(1))
+            deadline=d, dispatch=lambda: dispatched.append(1),
+            mandatory_size_tokens=2, assembled_size_tokens=2)
         assert outcome.kind is PrefetchOutcomeKind.MANDATORY_TAIL
         assert outcome.reason == "deadline_exceeded:render"
         assert outcome.fallback == FALLBACK_MANDATORY_TAIL
@@ -187,7 +188,8 @@ class TestDeadlineExpiryMidStages:
             stages=[("lock", lambda: clock.advance_ms(30)),
                     ("sqlite_read", lambda: clock.advance_ms(40)),
                     ("render", lambda: clock.advance_ms(50))],
-            deadline=d, dispatch=lambda: dispatched.append(1))
+            deadline=d, dispatch=lambda: dispatched.append(1),
+            mandatory_size_tokens=2, assembled_size_tokens=8)
         assert outcome.kind is PrefetchOutcomeKind.COMPLETED
         assert outcome.reason == "completed" and outcome.fallback is None
         assert outcome.dispatched is True and len(dispatched) == 1
@@ -294,7 +296,8 @@ class TestNoLocalHttp:
             PAIRS, hard_cap=10,
             stages=[("lock", lock_stage), ("sqlite_read", lambda: None),
                     ("render", lambda: None)],
-            deadline=d, dispatch=lambda: dispatched.append(1))
+            deadline=d, dispatch=lambda: dispatched.append(1),
+            mandatory_size_tokens=2, assembled_size_tokens=4)
         assert outcome.kind is PrefetchOutcomeKind.COMPLETED
         assert http_calls == []                  # mock-спай на HTTP-вызовы: 0 вызовов
 
@@ -315,7 +318,8 @@ class TestMandatoryOverCapTypedFail:
             hard_cap=3,
             stages=[("lock", lambda: ran.append("lock"))],
             deadline=_started(200),
-            dispatch=lambda: dispatched.append(1))
+            dispatch=lambda: dispatched.append(1),
+            mandatory_size_tokens=5, assembled_size_tokens=5)
         assert outcome.kind is PrefetchOutcomeKind.TYPED_FAIL
         assert outcome.reason == "mandatory_exceeds_hard_cap"
         assert outcome.dispatched is False and dispatched == []   # dispatch spy НЕ вызван
@@ -325,16 +329,18 @@ class TestMandatoryOverCapTypedFail:
 
     def test_gate_boundary_equal_cap_passes(self):
         outcome = run_prefetch(PAIRS, hard_cap=2, stages=[], deadline=_started(200),
-                               dispatch=lambda: None)
+                               dispatch=lambda: None,
+                               mandatory_size_tokens=2, assembled_size_tokens=2)
         assert outcome.kind is PrefetchOutcomeKind.COMPLETED
 
     @pytest.mark.parametrize("cap", [0, -1, True, float("nan")])
     def test_invalid_cap_fails_closed_no_dispatch(self, cap):
         dispatched = []
-        gate = prefetch_gate(len(PAIRS), cap)
+        gate = prefetch_gate(2, cap)
         assert (gate.ok, gate.reason) == (False, "invalid_hard_cap")
         outcome = run_prefetch(PAIRS, cap, stages=[], deadline=_started(200),
-                               dispatch=lambda: dispatched.append(1))
+                               dispatch=lambda: dispatched.append(1),
+                               mandatory_size_tokens=2, assembled_size_tokens=2)
         assert outcome.kind is PrefetchOutcomeKind.TYPED_FAIL
         assert outcome.reason == "invalid_hard_cap" and dispatched == []
 
@@ -348,7 +354,8 @@ class TestMandatoryOverCapTypedFail:
             raise TimeoutError("provider timeout")
 
         outcome = run_prefetch(PAIRS, hard_cap=10, stages=[], deadline=_started(200),
-                               dispatch=bad_dispatch)
+                               dispatch=bad_dispatch,
+                               mandatory_size_tokens=2, assembled_size_tokens=4)
         assert outcome.kind is PrefetchOutcomeKind.DISPATCH_FAILED
         assert outcome.reason == "dispatch_error:TimeoutError"
         assert outcome.dispatched is True
@@ -397,7 +404,8 @@ class TestZeroCanonicalMutation:
             if scenario == "dispatch_error":
                 raise RuntimeError("provider failed")
 
-        outcome = run_prefetch(PAIRS, cap, stages=stages, deadline=d, dispatch=dispatch)
+        outcome = run_prefetch(PAIRS, cap, stages=stages, deadline=d, dispatch=dispatch,
+                               mandatory_size_tokens=2, assembled_size_tokens=4)
 
         expected_kind = {
             "gate_fail": PrefetchOutcomeKind.TYPED_FAIL,
@@ -426,10 +434,102 @@ class TestZeroCanonicalMutation:
                 raise TimeoutError("lock_timeout")
 
         outcome = run_prefetch(PAIRS, 10, stages=[("lock", lock_stage)],
-                               deadline=d, dispatch=lambda: None)
+                               deadline=d, dispatch=lambda: None,
+                               mandatory_size_tokens=2, assembled_size_tokens=4)
         assert outcome.kind is PrefetchOutcomeKind.MANDATORY_TAIL
         assert outcome.reason == "stage_error:lock:TimeoutError"
         assert outcome.fallback == FALLBACK_MANDATORY_TAIL
+
+
+# --- regression 1 (Astra #12): the cap is a TOKEN count, NEVER len(messages) ------------------
+
+class TestTokenCountHardCap:
+    """R1: run_prefetch compares an explicit trusted ``mandatory_size_tokens`` (computed
+    by C6) against the hard cap -- never ``len(mandatory)``. One 2000-word message is ONE
+    message but far over any token cap; unavailable/invalid token counts fail closed."""
+
+    @staticmethod
+    def _oversize_mandatory():
+        # Astra repro: a SINGLE synthetic reply of 2000 words (len(messages) == 1)
+        return ({"role": "user", "content": "word " * 2000},)
+
+    def test_oversize_single_message_typed_fail_before_dispatch(self):
+        # REGRESSION 1 REPRO: was COMPLETED + dispatch=1 under the old len(messages) gate
+        dispatched, ran = [], []
+        outcome = run_prefetch(
+            self._oversize_mandatory(), hard_cap=10,
+            stages=[("lock", lambda: ran.append("lock"))],
+            deadline=_started(200), dispatch=lambda: dispatched.append(1),
+            mandatory_size_tokens=2600, assembled_size_tokens=2600)
+        assert outcome.kind is PrefetchOutcomeKind.TYPED_FAIL
+        assert outcome.reason == "mandatory_exceeds_hard_cap"
+        assert outcome.dispatched is False and dispatched == []   # dispatch spy: 0 calls
+        assert ran == []                                           # gate short-circuits work
+        assert len(outcome.mandatory) == 1                         # the pair itself preserved
+
+    def test_valid_token_count_under_cap_proceeds(self):
+        dispatched = []
+        outcome = run_prefetch(self._oversize_mandatory(), hard_cap=10, stages=[],
+                               deadline=_started(200),
+                               dispatch=lambda: dispatched.append(1),
+                               mandatory_size_tokens=5, assembled_size_tokens=8)
+        assert outcome.kind is PrefetchOutcomeKind.COMPLETED
+        assert outcome.dispatched is True and len(dispatched) == 1
+
+    def test_trusted_count_is_not_guessed_from_messages(self):
+        # the primitive NEVER consults len(messages): the injected trusted token count is
+        # the single source (its computation is the C6 wiring's job, not this module's)
+        outcome = run_prefetch(self._oversize_mandatory(), hard_cap=10, stages=[],
+                               deadline=_started(200), dispatch=lambda: None,
+                               mandatory_size_tokens=1, assembled_size_tokens=1)
+        assert outcome.kind is PrefetchOutcomeKind.COMPLETED
+
+    @pytest.mark.parametrize("size", [None, True, False, "10", -1, 1.5, float("nan"),
+                                      float("inf"), []])
+    def test_invalid_or_unavailable_mandatory_tokens_fail_closed(self, size):
+        dispatched = []
+        gate = prefetch_gate(size, 10)
+        assert (gate.ok, gate.reason) == (False, "invalid_mandatory_size")
+        outcome = run_prefetch(PAIRS, 10, stages=[], deadline=_started(200),
+                               dispatch=lambda: dispatched.append(1),
+                               mandatory_size_tokens=size, assembled_size_tokens=4)
+        assert outcome.kind is PrefetchOutcomeKind.TYPED_FAIL
+        assert outcome.reason == "invalid_mandatory_size"
+        assert dispatched == [] and outcome.mandatory == PAIRS
+
+    @pytest.mark.parametrize("size", [None, True, "8", -1, 1.5, float("nan")])
+    def test_invalid_or_unavailable_assembled_tokens_fail_closed(self, size):
+        gate = post_assembly_gate(size, 10)
+        expected = ("unavailable_assembled_size" if size is None else "invalid_assembled_size")
+        assert (gate.ok, gate.reason) == (False, expected)
+
+    def test_post_assembly_oversize_rejected_before_dispatch(self):
+        # mandatory alone fits the cap, but the ASSEMBLED request does not -> reject
+        dispatched, ran = [], []
+        outcome = run_prefetch(PAIRS, hard_cap=10,
+                               stages=[("render", lambda: ran.append("render"))],
+                               deadline=_started(200),
+                               dispatch=lambda: dispatched.append(1),
+                               mandatory_size_tokens=3, assembled_size_tokens=500)
+        assert outcome.kind is PrefetchOutcomeKind.TYPED_FAIL
+        assert outcome.reason == "assembled_exceeds_hard_cap"
+        assert outcome.dispatched is False and dispatched == []   # no oversize dispatched
+        assert ran == ["render"]                                   # stages did run (assembly)
+        assert outcome.fallback == FALLBACK_MANDATORY_TAIL
+        assert outcome.mandatory == PAIRS                          # pairs preserved
+
+    def test_post_assembly_boundary_equal_cap_passes(self):
+        outcome = run_prefetch(PAIRS, hard_cap=10, stages=[], deadline=_started(200),
+                               dispatch=lambda: None,
+                               mandatory_size_tokens=3, assembled_size_tokens=10)
+        assert outcome.kind is PrefetchOutcomeKind.COMPLETED
+        gate = post_assembly_gate(10, 10)
+        assert (gate.ok, gate.reason) == (True, "ok")
+
+    @pytest.mark.parametrize("cap", [0, -1, True])
+    def test_post_assembly_invalid_cap_fails_closed(self, cap):
+        gate = post_assembly_gate(4, cap)
+        assert (gate.ok, gate.reason) == (False, "invalid_hard_cap")
 
 
 # --- bounded busy_timeout ------------------------------------------------------------------------
