@@ -358,18 +358,36 @@ def run_bounded_sqlite_read(conn: Any, sql: str, params: Sequence[Any] = (),
                             progress_cycles: int = 100) -> list:
     """Bounded read-only batch SQLite helper (deadline-aware local bounded operation).
 
+    Bounded batch read contract: ``conn`` must be an EXCLUSIVE READ-ONLY connection
+    opened by the caller for this operation (the helper temporarily sets
+    ``busy_timeout`` and a progress handler and restores BOTH on return -- no state
+    spill onto a live shared connection); it executes exactly one batch read.
+
     Bound mechanisms (all real, not clock-only):
     * ``busy_timeout`` set to the remaining deadline ms -- a lock wait can NEVER outlive
       the attach bound (lock contention surfaces as ``sqlite3.OperationalError`` after at
-      most that many ms, never an unbounded wait);
+      most that many ms, never an unbounded wait). The previous value is SAVED and
+      RESTORED on return (FIX-2 R5': no state spill onto the shared connection);
     * ``progress_handler`` checks the deadline every ``progress_cycles`` SQLite VM
       opcodes and raises :exc:`BoundedDeadlineExceeded` on expiry -- a long scan cannot
-      continue past the deadline; the handler is deactivated on return (no late effect on
-      the shared connection).
+      continue past the deadline; the handler is deactivated on return (no late effect);
+    * POST-READ expiry check (FIX-2 R5'): a read that COMPLETED past the bound is not
+      success -- fail-closed even if the handler never fired.
+
+    ``progress_cycles`` must be a STRICT FINITE POSITIVE INT, validated BEFORE any DB
+    access (FIX-2 R5'): ``0``/negative/bool/non-int are REFUSED with ``ValueError``
+    before the connection is touched -- ``cycles=0`` would DISABLE the progress handler
+    and turn the "bounded" read into an unbounded scan (the raw value is never echoed
+    into the log).
 
     Fail-closed when the deadline is unstarted or already consumed (the DB is not
-    touched). ``conn`` must be a read-only connection opened by the caller: this helper
-    executes exactly one batch read."""
+    touched)."""
+    # FIX-2 R5': strict input validation FIRST -- rejected BEFORE the connection is touched
+    if (isinstance(progress_cycles, bool) or not isinstance(progress_cycles, int)
+            or progress_cycles < 1):
+        logger.warning("progress_cycles of type %s is not a positive int; refusing the "
+                       "bounded read before any DB access", type(progress_cycles).__name__)
+        raise ValueError("invalid_progress_cycles")
     if deadline is None or not deadline.started:
         raise BoundedDeadlineExceeded("deadline_not_started")
     if deadline.expired():
@@ -377,6 +395,9 @@ def run_bounded_sqlite_read(conn: Any, sql: str, params: Sequence[Any] = (),
     remaining_ms = bounded_busy_timeout_ms(deadline)
     if remaining_ms <= 0:
         raise BoundedDeadlineExceeded("deadline_exceeded:before_read")
+    # save the connection's current busy_timeout: the temporary bounded value must not
+    # spill onto the live shared connection (FIX-2 R5')
+    prev_busy_timeout = int(conn.execute("PRAGMA busy_timeout").fetchone()[0])
     conn.execute("PRAGMA busy_timeout = %d" % int(remaining_ms))
 
     def _progress():
@@ -389,10 +410,11 @@ def run_bounded_sqlite_read(conn: Any, sql: str, params: Sequence[Any] = (),
         conn.set_progress_handler(_progress, progress_cycles)
     else:
         conn.setprogress_handler(progress_cycles, _progress)
+    rows = None
     try:
         cur = conn.execute(sql, params)
         try:
-            return cur.fetchall()
+            rows = cur.fetchall()
         finally:
             cur.close()
     except sqlite3.OperationalError as exc:
@@ -402,11 +424,18 @@ def run_bounded_sqlite_read(conn: Any, sql: str, params: Sequence[Any] = (),
             raise BoundedDeadlineExceeded("deadline_exceeded:during_read") from exc
         raise
     finally:
-        # deactivate the handler: no late effect on the shared connection
+        # deactivate the handler AND restore busy_timeout: no late effect / state spill
+        # on the shared connection
         if hasattr(conn, "set_progress_handler"):
             conn.set_progress_handler(None, 0)
         else:
             conn.setprogress_handler(0, None)
+        conn.execute("PRAGMA busy_timeout = %d" % prev_busy_timeout)
+    # FIX-2 R5': post-read expiry check -- a read completing past the bound is failure,
+    # never success (covers queries that finish between handler ticks)
+    if deadline.expired():
+        raise BoundedDeadlineExceeded("deadline_exceeded:after_read")
+    return rows
 
 
 @dataclass(frozen=True)

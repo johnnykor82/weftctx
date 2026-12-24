@@ -791,11 +791,16 @@ class TestBoundedSqliteRead:
 
     def test_busy_timeout_pragma_within_bound_and_read_returns(self, tmp_path):
         conn = _make_db(tmp_path / "t.db")
+        prev_busy = conn.execute("PRAGMA busy_timeout").fetchone()[0]
         d = AttachDeadline(200).start()
         rows = run_bounded_sqlite_read(conn, "SELECT x FROM a ORDER BY x", deadline=d)
         assert rows == [(i,) for i in range(10)]
+        # FIX-2 R5': the temporary bounded busy_timeout is RESTORED on return -- the
+        # previous value is back, no state spill onto the live shared connection
+        # (the bounded SET itself is verified via the recording conn in
+        # TestStrictProgressCyclesAndNoStateSpill.test_busy_timeout_set_bounded_then_restored)
         pragma = conn.execute("PRAGMA busy_timeout").fetchone()[0]
-        assert 0 < pragma <= 200                      # set to the remaining bound, never above
+        assert pragma == prev_busy
 
 
 class TestChunkedRender:
@@ -1135,3 +1140,136 @@ class TestTypedBoundedStageOnly:
         r = run_bounded_stages([("render", BoundedStage(overrunning))], d)
         assert r.ok is False and r.reason == "deadline_exceeded"
         assert r.elapsed_ms >= 50
+
+
+# --- FIX-2 R5' (Astra c4-final-review-P1pdf9): strict progress_cycles, post-read expiry,
+#     exclusive read-only contract (no busy_timeout/progress state spill) --------------------------
+
+class _RecordingCursor:
+    def __init__(self, fetchone=(0,), fetchall=()):
+        self._fetchone = fetchone
+        self._fetchall = fetchall
+        self.closed = False
+
+    def fetchone(self):
+        return self._fetchone
+
+    def fetchall(self):
+        return self._fetchall
+
+    def close(self):
+        self.closed = True
+
+
+class _RecordingConn:
+    """Duck-typed sqlite connection (NO real DB): records every executed SQL and every
+    progress-handler set. ``on_query`` lets a test simulate a read that runs past the
+    deadline (e.g. advancing the injected FakeClock while the query executes)."""
+
+    def __init__(self, on_query=None, rows=((1,),), prev_busy_timeout=0):
+        self.on_query = on_query
+        self.rows = rows
+        self.prev_busy_timeout = prev_busy_timeout
+        self.executed = []          # every SQL, in order
+        self.queries = []           # non-PRAGMA SQL only
+        self.handler_sets = []      # recorded (cb, cycles)
+
+    def execute(self, sql, params=()):
+        self.executed.append(sql)
+        if sql.startswith("PRAGMA"):
+            return _RecordingCursor(fetchone=(self.prev_busy_timeout,))
+        self.queries.append(sql)
+        if self.on_query is not None:
+            self.on_query(sql)
+        return _RecordingCursor(fetchall=self.rows)
+
+    def set_progress_handler(self, cb, cycles):
+        self.handler_sets.append((cb, cycles))
+
+
+class TestStrictProgressCyclesAndNoStateSpill:
+    """R5': ``progress_cycles=0`` DISABLES the SQLite progress handler -- the "bounded"
+    read became an unbounded scan (Astra repro: success at ~25 ms with a 5 ms deadline).
+    The cycle cap must be a strict finite positive int, REFUSED before the connection
+    is touched; a read completing past the bound is failure; busy_timeout/handler state
+    never spills onto the live shared connection."""
+
+    SQL = ("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<300000) "
+           "SELECT sum(i) FROM n")
+
+    def test_astra_case5_progress_cycles_zero_rejected_before_db(self):
+        # REGRESSION REPRO: progress_cycles=0 -> handler disabled -> query returned
+        # success after the 5 ms deadline had expired
+        conn = sqlite3.connect(":memory:")
+        conn.execute("PRAGMA query_only=ON")
+        prev_busy = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+        d = AttachDeadline(5).start()
+        t0 = time.monotonic()
+        with pytest.raises(ValueError) as ei:
+            run_bounded_sqlite_read(conn, self.SQL, deadline=d, progress_cycles=0)
+        elapsed = time.monotonic() - t0
+        assert "invalid_progress_cycles" in str(ei.value)
+        assert elapsed < 0.005                       # refused instantly: no query ran
+        # no state spill: busy_timeout untouched on the connection
+        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == prev_busy
+        conn.close()
+
+    @pytest.mark.parametrize("cycles", [0, -1, True, False, "100", 1.5, None,
+                                        float("nan"), float("inf")])
+    def test_invalid_progress_cycles_rejected_before_any_db_access(self, cycles):
+        conn = _RecordingConn()
+        d = _started(200)
+        with pytest.raises(ValueError):
+            run_bounded_sqlite_read(conn, "SELECT 1", deadline=d, progress_cycles=cycles)
+        assert conn.executed == []                   # NOTHING touched: no pragma, no query
+        assert conn.queries == [] and conn.handler_sets == []
+
+    def test_read_completing_past_deadline_is_not_success(self):
+        # post-read expiry check: the query "completes" (within handler ticks) but the
+        # deadline expired during it -> typed failure, never a returned success
+        clock = FakeClock()
+        d = _started(50, clock)
+        conn = _RecordingConn(on_query=lambda sql: clock.advance_ms(60), rows=((42,),))
+        with pytest.raises(BoundedDeadlineExceeded) as ei:
+            run_bounded_sqlite_read(conn, "SELECT sum(i) FROM n", deadline=d)
+        assert "after_read" in str(ei.value)
+        assert conn.queries == ["SELECT sum(i) FROM n"]
+        # handler deactivated + busy_timeout restored even on the failure path
+        assert conn.handler_sets[-1] == (None, 0)
+        assert conn.executed[-1] == "PRAGMA busy_timeout = 0"
+
+    def test_busy_timeout_set_bounded_then_restored_no_spill(self):
+        clock = FakeClock()
+        d = _started(200, clock)
+        clock.advance_ms(80)                         # 120 ms remaining
+        conn = _RecordingConn(prev_busy_timeout=0)
+        rows = run_bounded_sqlite_read(conn, "SELECT 1", deadline=d)
+        assert rows == ((1,),)
+        # the bounded SET happened (remaining deadline, never above) ...
+        assert "PRAGMA busy_timeout = 120" in conn.executed
+        # ... and the previous value was RESTORED: no spill onto the shared connection
+        assert conn.executed[-1] == "PRAGMA busy_timeout = 0"
+        # handler deactivated: no late effect
+        assert conn.handler_sets[-1] == (None, 0)
+
+    def test_busy_timeout_restored_on_real_shared_conn(self, tmp_path):
+        # the previous non-zero busy_timeout survives the helper: exclusive read-only
+        # contract -- the caller's connection state is exactly as before
+        conn = _make_db(tmp_path / "t.db")
+        conn.execute("PRAGMA busy_timeout = 1500")
+        d = AttachDeadline(200).start()
+        rows = run_bounded_sqlite_read(conn, "SELECT x FROM a ORDER BY x", deadline=d)
+        assert len(rows) == 10
+        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 1500  # restored
+        conn.close()
+
+    def test_valid_progress_cycles_still_bounded_real_scan(self, tmp_path):
+        # the normal bound still works with an explicit positive int cycle cap
+        conn = _make_db(tmp_path / "t.db", rows_a=4000, rows_b=4000)
+        d = AttachDeadline(15).start()
+        with pytest.raises(BoundedDeadlineExceeded):
+            run_bounded_sqlite_read(
+                conn, "SELECT count(*) FROM a, b WHERE a.x * b.x > 1000000",
+                deadline=d, progress_cycles=50)
+        assert conn.execute("SELECT 1").fetchone()[0] == 1   # handler deactivated after
+        conn.close()
