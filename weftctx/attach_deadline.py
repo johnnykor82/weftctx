@@ -422,9 +422,11 @@ class ChunkedRenderResult:
 def run_chunked_render(chunks: Sequence[Any], deadline: AttachDeadline,
                        render: Optional[Callable[[Any], Any]] = None) -> ChunkedRenderResult:
     """Chunked render with cooperative deadline checks (deadline-aware local bounded
-    operation): the deadline is checked BEFORE every chunk; on expiry the remaining
-    chunks are NOT rendered and the typed result carries only the rendered prefix.
-    ``render`` maps a chunk to its output part (default: identity)."""
+    operation): the deadline is checked BEFORE every chunk AND AFTER every chunk
+    including the last one (FIX-2 R2': a chunk that crosses the bound is never
+    reported as completed); on expiry the remaining chunks are NOT rendered and the
+    typed result carries only the rendered prefix. ``render`` maps a chunk to its
+    output part (default: identity)."""
     if deadline is None or not deadline.started:
         return ChunkedRenderResult(False, (), 0, "deadline_not_started")
     parts = []
@@ -432,6 +434,10 @@ def run_chunked_render(chunks: Sequence[Any], deadline: AttachDeadline,
         if deadline.expired():
             return ChunkedRenderResult(False, tuple(parts), i, "deadline_exceeded")
         parts.append(render(chunk) if render is not None else chunk)
+        if deadline.expired():
+            # recheck AFTER the chunk (incl. the last): crossing the bound is expiry,
+            # not completion -- no false in-bound claim
+            return ChunkedRenderResult(False, tuple(parts), len(parts), "deadline_exceeded")
     return ChunkedRenderResult(True, tuple(parts), len(parts), "completed")
 
 

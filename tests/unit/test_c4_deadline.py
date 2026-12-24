@@ -1016,3 +1016,43 @@ class TestTypedStageResultPropagates:
             ("render", lambda dl: ChunkedRenderResult(True, ("p",), 1, "completed")),
         ], d)
         assert res.ok is True and res.reason == "completed"    # success results are not failures
+
+
+# --- FIX-2 R2' (Astra c4-final-review-P1pdf9): recheck after EVERY chunk incl. the last ----------
+
+class TestChunkedRenderLastChunkExpiry:
+    """R2': the deadline is rechecked AFTER every chunk, including the last one -- a
+    render that crosses the bound is never reported as completed (no false in-bound
+    claim, no late canonical effect reported as success)."""
+
+    def test_astra_case2_final_chunk_expired_not_completed(self):
+        # REGRESSION REPRO: was completed=True at ~40 ms with a 5 ms real-clock budget
+        d = AttachDeadline(5).start()
+        res = run_chunked_render(["synthetic"], d, lambda x: (time.sleep(0.03), x)[1])
+        assert res.completed is False
+        assert res.reason == "deadline_exceeded"
+        assert d.expired()                        # the bound really was crossed
+
+    def test_last_chunk_crossing_budget_typed_not_completed_fake_clock(self):
+        # deterministic repro: budget 50 ms, chunks consume 10 + 10 + 40 -- the LAST
+        # chunk crosses the bound and must not report completed
+        clock = FakeClock()
+        d = _started(50, clock)
+
+        def render(x):
+            clock.advance_ms(40 if x == "c" else 10)
+            return f"part-{x}"
+
+        res = run_chunked_render(["a", "b", "c"], d, render)
+        assert res.completed is False
+        assert res.reason == "deadline_exceeded"
+        assert res.rendered == 3                  # honest record of what ran
+        assert res.parts == ("part-a", "part-b", "part-c")
+
+    def test_chunks_within_budget_still_complete(self):
+        clock = FakeClock()
+        d = _started(200, clock)
+        res = run_chunked_render(["a", "b"], d,
+                                 lambda x: (clock.advance_ms(10), x)[1])
+        assert res.completed is True and res.reason == "completed"
+        assert res.parts == ("a", "b") and res.rendered == 2
