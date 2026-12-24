@@ -21,6 +21,12 @@ roots (C3a-2); registered first-init vs LOST durable state, deny/quarantine
 instead of silent default-empty (C3a-3). Scope authority in these tests is
 an injected MOCK (MockRootAuthority) — a pure strict primitive, NOT a claim
 of real host/provider proof.
+
+C3b-1 (FIX-1 Regression 3): authoritative readiness gate — "no foreground
+signal" is NOT "host idle/ready"; without a trusted coordination authority
+heavy DENIES, only an explicit READY signal admits, lost/unknown signals
+fail closed (MockReadinessAuthority is the injected mock; host C10 wiring
+comes later).
 """
 import os
 import signal
@@ -35,8 +41,10 @@ from weftctx import coordinator as CM
 from weftctx.coordinator import (
     HeavyCoordinator, HeavyOutcome, CoordinatorError, coordinator_home,
     ScopeAuthority, CoordinatorScope, registered_scope,
+    HostReadiness, ReadinessAuthority,
     REASON_BAD_REQUEST, REASON_BUSY, REASON_DISABLED, REASON_FOREGROUND,
     REASON_LOCK_ERROR, REASON_OK, REASON_QUARANTINED, REASON_STATE_ERROR,
+    REASON_UNAVAILABLE,
 )
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -58,6 +66,23 @@ class MockRootAuthority(ScopeAuthority):
         return any(path == r or path.startswith(r + os.sep) for r in self.roots)
 
 
+class MockReadinessAuthority(ReadinessAuthority):
+    """Test-injected MOCK of the host's authoritative readiness (C3b-1).
+
+    Returns the current ``signal`` (default READY); an Exception instance is
+    raised, so tests can simulate a LOST/unknown signal. NOT a claim of real
+    host readiness — the C10 wiring comes later.
+    """
+
+    def __init__(self):
+        self.signal = HostReadiness.READY
+
+    def readiness(self):
+        if isinstance(self.signal, BaseException):
+            raise self.signal
+        return self.signal
+
+
 def _scope(tmp_path, name="ns"):
     """One explicit registered scope over <tmp_path>/<name> (test dirs are explicit)."""
     return registered_scope(str(tmp_path / name), MockRootAuthority([str(tmp_path)]))
@@ -70,21 +95,24 @@ def scope(tmp_path):
 
 @pytest.fixture()
 def coord(scope):
-    return HeavyCoordinator(scope)
+    return HeavyCoordinator(scope, readiness=MockReadinessAuthority())
 
 
 # --------------------------------------------------------------- child scripts
 
 CHILD_SCOPE_BOOT = """
 import os, sys
-from weftctx.coordinator import (HeavyCoordinator, HeavyOutcome,
-                                 registered_scope, ScopeAuthority)
+from weftctx.coordinator import (HeavyCoordinator, HeavyOutcome, HostReadiness,
+                                 ReadinessAuthority, registered_scope, ScopeAuthority)
 class _Roots(ScopeAuthority):
     def __init__(self, root): self.root = os.path.realpath(root)
     def verify(self, path):
         return path == self.root or path.startswith(self.root + os.sep)
+class _Ready(ReadinessAuthority):
+    def readiness(self): return HostReadiness.READY
 state_dir = sys.argv[1]
-coord = HeavyCoordinator(registered_scope(state_dir, _Roots(os.path.dirname(state_dir))))
+coord = HeavyCoordinator(registered_scope(state_dir, _Roots(os.path.dirname(state_dir))),
+                         readiness=_Ready())
 """
 
 CHILD_RACE = CHILD_SCOPE_BOOT + """
@@ -215,7 +243,7 @@ def test_cross_profiles_databases_share_one_namespace_in_process(coord):
     assert first.allowed and first.reason == REASON_OK
     # A second coordinator instance, another profile AND another database:
     # same machine-wide namespace -> the cap is shared (not a per-db folder).
-    second = HeavyCoordinator(coord.scope)
+    second = HeavyCoordinator(coord.scope, readiness=MockReadinessAuthority())
     denied = second.admit("text", profile_id="prof-2", db_path="/stand/db2/plugin.db")
     assert not denied.allowed and denied.reason == REASON_BUSY
     assert coord.complete(first.job_id, HeavyOutcome.COMPLETED, EVIDENCE)
@@ -234,10 +262,10 @@ def test_two_profiles_different_env_share_one_registered_scope(monkeypatch, tmp_
     scope = _scope(tmp_path)
     monkeypatch.setenv("WEFTCTX_HOME", str(tmp_path / "home-a"))
     monkeypatch.setenv("HOME", str(tmp_path / "home-a"))
-    first = HeavyCoordinator(scope)
+    first = HeavyCoordinator(scope, readiness=MockReadinessAuthority())
     monkeypatch.setenv("WEFTCTX_HOME", str(tmp_path / "home-b"))
     monkeypatch.setenv("HOME", str(tmp_path / "home-b"))
-    second = HeavyCoordinator(scope)
+    second = HeavyCoordinator(scope, readiness=MockReadinessAuthority())
     # Same canonical namespace regardless of the per-profile env:
     assert first.state_dir == second.state_dir == scope.state_dir
     d1 = first.admit("text", profile_id="prof-a", db_path=str(tmp_path / "db-a" / "p.db"))
@@ -362,7 +390,7 @@ def test_corrupt_state_denies_heavy_and_raises_for_signals(tmp_path):
     state_dir = scope.state_dir
     with open(os.path.join(state_dir, "state.json"), "w", encoding="utf-8") as fh:
         fh.write("{corrupt!!")
-    fresh = HeavyCoordinator(scope)
+    fresh = HeavyCoordinator(scope, readiness=MockReadinessAuthority())
     decision = fresh.admit("text", profile_id="prof-2")
     assert not decision.allowed and decision.reason == REASON_STATE_ERROR
     with pytest.raises(CoordinatorError):
@@ -385,7 +413,8 @@ def test_crash_quarantines_the_permit_and_denies_new_heavy(tmp_path):
         assert child.returncode == -signal.SIGKILL
 
         coord = HeavyCoordinator(
-            registered_scope(state_dir, MockRootAuthority([str(tmp_path)])))
+            registered_scope(state_dir, MockRootAuthority([str(tmp_path)])),
+            readiness=MockReadinessAuthority())
         # The OS dropped the dead holder's flock — but flock free is NOT proof
         # of the remote task ending: the permit is quarantined and new heavy
         # admission is denied (no false slot release).
@@ -577,7 +606,7 @@ def test_strict_cap_any_value_outside_0_1_disables_fail_closed(tmp_path, bad_cap
 
 
 def test_strict_cap_one_is_the_only_enabled_value(tmp_path):
-    one = HeavyCoordinator(_scope(tmp_path), cap=1)
+    one = HeavyCoordinator(_scope(tmp_path), cap=1, readiness=MockReadinessAuthority())
     assert one.cap == 1
     first = one.admit("text", profile_id="prof-1")
     assert first.allowed and first.reason == REASON_OK
@@ -629,13 +658,13 @@ def test_bad_requests_deny_without_raising(coord):
 
 def test_lost_state_with_live_holder_never_grants_a_second(tmp_path):
     scope = _scope(tmp_path)
-    first = HeavyCoordinator(scope)
+    first = HeavyCoordinator(scope, readiness=MockReadinessAuthority())
     d1 = first.admit("text", profile_id="prof-1")
     assert d1.allowed                               # holder LIVE (fd holds permit)
     # The reproduced regression: rename/delete state.json while a permit lives.
     os.rename(os.path.join(scope.state_dir, "state.json"),
               os.path.join(scope.state_dir, "stolen.json"))
-    second = HeavyCoordinator(scope)
+    second = HeavyCoordinator(scope, readiness=MockReadinessAuthority())
     d2 = second.admit("text", profile_id="prof-2")
     assert not d2.allowed and d2.reason == REASON_STATE_ERROR   # never a silent allow
     # Re-registration must not erase the loss (registered init != lost state):
@@ -648,7 +677,7 @@ def test_lost_state_with_live_holder_never_grants_a_second(tmp_path):
 def test_lost_state_without_any_holder_still_denies(tmp_path):
     scope = _scope(tmp_path)
     os.remove(os.path.join(scope.state_dir, "state.json"))
-    c = HeavyCoordinator(scope)
+    c = HeavyCoordinator(scope, readiness=MockReadinessAuthority())
     denied = c.admit("text", profile_id="prof-1")
     assert not denied.allowed and denied.reason == REASON_STATE_ERROR
     with pytest.raises(CoordinatorError):
@@ -659,7 +688,7 @@ def test_lost_state_without_any_holder_still_denies(tmp_path):
 
 def test_missing_permit_evidence_quarantines_and_denies(tmp_path):
     scope = _scope(tmp_path)
-    c = HeavyCoordinator(scope)
+    c = HeavyCoordinator(scope, readiness=MockReadinessAuthority())
     d1 = c.admit("text", profile_id="prof-1")
     assert d1.allowed
     # Permit evidence (the lock file) is gone while the record claims
@@ -678,7 +707,7 @@ def test_state_json_symlink_is_refused(tmp_path):
     outside.write_text('{"version": 1, "permits": {}, "foreground": {}, '
                        '"text_marker": null, "seq": 0}', encoding="utf-8")
     os.symlink(outside, state_path)
-    c = HeavyCoordinator(scope)
+    c = HeavyCoordinator(scope, readiness=MockReadinessAuthority())
     denied = c.admit("text", profile_id="prof-1")
     assert not denied.allowed and denied.reason == REASON_STATE_ERROR
     with pytest.raises(CoordinatorError):
@@ -701,3 +730,73 @@ def test_first_init_only_via_explicit_registered_authorization(tmp_path):
     again = registered_scope(str(tmp_path / "fresh"), MockRootAuthority([str(tmp_path)]))
     assert again.state_dir == scope.state_dir
     assert HeavyCoordinator(scope).snapshot()["permits"] == {}
+
+
+# --------- C3b-1 (FIX-1 Regression 3): authoritative readiness gate — "no
+# --------- foreground signal" is NOT "host idle/ready". Without a trusted
+# --------- coordination authority heavy DENIES; only an explicit READY
+# --------- admits; a lost/unknown signal fails closed (no blanket
+# --------- "unavailable = idle"). MockReadinessAuthority = injected mock.
+
+
+def test_no_trusted_authority_denies_heavy_even_with_empty_foreground(tmp_path):
+    bare = HeavyCoordinator(_scope(tmp_path))            # no readiness injected
+    assert bare.snapshot()["foreground"] == {}           # empty foreground ...
+    decision = bare.admit("text", profile_id="prof-1")
+    assert not decision.allowed and decision.reason == REASON_DISABLED  # ... still denies
+
+
+def test_duck_typed_readiness_authority_is_not_trusted(tmp_path):
+    # A self-attested look-alike (string return, not typed injection) is NOT
+    # a trusted coordination authority -> disabled, fail-closed.
+    class DuckReadiness:
+        def readiness(self):
+            return "ready"
+
+    c = HeavyCoordinator(_scope(tmp_path), readiness=DuckReadiness())
+    assert c.readiness is None
+    decision = c.admit("text", profile_id="prof-1")
+    assert not decision.allowed and decision.reason == REASON_DISABLED
+
+
+def test_explicit_ready_signal_admits_and_is_recorded(tmp_path):
+    c = HeavyCoordinator(_scope(tmp_path), readiness=MockReadinessAuthority())
+    d = c.admit("text", profile_id="prof-1")
+    assert d.allowed and d.reason == REASON_OK
+    snap = c.snapshot()
+    assert snap["readiness"]["state"] == "ready"
+    assert snap["readiness"]["epoch"] >= 1               # authority epoch recorded
+    assert snap["permits"][d.job_id]["epoch"] == snap["readiness"]["epoch"]
+    c.complete(d.job_id, HeavyOutcome.COMPLETED, EVIDENCE)
+
+
+def test_unavailable_signal_denies_and_is_recorded_durably(tmp_path):
+    auth = MockReadinessAuthority()
+    auth.signal = HostReadiness.UNAVAILABLE              # explicit NOT-ready
+    c = HeavyCoordinator(_scope(tmp_path), readiness=auth)
+    decision = c.admit("text", profile_id="prof-1")
+    assert not decision.allowed and decision.reason == REASON_UNAVAILABLE
+    snap = c.snapshot()
+    assert snap["readiness"]["state"] == "unavailable"   # recorded, epoch bumped
+    assert snap["permits"] == {}                         # nothing admitted
+
+
+def test_lost_readiness_signal_mid_flight_fails_closed(tmp_path):
+    auth = MockReadinessAuthority()
+    c = HeavyCoordinator(_scope(tmp_path), readiness=auth)
+    first = c.admit("text", profile_id="prof-1")
+    assert first.allowed
+    # Signal lost mid-flight (unknown value / erroring authority): every
+    # later admission denies fail-closed BEFORE cap/quarantine could mask it.
+    auth.signal = None
+    lost = c.admit("text", profile_id="prof-2")
+    assert not lost.allowed and lost.reason == REASON_UNAVAILABLE
+    auth.signal = OSError(5, "host unreachable")
+    errored = c.admit("text", profile_id="prof-2")
+    assert not errored.allowed and errored.reason == REASON_UNAVAILABLE
+    assert c.snapshot()["readiness"]["state"] == "unavailable"
+    # The running holder is untouched (no preemption); recovery once ready again.
+    assert c.snapshot()["permits"][first.job_id]["state"] == "in_flight"
+    auth.signal = HostReadiness.READY
+    assert c.complete(first.job_id, HeavyOutcome.COMPLETED, EVIDENCE)
+    assert c.admit("text", profile_id="prof-2").allowed

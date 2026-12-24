@@ -37,6 +37,17 @@ Strict fail-closed (ADR-C-09): ANY lock/state error denies heavy work
 signal methods (foreground/text-marker) raise ``CoordinatorError`` so the
 host notices a lost per-operation signal.
 
+Authoritative readiness (C3b-1, FIX-1 Regression 3): "no foreground signal"
+is NOT the same as "host is ready/idle" — a fresh state with an empty
+foreground once meant heavy was admitted. Now ``admit`` polls a typed
+host-injected ``ReadinessAuthority`` and ONLY an explicit READY signal
+admits; a missing, untyped, UNAVAILABLE, unknown or erroring signal DENIES
+(``unavailable`` / ``disabled``) fail-closed — there is NO blanket
+"unavailable = idle". The durable state records the authority ``epoch`` and
+the latest readiness observation (valid-op signal), so a lost signal is
+visible and every later admission re-denies. The host-side C10 wiring comes
+later; tests inject a mock trusted adapter.
+
 Durable quarantine (ADR-C-09, ADR-C-04): flock/TTL/PID are NOT proof of
 remote completion. A permit whose holder process died (flock free, or the
 holder vanished) is QUARANTINED in the durable state: new heavy admission is
@@ -93,8 +104,10 @@ __all__ = [
     "NAMESPACE_DIR_NAME", "HeavyCoordinator", "HeavyOutcome", "AdmissionDecision",
     "CoordinatorError", "coordinator_home",
     "ScopeAuthority", "CoordinatorScope", "registered_scope",
+    "HostReadiness", "ReadinessAuthority",
     "REASON_OK", "REASON_BUSY", "REASON_FOREGROUND", "REASON_QUARANTINED",
     "REASON_LOCK_ERROR", "REASON_STATE_ERROR", "REASON_DISABLED", "REASON_BAD_REQUEST",
+    "REASON_UNAVAILABLE",
 ]
 
 # The one registered machine-wide namespace name (under WEFTCTX_HOME).
@@ -103,7 +116,7 @@ NAMESPACE_DIR_NAME = "heavy-coordinator"
 STATE_FILE = "state.json"
 MUTEX_FILE = "state.lock"
 PERMIT_PREFIX = "permit-"
-STATE_VERSION = 1
+STATE_VERSION = 2          # C3b-1: schema adds epoch + readiness observation
 
 KINDS = ("text", "voice")
 FOREGROUND_PHASES = ("queued", "active")
@@ -128,6 +141,7 @@ REASON_LOCK_ERROR = "lock_error"          # flock/filesystem error (fail-closed)
 REASON_STATE_ERROR = "state_error"        # corrupt/unreadable durable state
 REASON_DISABLED = "disabled"              # cap not in {0,1} strict set, or fcntl unavailable
 REASON_BAD_REQUEST = "bad_request"        # invalid kind/job_id
+REASON_UNAVAILABLE = "unavailable"        # C3b-1: no authoritative READY signal (lost/unknown)
 
 # One warning per process per failure signature (slots.py / health.py pattern).
 _warned: set = set()
@@ -187,6 +201,32 @@ class CoordinatorScope:
     def __init__(self, state_dir: str, authority: ScopeAuthority):
         self.state_dir = state_dir
         self.authority = authority
+
+
+class HostReadiness(enum.Enum):
+    """Typed authoritative host-readiness signals (C3b-1).
+
+    READY is the ONLY signal that can admit heavy work. UNAVAILABLE is an
+    explicit "host is NOT ready" — it is NOT idle/ready: "no signal" and
+    "unavailable" both deny, never a blanket "unavailable = idle".
+    """
+    READY = "ready"
+    UNAVAILABLE = "unavailable"
+
+
+class ReadinessAuthority:
+    """Typed host-injected authoritative readiness signal (C3b-1, FIX-1 Reg 3).
+
+    The host builds an authority from ITS actual coordination state (the C10
+    wiring comes later; tests inject a mock trusted adapter). ``readiness()``
+    returns a ``HostReadiness``; ANY other return value, an exception, or a
+    missing/untyped authority means the signal is LOST/UNKNOWN -> heavy
+    admission DENIES fail-closed. The trust boundary is the same-machine host
+    that injects the authority (same pattern as ``ScopeAuthority``).
+    """
+
+    def readiness(self) -> HostReadiness:
+        raise NotImplementedError
 
 
 def _canonical_no_symlink(path: str) -> Optional[str]:
@@ -335,7 +375,7 @@ class AdmissionDecision:
 
 def _default_state() -> Dict[str, Any]:
     return {"version": STATE_VERSION, "permits": {}, "foreground": {},
-            "text_marker": None, "seq": 0}
+            "text_marker": None, "seq": 0, "epoch": 0, "readiness": None}
 
 
 def _atomic_write_state(state_dir: str, state: Dict[str, Any]) -> None:
@@ -384,14 +424,24 @@ class HeavyCoordinator:
     bool) is self-attested, NOT an authority -> the coordinator is DISABLED
     fail-closed (every admit denies ``disabled``, signals raise). The
     installed production namespace path is unchanged; the host injects it.
+
+    ``readiness`` (C3b-1) must be a typed injected ``ReadinessAuthority``;
+    ANY other value (None included) is NOT a trusted coordination authority
+    -> heavy admission DENIES ``disabled`` even with an empty foreground:
+    "no signal" is never read as idle/ready. With an authority present, only
+    an explicit ``HostReadiness.READY`` admits; lost/unknown/unavailable
+    signals deny ``unavailable`` fail-closed.
     """
 
-    def __init__(self, scope: Optional[CoordinatorScope] = None, cap: int = 1):
+    def __init__(self, scope: Optional[CoordinatorScope] = None, cap: int = 1,
+                 readiness: Optional[ReadinessAuthority] = None):
         if isinstance(scope, CoordinatorScope):
             self.state_dir = scope.state_dir
         else:
             self.state_dir = None        # missing/unverified authority -> disabled
         self.scope = scope if isinstance(scope, CoordinatorScope) else None
+        # C3b-1: typed injected readiness authority; anything else -> none.
+        self.readiness = readiness if isinstance(readiness, ReadinessAuthority) else None
         # C3a-1: strict typed cap — exactly int 0 or 1, bool excluded.
         # Everything else -> 0 (DISABLED, fail-closed deny of all heavy).
         if type(cap) is int and cap in (0, 1):
@@ -414,8 +464,9 @@ class HeavyCoordinator:
 
         Never raises and never fails open: every uncertainty (lock error,
         corrupt state, quarantined permit, live foreground/manual op, cap
-        reached) is a typed DENY. On ALLOW the permit flock is already held;
-        the job must end through ``complete`` with an authoritative outcome.
+        reached, missing/lost readiness authority) is a typed DENY. On ALLOW
+        the permit flock is already held; the job must end through
+        ``complete`` with an authoritative outcome.
         """
         if fcntl is None:  # pragma: no cover - non-POSIX
             return self._deny(REASON_DISABLED, "fcntl", job_id or "", kind)
@@ -423,6 +474,8 @@ class HeavyCoordinator:
             return self._deny(REASON_DISABLED, "scope", job_id or "", kind)
         if self.cap <= 0:
             return self._deny(REASON_DISABLED, "cap", job_id or "", kind)
+        if self.readiness is None:   # C3b-1: no trusted authority -> DENY (not idle)
+            return self._deny(REASON_DISABLED, "readiness", job_id or "", kind)
         if kind not in KINDS:
             return self._deny(REASON_BAD_REQUEST, "kind",
                               job_id if isinstance(job_id, str) else "", str(kind))
@@ -445,6 +498,25 @@ class HeavyCoordinator:
                       db_path: Optional[str], job_id: str) -> AdmissionDecision:
         with self._mutex():
             state = self._read_state()
+            # 0) C3b-1: authoritative readiness poll — ONLY an explicit READY
+            #    signal proceeds. Missing authority was denied in admit();
+            #    here an UNAVAILABLE / unknown / erroring signal is a typed
+            #    deny recorded durably (epoch bump), never read as idle.
+            try:
+                signal = self.readiness.readiness()
+            except Exception as exc:      # lost signal -> fail-closed, not idle
+                _warn_once("readiness", exc)
+                signal = None
+            if signal is not HostReadiness.READY:
+                recorded = state["readiness"]
+                if not (isinstance(recorded, dict) and recorded.get("state") == "unavailable"):
+                    state["epoch"] += 1
+                    state["readiness"] = {"state": "unavailable",
+                                          "epoch": state["epoch"],
+                                          "updated_at": time.time()}
+                    state["seq"] += 1
+                    self._write_state(state)
+                return self._deny(REASON_UNAVAILABLE, "readiness", job_id, kind)
             # 1) Crash sweep: an in-flight permit whose holder is gone (flock
             #    free) is quarantined durably — flock alone is NOT proof of
             #    remote completion (ADR-C-09). Unknown end -> deny new heavy.
@@ -473,10 +545,19 @@ class HeavyCoordinator:
             handle = self._lock_permit(job_id)
             if handle is None:
                 return self._deny(REASON_LOCK_ERROR, "permit", job_id, kind)
+            # C3b-1: record the authoritative READY observation (valid-op
+            # signal) with the authority epoch — bumped on every transition
+            # INTO ready (fresh or from unavailable), stable while ready.
+            recorded = state["readiness"]
+            if not (isinstance(recorded, dict) and recorded.get("state") == "ready"):
+                state["epoch"] += 1
+            state["readiness"] = {"state": "ready", "epoch": state["epoch"],
+                                  "updated_at": time.time()}
             state["permits"][job_id] = {
                 "state": "in_flight", "kind": kind,
                 "profile_id": profile_id, "db_path": db_path,
-                "cancel_requested": False, "updated_at": time.time(),
+                "cancel_requested": False, "epoch": state["epoch"],
+                "updated_at": time.time(),
             }
             state["seq"] += 1
             try:
@@ -692,8 +773,20 @@ class HeavyCoordinator:
         foreground = raw.get("foreground")
         marker = raw.get("text_marker")
         seq = raw.get("seq")
+        epoch = raw.get("epoch")
+        readiness = raw.get("readiness")
         if not isinstance(permits, dict) or not isinstance(foreground, dict):
             raise CoordinatorError(REASON_STATE_ERROR, "permits/foreground must be objects")
+        # C3b-1: the authority epoch and the readiness observation must be
+        # present and well-formed — a state without them is not trustworthy.
+        if not isinstance(epoch, int) or isinstance(epoch, bool) or epoch < 0:
+            raise CoordinatorError(REASON_STATE_ERROR, "epoch must be a non-negative int")
+        if readiness is not None:
+            if (not isinstance(readiness, dict)
+                    or readiness.get("state") not in ("ready", "unavailable")
+                    or not isinstance(readiness.get("epoch"), int)
+                    or isinstance(readiness.get("epoch"), bool)):
+                raise CoordinatorError(REASON_STATE_ERROR, "bad readiness record")
         if marker is not None and not isinstance(marker, dict):
             raise CoordinatorError(REASON_STATE_ERROR, "text_marker must be an object or null")
         if not isinstance(seq, int) or isinstance(seq, bool):
@@ -707,7 +800,7 @@ class HeavyCoordinator:
             if not isinstance(fg, dict) or fg.get("phase") not in FOREGROUND_PHASES:
                 raise CoordinatorError(REASON_STATE_ERROR, f"bad foreground signal {op_id!r}")
         return {"version": STATE_VERSION, "permits": permits, "foreground": foreground,
-                "text_marker": marker, "seq": seq}
+                "text_marker": marker, "seq": seq, "epoch": epoch, "readiness": readiness}
 
     def _write_state(self, state: Dict[str, Any]) -> None:
         """Atomic durable write under the mutex (C3a-2: no implicit mkdir —
