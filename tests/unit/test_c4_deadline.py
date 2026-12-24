@@ -122,9 +122,9 @@ class TestDeadlineExpiryMidStages:
         clock = FakeClock()
         d = _started(200, clock)
         ran = []
-        stages = [("lock", BoundedStage(lambda dl: (ran.append("lock"), clock.advance_ms(150)))),
-                  ("sqlite_read", BoundedStage(lambda dl: (ran.append("read"), clock.advance_ms(100)))),
-                  ("render", BoundedStage(lambda dl: ran.append("render")))]
+        stages = [("lock", BoundedStage("lock", lambda dl: (ran.append("lock"), clock.advance_ms(150)), 8)),
+                  ("sqlite_read", BoundedStage("sqlite_read", lambda dl: (ran.append("read"), clock.advance_ms(100)), 8)),
+                  ("render", BoundedStage("render", lambda dl: ran.append("render"), 8))]
         res = run_bounded_stages(stages, d)
         assert res.ok is False
         assert res.reason == "deadline_exceeded:render"   # render NEVER attempted
@@ -138,7 +138,7 @@ class TestDeadlineExpiryMidStages:
         clock.advance_ms(60)
         ran = []
         res = run_bounded_stages(
-            [("lock", BoundedStage(lambda dl: ran.append("lock")))], d)
+            [("lock", BoundedStage("lock", lambda dl: ran.append("lock"), 8))], d)
         assert (res.ok, res.reason, res.stopped_at) == (False, "deadline_exceeded:lock", "lock")
         assert ran == []
 
@@ -146,12 +146,12 @@ class TestDeadlineExpiryMidStages:
         clock = FakeClock()
         d = _started(50, clock)
         res = run_bounded_stages(
-            [("lock", BoundedStage(lambda dl: clock.advance_ms(50)))], d)
+            [("lock", BoundedStage("lock", lambda dl: clock.advance_ms(50), 8))], d)
         assert res.ok is False and res.reason == "deadline_exceeded"
 
     def test_unstarted_deadline_refused(self):
         d = AttachDeadline(200, clock=FakeClock())
-        res = run_bounded_stages([("lock", BoundedStage(lambda dl: None))], d)
+        res = run_bounded_stages([("lock", BoundedStage("lock", lambda dl: None, 8))], d)
         assert (res.ok, res.reason) == (False, "deadline_not_started")
 
     def test_stage_error_is_typed_not_silent(self):
@@ -161,8 +161,8 @@ class TestDeadlineExpiryMidStages:
         def boom(dl):
             raise RuntimeError("sqlite exploded")
 
-        res = run_bounded_stages([("lock", BoundedStage(lambda dl: None)),
-                                  ("sqlite_read", BoundedStage(boom))], d)
+        res = run_bounded_stages([("lock", BoundedStage("lock", lambda dl: None, 8)),
+                                  ("sqlite_read", BoundedStage("sqlite_read", boom, 8))], d)
         assert res.ok is False
         assert res.reason == "stage_error:sqlite_read:RuntimeError"
         assert res.stopped_at == "sqlite_read"
@@ -172,9 +172,9 @@ class TestDeadlineExpiryMidStages:
         d = AttachDeadline(200, clock=clock)
         outcome = run_prefetch(
             PAIRS, hard_cap=10,
-            stages=[("lock", BoundedStage(lambda dl: clock.advance_ms(150))),
-                    ("sqlite_read", BoundedStage(lambda dl: clock.advance_ms(100))),
-                    ("render", BoundedStage(lambda dl: None))],
+            stages=[("lock", BoundedStage("lock", lambda dl: clock.advance_ms(150), 8)),
+                    ("sqlite_read", BoundedStage("sqlite_read", lambda dl: clock.advance_ms(100), 8)),
+                    ("render", BoundedStage("render", lambda dl: None, 8))],
             deadline=d,
             mandatory_size_tokens=2, assembled_size_tokens=2)
         assert outcome.kind is PrefetchOutcomeKind.MANDATORY_TAIL
@@ -188,9 +188,9 @@ class TestDeadlineExpiryMidStages:
         d = AttachDeadline(200, clock=clock)
         outcome = run_prefetch(
             PAIRS, hard_cap=10,
-            stages=[("lock", BoundedStage(lambda dl: clock.advance_ms(30))),
-                    ("sqlite_read", BoundedStage(lambda dl: clock.advance_ms(40))),
-                    ("render", BoundedStage(lambda dl: clock.advance_ms(50)))],
+            stages=[("lock", BoundedStage("lock", lambda dl: clock.advance_ms(30), 8)),
+                    ("sqlite_read", BoundedStage("sqlite_read", lambda dl: clock.advance_ms(40), 8)),
+                    ("render", BoundedStage("render", lambda dl: clock.advance_ms(50), 8))],
             deadline=d,
             mandatory_size_tokens=2, assembled_size_tokens=8)
         assert outcome.kind is PrefetchOutcomeKind.DISPATCH_ALLOWED
@@ -487,9 +487,9 @@ class TestNoLocalHttp:
 
         outcome = run_prefetch(
             PAIRS, hard_cap=10,
-            stages=[("lock", BoundedStage(lock_stage)),
-                    ("sqlite_read", BoundedStage(lambda dl: None)),
-                    ("render", BoundedStage(lambda dl: None))],
+            stages=[("lock", BoundedStage("lock", lock_stage, 8)),
+                    ("sqlite_read", BoundedStage("sqlite_read", lambda dl: None, 8)),
+                    ("render", BoundedStage("render", lambda dl: None, 8))],
             deadline=d,
             mandatory_size_tokens=2, assembled_size_tokens=4)
         assert outcome.kind is PrefetchOutcomeKind.DISPATCH_ALLOWED
@@ -510,7 +510,7 @@ class TestMandatoryOverCapTypedFail:
         outcome = run_prefetch(
             tuple({"role": "user", "content": f"u{i}"} for i in range(5)),
             hard_cap=3,
-            stages=[("lock", BoundedStage(lambda dl: ran.append("lock")))],
+            stages=[("lock", BoundedStage("lock", lambda dl: ran.append("lock"), 8))],
             deadline=_started(200),
             mandatory_size_tokens=5, assembled_size_tokens=5)
         assert outcome.kind is PrefetchOutcomeKind.TYPED_FAIL
@@ -569,16 +569,16 @@ class TestZeroCanonicalMutation:
             else:
                 clock.advance_ms(10)
 
-        stages = [("lock", BoundedStage(lock_stage)),
-                  ("sqlite_read", BoundedStage(lambda dl: clock.advance_ms(10))),
-                  ("render", BoundedStage(lambda dl: None))]
+        stages = [("lock", BoundedStage("lock", lock_stage, 8)),
+                  ("sqlite_read", BoundedStage("sqlite_read", lambda dl: clock.advance_ms(10), 8)),
+                  ("render", BoundedStage("render", lambda dl: None, 8))]
         if scenario == "gate_fail":
             cap = 1                                   # 2 mandatory pairs > cap 1
         elif scenario == "deadline_mid_stages":
             cap = 10
-            stages = [("lock", BoundedStage(lambda dl: clock.advance_ms(150))),
-                      ("sqlite_read", BoundedStage(lambda dl: clock.advance_ms(100))),
-                      ("render", BoundedStage(lambda dl: None))]
+            stages = [("lock", BoundedStage("lock", lambda dl: clock.advance_ms(150), 8)),
+                      ("sqlite_read", BoundedStage("sqlite_read", lambda dl: clock.advance_ms(100), 8)),
+                      ("render", BoundedStage("render", lambda dl: None, 8))]
         else:
             cap = 10
 
@@ -610,7 +610,7 @@ class TestZeroCanonicalMutation:
             if not res.acquired:
                 raise TimeoutError("lock_timeout")
 
-        outcome = run_prefetch(PAIRS, 10, stages=[("lock", BoundedStage(lock_stage))],
+        outcome = run_prefetch(PAIRS, 10, stages=[("lock", BoundedStage("lock", lock_stage, 8))],
                                deadline=d,
                                mandatory_size_tokens=2, assembled_size_tokens=4)
         assert outcome.kind is PrefetchOutcomeKind.MANDATORY_TAIL
@@ -635,7 +635,7 @@ class TestTokenCountHardCap:
         ran = []
         outcome = run_prefetch(
             self._oversize_mandatory(), hard_cap=10,
-            stages=[("lock", BoundedStage(lambda dl: ran.append("lock")))],
+            stages=[("lock", BoundedStage("lock", lambda dl: ran.append("lock"), 8))],
             deadline=_started(200),
             mandatory_size_tokens=2600, assembled_size_tokens=2600)
         assert outcome.kind is PrefetchOutcomeKind.TYPED_FAIL
@@ -680,7 +680,7 @@ class TestTokenCountHardCap:
         # mandatory alone fits the cap, but the ASSEMBLED request does not -> reject
         ran = []
         outcome = run_prefetch(PAIRS, hard_cap=10,
-                               stages=[("render", BoundedStage(lambda dl: ran.append("render")))],
+                               stages=[("render", BoundedStage("render", lambda dl: ran.append("render"), 8))],
                                deadline=_started(200),
                                mandatory_size_tokens=3, assembled_size_tokens=500)
         assert outcome.kind is PrefetchOutcomeKind.TYPED_FAIL
@@ -853,7 +853,7 @@ class TestStageContract:
     def test_deadline_aware_stage_receives_shared_deadline(self):
         seen = []
         d = _started(200)
-        res = run_bounded_stages([("lock", BoundedStage(lambda dl: seen.append(dl)))], d)
+        res = run_bounded_stages([("lock", BoundedStage("lock", lambda dl: seen.append(dl), 8))], d)
         assert res.ok is True and seen == [d]             # the shared deadline object
 
     def test_blocking_generic_stage_refused_never_called(self):
@@ -899,7 +899,7 @@ class TestIdempotentStartDispatchOutsideLatency:
         clock.advance_ms(50)
         outcome = run_prefetch(
             PAIRS, hard_cap=10,
-            stages=[("lock", BoundedStage(lambda dl: clock.advance_ms(10)))],
+            stages=[("lock", BoundedStage("lock", lambda dl: clock.advance_ms(10), 8))],
             deadline=d,
             mandatory_size_tokens=2, assembled_size_tokens=4)
         assert outcome.kind is PrefetchOutcomeKind.DISPATCH_ALLOWED
@@ -941,7 +941,7 @@ class TestTypedStageResultPropagates:
 
         outcome = run_prefetch(
             [{"role": "user", "content": "synthetic"}], 10,
-            [("lock", BoundedStage(lock))], d,
+            [("lock", BoundedStage("lock", lock, 8))], d,
             mandatory_size_tokens=2, assembled_size_tokens=3)
         assert outcome.kind is not PrefetchOutcomeKind.DISPATCH_ALLOWED
         assert outcome.kind is PrefetchOutcomeKind.MANDATORY_TAIL
@@ -959,8 +959,8 @@ class TestTypedStageResultPropagates:
             return ChunkedRenderResult(False, (), 0, "deadline_exceeded")
 
         res = run_bounded_stages(
-            [("render", BoundedStage(render)),
-             ("lock", BoundedStage(lambda dl: ran.append("lock")))], d)
+            [("render", BoundedStage("render", render, 8)),
+             ("lock", BoundedStage("lock", lambda dl: ran.append("lock"), 8))], d)
         assert res.ok is False and res.stopped_at == "render"
         assert res.reason == "stage_result:render:deadline_exceeded"
         assert ran == []                                       # later stage NOT attempted
@@ -968,18 +968,18 @@ class TestTypedStageResultPropagates:
     def test_failed_nested_stage_run_result_propagates(self):
         d = _started(200)
         res = run_bounded_stages(
-            [("render", BoundedStage(lambda dl: StageRunResult(
-                False, "stage_error:x:ValueError", "x", 1.0)))], d)
+            [("render", BoundedStage("render", lambda dl: StageRunResult(
+                False, "stage_error:x:ValueError", "x", 1.0), 8))], d)
         assert res.ok is False
         assert res.reason == "stage_result:render:stage_error:x:ValueError"
 
     def test_successful_typed_results_pass_through(self):
         d = _started(200)
         res = run_bounded_stages([
-            ("lock", BoundedStage(
-                lambda dl: LockAcquireResult(True, "acquired", 1.0, object()))),
-            ("render", BoundedStage(
-                lambda dl: ChunkedRenderResult(True, ("p",), 1, "completed"))),
+            ("lock", BoundedStage("lock",
+                lambda dl: LockAcquireResult(True, "acquired", 1.0, object()), 8)),
+            ("render", BoundedStage("render",
+                lambda dl: ChunkedRenderResult(True, ("p",), 1, "completed"), 8)),
         ], d)
         assert res.ok is True and res.reason == "completed"    # success results are not failures
 
@@ -1076,7 +1076,7 @@ class TestNoDispatchCallbackInPrimitive:
         clock = FakeClock()
         d = AttachDeadline(50, clock=clock)
         outcome = run_prefetch(PAIRS, 10,
-                               [("lock", BoundedStage(lambda dl: clock.advance_ms(50)))], d,
+                               [("lock", BoundedStage("lock", lambda dl: clock.advance_ms(50), 8))], d,
                                mandatory_size_tokens=2, assembled_size_tokens=3)
         assert outcome.kind is PrefetchOutcomeKind.MANDATORY_TAIL
         assert outcome.dispatch_allowed is False
@@ -1124,22 +1124,106 @@ class TestTypedBoundedStageOnly:
         d = _started(200, clock)
         seen = []
         r = run_bounded_stages(
-            [("lock", BoundedStage(lambda dl: seen.append(dl)))], d)
+            [("lock", BoundedStage("lock", lambda dl: seen.append(dl), 8))], d)
         assert r.ok is True and seen == [d]           # the explicit adapter runs
 
-    def test_typed_bounded_stage_with_late_work_reports_expiry_honestly(self):
-        # BoundedStage is a typed contract, NOT preemption: a fn that ignores its
-        # deadline contract still runs to completion, and the run-level check after
-        # it reports the actual expiry honestly (no false in-bound claim)
+    def test_generic_callback_beyond_deadline_rejected_not_wrapped(self):
+        # C4-R3b rework of the old "generic wrapped work beyond deadline" test
+        # (KEPT as a negative control, NOT deleted): the old shape -- an arbitrary
+        # generic callback wrapped merely as BoundedStage(fn) and run past the
+        # deadline -- is gone at the contract level. A generic callback with no
+        # concrete route + finite limit CANNOT be constructed as a BoundedStage
+        # (fail-closed ValueError), and as a raw callable it is refused by
+        # run_bounded_stages and NEVER called -- no late effect is possible.
         clock = FakeClock()
         d = _started(50, clock)
 
         def overrunning(dl):
             clock.advance_ms(120)
 
-        r = run_bounded_stages([("render", BoundedStage(overrunning))], d)
+        # generic callback: no concrete route -> non-constructible as a bounded stage
+        with pytest.raises(ValueError):
+            BoundedStage("unknown_route", overrunning, 8)
+        # raw generic callable at run level: refused fail-closed, NEVER called
+        r = run_bounded_stages([("render", overrunning)], d)
+        assert r.ok is False and r.reason == "unbounded_stage:render"
+        assert clock.t == 0                           # late effect: NEVER happened
+
+    def test_declared_bounded_adapter_overrun_reports_expiry_honestly(self):
+        # negative control (no-preemption stance kept): BoundedStage is a typed
+        # CONTRACT, NOT preemption -- a declared adapter that ignores its deadline
+        # contract still runs to completion, and the run-level check after it
+        # reports the actual expiry honestly (no false in-bound claim). The real
+        # bound of wired adapters is a C6/C7 acceptance criterion (BoundedStage
+        # docstring), NOT a claim of this module.
+        clock = FakeClock()
+        d = _started(50, clock)
+
+        def overrunning(dl):
+            clock.advance_ms(120)
+
+        r = run_bounded_stages(
+            [("render", BoundedStage("render", overrunning, 8))], d)
         assert r.ok is False and r.reason == "deadline_exceeded"
         assert r.elapsed_ms >= 50
+
+
+# --- C4-R3b (Astra №18 review-18): BoundedStage contract -- concrete route + finite limit only ---
+
+class TestBoundedStageContract:
+    """R3b: a generic callback "approved" only by type/signature is NOT bounded.
+    BoundedStage must declare a concrete local route from the CLOSED set and a finite
+    batch/chunk limit; anything else fails closed at construction (non-executable).
+    The real adapter boundary is C6/C7 wiring -- acceptance criteria are stated on
+    BoundedStage; no preemption / hard bound of arbitrary Python is claimed here."""
+
+    @pytest.mark.parametrize("route", ["", "sqlite", "Lock", "render2", "dispatch",
+                                       None, 1, ("lock",), {"lock": True}])
+    def test_unknown_route_refused_at_construction(self, route):
+        # fail-closed: an unknown route can NEVER become an executable bounded stage
+        with pytest.raises(ValueError):
+            BoundedStage(route, lambda dl: None, 8)
+
+    @pytest.mark.parametrize("limit", [0, -1, True, False, 1.5, float("nan"),
+                                       float("inf"), "8", None, ()])
+    def test_non_finite_or_non_positive_limit_refused(self, limit):
+        # the batch/chunk limit must be a STRICT finite positive int
+        with pytest.raises(ValueError):
+            BoundedStage("lock", lambda dl: None, limit)
+
+    def test_closed_route_set_is_the_module_reference_primitives(self):
+        # the closed set mirrors the module's concrete bounded primitives -- it is
+        # not extensible by an arbitrary caller declaring a new route name
+        assert mod.BOUNDED_STAGE_ROUTES == frozenset({"lock", "sqlite_read", "render"})
+
+    def test_concrete_route_with_finite_limit_runs_bounded_semantics(self):
+        clock = FakeClock()
+        d = _started(200, clock)
+        ran = []
+        r = run_bounded_stages(
+            [("lock", BoundedStage("lock", lambda dl: ran.append("lock"), 1)),
+             ("sqlite_read", BoundedStage("sqlite_read", lambda dl: clock.advance_ms(10), 64)),
+             ("render", BoundedStage("render", lambda dl: ran.append("render"), 8))], d)
+        assert r.ok is True and r.reason == "completed"
+        assert ran == ["lock", "render"]              # bounded adapter semantics kept
+
+    def test_route_not_matching_stage_name_is_non_executable(self):
+        # a declared route that does not match the stage name is not a known route
+        # for that slot: required -> refused fail-closed, NEVER called
+        spy = []
+        d = _started(200)
+        r = run_bounded_stages(
+            [("render", BoundedStage("lock", lambda dl: spy.append(1), 8))], d)
+        assert r.ok is False and r.reason == "unbounded_stage:render"
+        assert r.stopped_at == "render" and spy == []
+
+    def test_route_not_matching_stage_name_optional_skipped(self):
+        spy = []
+        d = _started(200)
+        r = run_bounded_stages(
+            [("render", BoundedStage("lock", lambda dl: spy.append(1), 8), True)], d)
+        assert r.ok is True and r.reason == "completed"
+        assert r.skipped == ("render",) and spy == []
 
 
 # --- FIX-2 R5' (Astra c4-final-review-P1pdf9): strict progress_cycles, post-read expiry,

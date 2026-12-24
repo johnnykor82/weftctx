@@ -16,15 +16,18 @@ Guarantees (REQ-05-25/33; AC-05-25b/c offline part, AC-05-55a/b):
 * **bounded lock acquire** (deadline-bounded probe loop -> typed cancel), **bounded
   busy_timeout** (never above the remaining deadline); **no local HTTP** -- this module
   performs no HTTP calls of its own and runs only injected local steps;
-* **stages are explicit typed bounded operations** (contract narrowed deliberately,
-  FIX-2 R4'): ONLY :class:`BoundedStage` adapters -- wrapping deadline-aware bounded
-  work that receives the shared absolute monotonic deadline
-  (:func:`run_bounded_sqlite_read`, :func:`run_chunked_render`,
-  :func:`acquire_lock_bounded` are the closed reference set) -- are executed; an
-  arbitrary callable is NEVER trusted merely by its signature (Python cannot preempt
-  an arbitrary blocking callback), so an unknown stage is skipped (optional) or
-  refused (required) rather than called -- no threads/queues/preemption is claimed
-  (real adapters are proven by the C6/C7 wiring; the live p95 bound is G3/LIVE-GATED);
+* **stages are explicit typed bounded adapters with finite limits** (contract narrowed
+  deliberately, FIX-2 R4' + C4-R3b): ONLY :class:`BoundedStage` adapters that declare a
+  CONCRETE LOCAL ROUTE from the closed set :data:`BOUNDED_STAGE_ROUTES` (reference
+  implementations: :func:`acquire_lock_bounded`, :func:`run_bounded_sqlite_read`,
+  :func:`run_chunked_render`) AND a finite batch/chunk limit are executed; an arbitrary
+  generic callback "approved" only by its type/signature is NON-EXECUTABLE -- it cannot
+  even be constructed as a bounded stage (fail-closed ValueError), and an unknown stage
+  at run level is skipped (optional) or refused (required) rather than called. No
+  preemption / hard bound of arbitrary Python is claimed (Python cannot preempt an
+  arbitrary blocking callback; no threads/queues/interruption are created). The real
+  provider-independent adapter boundary is C6/C7 wiring -- its integration acceptance
+  criteria are stated on :class:`BoundedStage`; the live p95 bound is G3/LIVE-GATED;
 * **deadline fallback = mandatory tail**: a typed result that always carries the mandatory
   content (the current user/tool pairs) through -- never a silent drop;
 * **mandatory > hard cap -> explicit typed fail BEFORE provider dispatch** in the prefetch
@@ -58,7 +61,8 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "DEFAULT_ATTACH_DEADLINE_MS", "coerce_deadline_ms", "AttachDeadline",
     "bounded_busy_timeout_ms", "LockAcquireResult", "acquire_lock_bounded",
-    "StageRunResult", "BoundedStage", "run_bounded_stages", "BoundedDeadlineExceeded",
+    "StageRunResult", "BOUNDED_STAGE_ROUTES", "BoundedStage", "run_bounded_stages",
+    "BoundedDeadlineExceeded",
     "run_bounded_sqlite_read", "ChunkedRenderResult", "run_chunked_render",
     "PrefetchGateResult", "prefetch_gate", "post_assembly_gate",
     "PrefetchOutcomeKind", "PrefetchOutcome", "FALLBACK_MANDATORY_TAIL", "run_prefetch",
@@ -259,23 +263,62 @@ class StageRunResult:
     skipped: Tuple[str, ...] = ()
 
 
+# C4-R3b: the CLOSED set of concrete local bounded routes -- the only routes a
+# :class:`BoundedStage` may declare. Reference implementations are this module's bounded
+# primitives (``lock`` -> :func:`acquire_lock_bounded`, ``sqlite_read`` ->
+# :func:`run_bounded_sqlite_read`, ``render`` -> :func:`run_chunked_render`). An
+# arbitrary generic callback that declares no concrete route + finite limit is
+# non-executable (it cannot be constructed as a bounded stage).
+BOUNDED_STAGE_ROUTES = frozenset({"lock", "sqlite_read", "render"})
+
+
 @dataclass(frozen=True)
 class BoundedStage:
-    """FIX-2 R4': explicit typed bounded stage adapter -- the ONLY stages
-    :func:`run_bounded_stages` executes. ``fn`` receives the shared absolute monotonic
-    deadline (``fn(deadline)``) and must perform only bounded work with cooperative
-    deadline checks (the module's concrete bounded primitives --
-    :func:`acquire_lock_bounded`, :func:`run_bounded_sqlite_read`,
-    :func:`run_chunked_render` -- are the closed reference set; C6/C7 wiring proves the
-    real adapters).
+    """FIX-2 R4' + C4-R3b: explicit typed bounded stage adapter -- the ONLY stages
+    :func:`run_bounded_stages` executes, and the ONLY way a local operation becomes
+    runnable under the attach deadline.
 
-    A deadline-shaped SIGNATURE is NOT evidence of bounded/cancel-safe work: Python
-    cannot preempt an arbitrary blocking callback, so an arbitrary callable is NEVER
-    trusted merely by its shape -- only this explicit typed wrapper makes a stage
-    runnable (unknown stages: optional -> skipped, required -> refused). Wrapping is a
-    typed contract, NOT a preemption claim: no threads/queues/interruption are created
-    here; the actual bound is the adapter's own cooperative checks."""
+    CONTRACT (narrowed by C4-R3b): the adapter must declare
+
+    * ``route`` -- a CONCRETE LOCAL ROUTE from the closed set :data:`BOUNDED_STAGE_ROUTES`
+      (``lock`` / ``sqlite_read`` / ``render``);
+    * ``fn`` -- the concrete local adapter ``fn(deadline)``: bounded work with
+      cooperative deadline checks against the shared absolute monotonic deadline;
+    * ``max_items`` -- a FINITE batch/chunk limit: a STRICT positive int (bool,
+      non-int, 0 and negative are refused).
+
+    Construction FAILS CLOSED (:exc:`ValueError``) on an unknown route or a non-finite /
+    non-positive limit: an arbitrary generic callback "approved" only by its
+    type/signature CANNOT be wrapped as a bounded stage. A deadline-shaped SIGNATURE is
+    NOT evidence of bounded/cancel-safe work -- Python cannot preempt an arbitrary
+    blocking callback -- so no preemption / hard bound of arbitrary Python is claimed and
+    no threads/queues/interruption are created here.
+
+    The route + finite limit is a typed CONTRACT, not a proof of the bound: the
+    provider-independent adapter boundary (serialized token count on an immutable final
+    payload, atomic ACL/forget revision/CAS, no late dispatch) is deferred to the C6/C7
+    wiring. C6/C7 INTEGRATION ACCEPTANCE CRITERIA -- what must be proven there before a
+    real adapter is wired (NOT claimed by this module):
+
+    1. every wired stage's ``fn`` IS (or delegates to) this module's concrete bounded
+       primitive for its declared route, with cooperative deadline checks;
+    2. the adapter HONORS its declared finite ``max_items`` limit (the batch/chunk count
+       can never exceed it);
+    3. the downstream nonblocking enqueue never starts once ``dispatch_allowed`` is
+       False or the deadline has expired.
+
+    Until then, stages with unknown routes (or a route that does not match the stage
+    name) remain explicitly NON-EXECUTABLE: optional -> skipped, required -> refused."""
+    route: str
     fn: Callable[..., Any]
+    max_items: int
+
+    def __post_init__(self):
+        if not isinstance(self.route, str) or self.route not in BOUNDED_STAGE_ROUTES:
+            raise ValueError("unknown_bounded_stage_route")
+        if (isinstance(self.max_items, bool) or not isinstance(self.max_items, int)
+                or self.max_items < 1):
+            raise ValueError("invalid_bounded_stage_limit")
 
 
 def run_bounded_stages(stages: Sequence[Tuple[str, Any]],
@@ -283,14 +326,17 @@ def run_bounded_stages(stages: Sequence[Tuple[str, Any]],
     """Run the named local stages (e.g. ``lock``, ``sqlite_read``, ``render``) in order,
     each under the monotonic hard deadline.
 
-    CONTRACT (FIX-2 R4', narrowed further): ONLY explicit typed bounded stages --
-    :class:`BoundedStage` adapters wrapping deadline-aware bounded operations
-    (``fn(deadline)`` with cooperative deadline checks) -- are executed. The signature
-    of an arbitrary callable is NOT evidence of bounded/cancel-safe work: an unknown
-    stage is never called -- optional stages (3-tuples ``(name, fn, True)``) are
-    SKIPPED (listed in ``skipped``), required stages fail closed with
-    ``unbounded_stage:<name>``. No new threads/queues/preemption: the bound is the
-    adapter's own cooperative checks (C6/C7 wiring proves the real adapters).
+    CONTRACT (FIX-2 R4', narrowed further by C4-R3b): ONLY explicit typed bounded
+    stages -- :class:`BoundedStage` adapters declaring a CONCRETE LOCAL ROUTE from
+    :data:`BOUNDED_STAGE_ROUTES` (matching the stage name) and a finite batch/chunk
+    limit -- are executed. The signature of an arbitrary callable is NOT evidence of
+    bounded/cancel-safe work, and a route that does not match the stage name is not a
+    known route for that slot: an unknown stage is never called -- optional stages
+    (3-tuples ``(name, fn, True)``) are SKIPPED (listed in ``skipped``), required
+    stages fail closed with ``unbounded_stage:<name>``. No new threads/queues/preemption
+    and no hard bound of arbitrary Python: the bound is the adapter's own cooperative
+    checks (C6/C7 wiring proves the real adapters -- acceptance criteria on
+    :class:`BoundedStage`).
 
     The deadline is checked BEFORE every stage: an expiry between steps stops the run
     with a typed ``deadline_exceeded:<stage>`` and the remaining stages are NOT
@@ -309,8 +355,9 @@ def run_bounded_stages(stages: Sequence[Tuple[str, Any]],
         if deadline.expired():
             return StageRunResult(False, f"deadline_exceeded:{name}", name,
                                   deadline.elapsed_ms(), tuple(skipped))
-        if not isinstance(raw, BoundedStage):
-            # FIX-2 R4': signature is NOT evidence -- unknown stages are never called
+        if not isinstance(raw, BoundedStage) or raw.route != name:
+            # FIX-2 R4' / C4-R3b: signature and a mismatched route declaration are NOT
+            # evidence -- unknown stages are never called
             if optional:
                 skipped.append(name)      # unknown -> skip, do NOT call
                 continue
