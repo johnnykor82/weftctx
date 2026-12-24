@@ -24,8 +24,11 @@ registered root. Inside the namespace:
     so the admission decision (foreground queued+active, quarantine sweep,
     cap) is ATOMIC across processes (REQ-05-23);
   * ``state.json``  — the durable state (permits, foreground signals, the
-    single latest-only text marker), written atomically (tmp + os.replace,
-    fsync) under the mutex;
+    single latest-only text marker), written atomically (tmp + os.replace +
+    fsync of file AND parent directory) under the mutex. Its FIRST write is
+    the explicit registered first-init inside ``registered_scope`` (C3a-3):
+    a namespace whose state.json later goes missing is LOST durable state —
+    every operation denies/quarantines, never a silent default-empty;
   * ``permit-<job>.lock`` — the flock slot file of one admitted heavy job,
     held until the job ends.
 
@@ -213,6 +216,8 @@ def registered_scope(state_dir: str, authority: ScopeAuthority) -> CoordinatorSc
     outside registered roots). Raises ``CoordinatorError`` (reason
     ``disabled``) on anything missing, unverified or uncreatable — fail-closed.
     """
+    if fcntl is None:  # pragma: no cover - non-POSIX: no inter-process locks
+        raise CoordinatorError(REASON_DISABLED, "fcntl unavailable; cannot register scope")
     canonical = _canonical_no_symlink(state_dir)
     if canonical is None:
         raise CoordinatorError(
@@ -221,11 +226,75 @@ def registered_scope(state_dir: str, authority: ScopeAuthority) -> CoordinatorSc
         raise CoordinatorError(
             REASON_DISABLED, f"scope not accepted by the registered authority: {canonical!r}")
     try:
-        os.makedirs(canonical, mode=0o700, exist_ok=True)
+        os.mkdir(canonical, mode=0o700)
+        created = True
+    except FileExistsError:
+        created = False
     except OSError as exc:
         raise CoordinatorError(
             REASON_DISABLED, f"namespace not creatable inside registered root: {exc}") from exc
+    state_path = os.path.join(canonical, STATE_FILE)
+    try:
+        # The first-init vs lost-state decision is serialised under the SAME
+        # namespace mutex as every runtime write, so concurrent registrants
+        # never mistake a concurrent initializer for a lost state.
+        with _namespace_mutex(canonical):
+            if os.path.islink(state_path) or not os.path.isfile(state_path):
+                if not created:
+                    # C3a-3: an existing namespace WITHOUT its state file is
+                    # LOST durable state, NOT a fresh init — re-registering
+                    # must never erase the evidence of live/quarantined
+                    # permits (no silent default-empty).
+                    raise CoordinatorError(
+                        REASON_STATE_ERROR,
+                        "lost durable state: namespace exists without state.json; "
+                        "re-initialization is refused (registered init != lost state)")
+                # Explicit registered FIRST-INIT: only the mkdir creator of
+                # this namespace writes the durable initial state, under this
+                # authorization (C3a-3).
+                _atomic_write_state(canonical, _default_state())
+    except CoordinatorError:
+        raise
+    except OSError as exc:
+        raise CoordinatorError(
+            REASON_DISABLED, f"namespace not usable inside registered root: {exc}") from exc
     return CoordinatorScope(canonical, authority)
+
+
+@contextlib.contextmanager
+def _namespace_mutex(state_dir: str) -> Iterator[None]:
+    """Bounded flock mutex over ``<state_dir>/state.lock`` — the ONE mutex
+    mechanism shared by ``registered_scope`` (first-init/lost-state decision)
+    and ``HeavyCoordinator`` runtime writes, so registration serialises with
+    every state read-modify-write. Bounded wait, never hangs (ADR-C-04).
+    """
+    handle = open(os.path.join(state_dir, MUTEX_FILE), "a", encoding="utf-8")
+    try:
+        os.chmod(os.path.join(state_dir, MUTEX_FILE), 0o600)
+    except OSError:
+        pass  # best effort; the lock works regardless
+    deadline = time.monotonic() + MUTEX_TIMEOUT_SECONDS
+    while True:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                handle.close()
+                raise CoordinatorError(
+                    REASON_LOCK_ERROR, f"namespace mutex busy for {MUTEX_TIMEOUT_SECONDS}s")
+            time.sleep(MUTEX_PAUSE_SECONDS + random.random() * MUTEX_JITTER_SECONDS)
+        except OSError as exc:
+            handle.close()
+            raise CoordinatorError(REASON_LOCK_ERROR, f"mutex flock failed: {exc}") from exc
+    try:
+        yield
+    finally:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        handle.close()
 
 
 class CoordinatorError(Exception):
@@ -267,6 +336,34 @@ class AdmissionDecision:
 def _default_state() -> Dict[str, Any]:
     return {"version": STATE_VERSION, "permits": {}, "foreground": {},
             "text_marker": None, "seq": 0}
+
+
+def _atomic_write_state(state_dir: str, state: Dict[str, Any]) -> None:
+    """Atomic durable write: tmp + fsync(file) + os.replace + fsync(parent dir).
+
+    C3a-3: the parent-directory fsync makes the rename itself durable — a
+    power loss can never leave the namespace pointing at a pre-rename (or
+    missing) state file. Used by the runtime writer AND by the explicit
+    registered first-init in ``registered_scope``.
+    """
+    path = os.path.join(state_dir, STATE_FILE)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, ensure_ascii=False, sort_keys=True)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+        dir_fd = os.open(state_dir, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError as exc:
+        raise CoordinatorError(REASON_STATE_ERROR, f"state write failed: {exc}") from exc
+    except (TypeError, ValueError) as exc:
+        raise CoordinatorError(REASON_STATE_ERROR, f"state not serialisable: {exc}") from exc
 
 
 class HeavyCoordinator:
@@ -574,8 +671,16 @@ class HeavyCoordinator:
 
     def _read_state(self) -> Dict[str, Any]:
         path = os.path.join(self.state_dir, STATE_FILE)
+        # C3a-3: safe state validation — a symlinked state file is refused.
+        if os.path.islink(path):
+            raise CoordinatorError(REASON_STATE_ERROR, "state.json must not be a symlink")
         if not os.path.exists(path):
-            return _default_state()
+            # C3a-3: LOST durable state — NOT a fresh namespace (the explicit
+            # registered first-init writes state.json in registered_scope).
+            # Never silently default-empty: a deleted/renamed state file while
+            # a permit is live must DENY, not grant a second heavy job.
+            raise CoordinatorError(
+                REASON_STATE_ERROR, "durable state lost: state.json missing")
         try:
             with open(path, encoding="utf-8") as fh:
                 raw = json.load(fh)
@@ -605,21 +710,10 @@ class HeavyCoordinator:
                 "text_marker": marker, "seq": seq}
 
     def _write_state(self, state: Dict[str, Any]) -> None:
-        """Atomic durable write under the mutex: tmp + fsync + os.replace."""
-        try:
-            # C3a-2: no implicit mkdir — the directory exists from registration.
-            path = os.path.join(self.state_dir, STATE_FILE)
-            tmp = f"{path}.tmp.{os.getpid()}"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(state, fh, ensure_ascii=False, sort_keys=True)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.chmod(tmp, 0o600)
-            os.replace(tmp, path)
-        except OSError as exc:
-            raise CoordinatorError(REASON_STATE_ERROR, f"state write failed: {exc}") from exc
-        except (TypeError, ValueError) as exc:
-            raise CoordinatorError(REASON_STATE_ERROR, f"state not serialisable: {exc}") from exc
+        """Atomic durable write under the mutex (C3a-2: no implicit mkdir —
+        the directory exists from registration; C3a-3: incl. parent-dir fsync).
+        """
+        _atomic_write_state(self.state_dir, state)
 
     def _lock_permit(self, job_id: str):
         """Open the job's permit file and lock it exclusively (None on failure).

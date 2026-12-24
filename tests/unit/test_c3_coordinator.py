@@ -620,3 +620,84 @@ def test_bad_requests_deny_without_raising(coord):
         coord.complete(job.job_id, "completed", EVIDENCE)   # not a HeavyOutcome
     assert coord.snapshot()["permits"][job.job_id]["state"] == "in_flight"
     coord.complete(job.job_id, HeavyOutcome.COMPLETED, EVIDENCE)
+
+
+# --------- C3a-3 (FIX-1 Regression 5): durable state — registered first-init
+# --------- is NOT the same as LOST state; missing state/permit evidence ->
+# --------- DENY / quarantine, never a silent default-empty.
+
+
+def test_lost_state_with_live_holder_never_grants_a_second(tmp_path):
+    scope = _scope(tmp_path)
+    first = HeavyCoordinator(scope)
+    d1 = first.admit("text", profile_id="prof-1")
+    assert d1.allowed                               # holder LIVE (fd holds permit)
+    # The reproduced regression: rename/delete state.json while a permit lives.
+    os.rename(os.path.join(scope.state_dir, "state.json"),
+              os.path.join(scope.state_dir, "stolen.json"))
+    second = HeavyCoordinator(scope)
+    d2 = second.admit("text", profile_id="prof-2")
+    assert not d2.allowed and d2.reason == REASON_STATE_ERROR   # never a silent allow
+    # Re-registration must not erase the loss (registered init != lost state):
+    with pytest.raises(CoordinatorError) as excinfo:
+        registered_scope(scope.state_dir, MockRootAuthority([str(tmp_path)]))
+    assert excinfo.value.reason == REASON_STATE_ERROR
+    assert not os.path.exists(os.path.join(scope.state_dir, "state.json"))
+
+
+def test_lost_state_without_any_holder_still_denies(tmp_path):
+    scope = _scope(tmp_path)
+    os.remove(os.path.join(scope.state_dir, "state.json"))
+    c = HeavyCoordinator(scope)
+    denied = c.admit("text", profile_id="prof-1")
+    assert not denied.allowed and denied.reason == REASON_STATE_ERROR
+    with pytest.raises(CoordinatorError):
+        c.snapshot()
+    with pytest.raises(CoordinatorError):
+        c.signal_foreground("op-1", "active")
+
+
+def test_missing_permit_evidence_quarantines_and_denies(tmp_path):
+    scope = _scope(tmp_path)
+    c = HeavyCoordinator(scope)
+    d1 = c.admit("text", profile_id="prof-1")
+    assert d1.allowed
+    # Permit evidence (the lock file) is gone while the record claims
+    # in_flight: unknown holder -> quarantined, new heavy denied.
+    os.remove(os.path.join(scope.state_dir, f"permit-{d1.job_id}.lock"))
+    d2 = c.admit("text", profile_id="prof-2")
+    assert not d2.allowed and d2.reason == REASON_QUARANTINED
+    assert c.snapshot()["permits"][d1.job_id]["state"] == "quarantined"
+
+
+def test_state_json_symlink_is_refused(tmp_path):
+    scope = _scope(tmp_path)
+    state_path = os.path.join(scope.state_dir, "state.json")
+    os.remove(state_path)
+    outside = tmp_path / "outside-state.json"
+    outside.write_text('{"version": 1, "permits": {}, "foreground": {}, '
+                       '"text_marker": null, "seq": 0}', encoding="utf-8")
+    os.symlink(outside, state_path)
+    c = HeavyCoordinator(scope)
+    denied = c.admit("text", profile_id="prof-1")
+    assert not denied.allowed and denied.reason == REASON_STATE_ERROR
+    with pytest.raises(CoordinatorError):
+        c.snapshot()
+    # The symlink target was NOT followed/written through.
+    assert outside.read_text(encoding="utf-8").startswith('{"version"')
+
+
+def test_first_init_only_via_explicit_registered_authorization(tmp_path):
+    # A bare path string never initializes anything (disabled, nothing made):
+    ghost = HeavyCoordinator(str(tmp_path / "never"))
+    assert not ghost.admit("text", profile_id="prof-1").allowed
+    assert not os.path.exists(tmp_path / "never")
+    # registered_scope first-init writes the durable initial state:
+    scope = registered_scope(str(tmp_path / "fresh"), MockRootAuthority([str(tmp_path)]))
+    assert os.path.isfile(os.path.join(scope.state_dir, "state.json"))
+    snap = HeavyCoordinator(scope).snapshot()
+    assert snap["version"] == CM.STATE_VERSION and snap["permits"] == {}
+    # Re-registration over a healthy namespace is idempotent (same scope):
+    again = registered_scope(str(tmp_path / "fresh"), MockRootAuthority([str(tmp_path)]))
+    assert again.state_dir == scope.state_dir
+    assert HeavyCoordinator(scope).snapshot()["permits"] == {}
