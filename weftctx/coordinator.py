@@ -55,6 +55,21 @@ denied until ``complete()`` delivers an AUTHORITATIVE remote outcome with
 non-empty evidence. Elapsed time is recorded for observability only — there
 is no TTL branch anywhere: unknown timeout/crash never releases a permit.
 
+Verified provider completion (C3b-2, FIX-1 Regression 4): a non-empty
+evidence STRING is not authoritative — ANY other instance used to call
+``complete(job, COMPLETED, 'not verified provider end')`` and free the
+second permit while the original holder was still alive. Now ``complete``
+builds a typed ``ProviderProof`` BOUND to the permit's job_id + generation
+and requires the injected trusted ``CompletionVerifier`` to accept it; a
+missing/untyped verifier or a rejected proof DENIES (no release). Release
+happens ONLY on (a) actual local worker completion (this process holds the
+permit fd — the owner token) or (b) recovery with the holder PROVEN gone
+(flock free) AND the verified remote end; fd close + state write + unlink
+are atomic under the SAME mutex, a stale generation proof never removes a
+newer permit, and no TTL/PID guess or global kill exists anywhere.
+Production heavy stays DISABLED until the actual provider proof wiring
+(C7/C10); tests inject a fake verifier.
+
 Admission priority (REQ-05-23): foreground/manual operations register an
 actual per-operation signal (``signal_foreground`` queued/active,
 ``clear_foreground``); while ANY such operation is queued or active, heavy
@@ -105,6 +120,7 @@ __all__ = [
     "CoordinatorError", "coordinator_home",
     "ScopeAuthority", "CoordinatorScope", "registered_scope",
     "HostReadiness", "ReadinessAuthority",
+    "ProviderProof", "CompletionVerifier",
     "REASON_OK", "REASON_BUSY", "REASON_FOREGROUND", "REASON_QUARANTINED",
     "REASON_LOCK_ERROR", "REASON_STATE_ERROR", "REASON_DISABLED", "REASON_BAD_REQUEST",
     "REASON_UNAVAILABLE",
@@ -357,6 +373,50 @@ class HeavyOutcome(enum.Enum):
     FAILED = "failed"
 
 
+class ProviderProof:
+    """Typed provider-task evidence BOUND to one admitted job (C3b-2).
+
+    The proof carries the permit's ``job_id`` and ``generation`` (the permit
+    record is regenerated on every re-admission of the same job_id), the
+    claimed outcome and the evidence string. A proof is only as authoritative
+    as the injected ``CompletionVerifier`` that accepts it — the object alone
+    proves nothing.
+    """
+
+    __slots__ = ("job_id", "generation", "outcome", "evidence")
+
+    def __init__(self, job_id: str, generation: int,
+                 outcome: HeavyOutcome, evidence: str):
+        if not isinstance(job_id, str) or not _JOB_ID_RE.match(job_id):
+            raise ValueError(f"proof job_id invalid: {job_id!r}")
+        if type(generation) is not int or generation < 1:
+            raise ValueError(f"proof generation must be a positive int, got {generation!r}")
+        if not isinstance(outcome, HeavyOutcome):
+            raise ValueError(f"proof outcome must be a HeavyOutcome, got {outcome!r}")
+        if not isinstance(evidence, str) or not evidence.strip():
+            raise ValueError("proof evidence must be a non-empty string")
+        self.job_id = job_id
+        self.generation = generation
+        self.outcome = outcome
+        self.evidence = evidence
+
+
+class CompletionVerifier:
+    """Typed host-injected verifier of provider-task evidence (C3b-2).
+
+    ``verify(proof)`` answers whether the proof reflects an ACTUAL provider
+    task end. Only a literal ``True`` release a permit; False, any other
+    value or an exception DENIES (fail-closed). The trust boundary is the
+    same-machine host that injects the verifier (same pattern as
+    ``ScopeAuthority``/``ReadinessAuthority``); tests inject a fake verifier.
+    Production heavy stays DISABLED until the real provider-proof wiring
+    (C7/C10) — no verifier means ``complete`` never releases.
+    """
+
+    def verify(self, proof: ProviderProof) -> bool:
+        raise NotImplementedError
+
+
 class AdmissionDecision:
     """The typed result of one admission decision (allowed or a deny reason)."""
 
@@ -375,7 +435,8 @@ class AdmissionDecision:
 
 def _default_state() -> Dict[str, Any]:
     return {"version": STATE_VERSION, "permits": {}, "foreground": {},
-            "text_marker": None, "seq": 0, "epoch": 0, "readiness": None}
+            "text_marker": None, "seq": 0, "epoch": 0, "readiness": None,
+            "generations": {}}
 
 
 def _atomic_write_state(state_dir: str, state: Dict[str, Any]) -> None:
@@ -431,10 +492,16 @@ class HeavyCoordinator:
     "no signal" is never read as idle/ready. With an authority present, only
     an explicit ``HostReadiness.READY`` admits; lost/unknown/unavailable
     signals deny ``unavailable`` fail-closed.
+
+    ``verifier`` (C3b-2) must be a typed injected ``CompletionVerifier``;
+    ANY other value (None included) means ``complete`` DENIES every release:
+    a non-empty evidence string alone is NOT authoritative, and production
+    heavy stays disabled until the actual provider proof (C7/C10).
     """
 
     def __init__(self, scope: Optional[CoordinatorScope] = None, cap: int = 1,
-                 readiness: Optional[ReadinessAuthority] = None):
+                 readiness: Optional[ReadinessAuthority] = None,
+                 verifier: Optional[CompletionVerifier] = None):
         if isinstance(scope, CoordinatorScope):
             self.state_dir = scope.state_dir
         else:
@@ -442,6 +509,10 @@ class HeavyCoordinator:
         self.scope = scope if isinstance(scope, CoordinatorScope) else None
         # C3b-1: typed injected readiness authority; anything else -> none.
         self.readiness = readiness if isinstance(readiness, ReadinessAuthority) else None
+        # C3b-2: typed injected provider-proof verifier; anything else -> none
+        # (complete() then DENIES every release — production heavy stays
+        # disabled until the actual provider proof wiring, C7/C10).
+        self.verifier = verifier if isinstance(verifier, CompletionVerifier) else None
         # C3a-1: strict typed cap — exactly int 0 or 1, bool excluded.
         # Everything else -> 0 (DISABLED, fail-closed deny of all heavy).
         if type(cap) is int and cap in (0, 1):
@@ -553,11 +624,16 @@ class HeavyCoordinator:
                 state["epoch"] += 1
             state["readiness"] = {"state": "ready", "epoch": state["epoch"],
                                   "updated_at": time.time()}
+            # C3b-2: per-job generation — a re-admission of the same job_id
+            # (after a release) bumps it, so a stale generation proof can
+            # never be confused with the CURRENT permit.
+            generation = state["generations"].get(job_id, 0) + 1
+            state["generations"][job_id] = generation
             state["permits"][job_id] = {
                 "state": "in_flight", "kind": kind,
                 "profile_id": profile_id, "db_path": db_path,
                 "cancel_requested": False, "epoch": state["epoch"],
-                "updated_at": time.time(),
+                "generation": generation, "updated_at": time.time(),
             }
             state["seq"] += 1
             try:
@@ -571,15 +647,26 @@ class HeavyCoordinator:
 
     # ---------------------------------------------------------------- complete
 
-    def complete(self, job_id: str, outcome: HeavyOutcome, evidence: str) -> bool:
-        """Release a permit ONLY on an authoritative remote outcome.
+    def complete(self, job_id: str, outcome: HeavyOutcome, evidence: str, *,
+                 generation: Optional[int] = None) -> bool:
+        """Release a permit ONLY on a VERIFIED authoritative completion (C3b-2).
 
-        ``outcome`` must be COMPLETED or FAILED (both prove the remote task
-        ended) and ``evidence`` a non-empty authoritative string (e.g. the
-        provider task id + status). Empty/missing evidence raises
-        ``ValueError`` and leaves the state untouched (fail-closed): a
-        timeout, a crash or a plain ``worker exit`` is NOT completion.
-        Returns False for an unknown/already-released job.
+        ``outcome`` must be COMPLETED or FAILED and ``evidence`` a non-empty
+        string; empty/missing evidence raises ``ValueError`` and leaves the
+        state untouched (fail-closed). The string alone is NOT authoritative:
+        a typed ``ProviderProof`` bound to the permit's job_id + generation
+        must be accepted by the injected ``CompletionVerifier`` (literal
+        ``True``). ``generation`` (optional) pins the proof to one specific
+        admission — a stale generation NEVER removes a newer permit.
+
+        Release happens ONLY on (a) actual local worker completion — this
+        process holds the permit fd (the owner token) — or (b) recovery with
+        the holder PROVEN gone (flock free) AND the verified remote end. A
+        verified remote end with a still-running holder does NOT release:
+        the permit stays busy. fd close + state write + unlink are atomic
+        under the SAME mutex. No verifier -> DENY (production heavy stays
+        disabled until the real provider proof). Returns False on any deny,
+        unknown/already-released job, or stale generation.
         """
         if not isinstance(outcome, HeavyOutcome):
             raise ValueError(f"outcome must be a HeavyOutcome, got {outcome!r}")
@@ -590,15 +677,38 @@ class HeavyCoordinator:
             rec = state["permits"].get(job_id)
             if rec is None or rec["state"] not in PERMIT_STATES:
                 return False
+            gen = rec.get("generation")
+            if type(gen) is not int or gen < 1:
+                return False              # unbound record -> fail-closed deny
+            if generation is not None and generation != gen:
+                return False              # stale proof: a newer permit lives
+            if self.verifier is None:
+                return False              # C3b-2: no verifier -> deny, no release
+            proof = ProviderProof(job_id, gen, outcome, evidence)
+            try:
+                verified = self.verifier.verify(proof)
+            except Exception as exc:      # verifier error -> fail-closed deny
+                _warn_once("complete-verify", exc)
+                verified = False
+            if verified is not True:
+                return False              # unverified provider end: no release
+            holder_alive = self._holder_alive(job_id)
+            with self._fds_guard:
+                owned_here = job_id in self._permits
+            if holder_alive and not owned_here:
+                # The remote end may be verified, but the actual worker is
+                # still running elsewhere: NEVER unlink / free the slot.
+                return False
+            # Release: fd + state atomically under the SAME mutex.
             del state["permits"][job_id]
             state["seq"] += 1
             self._write_state(state)
-        self._close_permit(job_id, None)
-        try:
-            os.remove(self._permit_path(job_id))
-        except OSError:
-            pass  # already gone / unlinked by a cross-process complete
-        return True
+            self._close_permit(job_id, None)
+            try:
+                os.remove(self._permit_path(job_id))
+            except OSError:
+                pass  # already gone / unlinked by a cross-process complete
+            return True
 
     # ------------------------------------------------------------ cooperative cancel
 
@@ -775,8 +885,16 @@ class HeavyCoordinator:
         seq = raw.get("seq")
         epoch = raw.get("epoch")
         readiness = raw.get("readiness")
+        generations = raw.get("generations")
         if not isinstance(permits, dict) or not isinstance(foreground, dict):
             raise CoordinatorError(REASON_STATE_ERROR, "permits/foreground must be objects")
+        # C3b-2: per-job generations bind completion proofs to one admission.
+        if not isinstance(generations, dict):
+            raise CoordinatorError(REASON_STATE_ERROR, "generations must be an object")
+        for gen_job, gen in generations.items():
+            if type(gen) is not int or gen < 1:
+                raise CoordinatorError(
+                    REASON_STATE_ERROR, f"bad generation for {gen_job!r}")
         # C3b-1: the authority epoch and the readiness observation must be
         # present and well-formed — a state without them is not trustworthy.
         if not isinstance(epoch, int) or isinstance(epoch, bool) or epoch < 0:
@@ -796,11 +914,14 @@ class HeavyCoordinator:
                 raise CoordinatorError(REASON_STATE_ERROR, f"bad permit record {job_id!r}")
             if rec.get("kind") not in KINDS:
                 raise CoordinatorError(REASON_STATE_ERROR, f"bad permit kind {job_id!r}")
+            if type(rec.get("generation")) is not int or rec.get("generation") < 1:
+                raise CoordinatorError(REASON_STATE_ERROR, f"bad generation {job_id!r}")
         for op_id, fg in foreground.items():
             if not isinstance(fg, dict) or fg.get("phase") not in FOREGROUND_PHASES:
                 raise CoordinatorError(REASON_STATE_ERROR, f"bad foreground signal {op_id!r}")
         return {"version": STATE_VERSION, "permits": permits, "foreground": foreground,
-                "text_marker": marker, "seq": seq, "epoch": epoch, "readiness": readiness}
+                "text_marker": marker, "seq": seq, "epoch": epoch, "readiness": readiness,
+                "generations": generations}
 
     def _write_state(self, state: Dict[str, Any]) -> None:
         """Atomic durable write under the mutex (C3a-2: no implicit mkdir —
