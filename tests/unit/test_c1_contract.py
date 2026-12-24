@@ -251,21 +251,35 @@ def test_shadow_never_canonical():
 
 # --- B3: ACL/forget revisions fail closed ----------------------------------------------
 
-@pytest.mark.parametrize("over", [
-    {"acl_revision": 2},                       # reverted (older than source 3)
-    {"acl_revision": REVISION_UNKNOWN},        # unknown/error
-    {"forget_revision": 1},                    # reverted (older than source 2)
-    {"forget_revision": REVISION_UNKNOWN},
+@pytest.mark.parametrize("over,reason", [
+    ({"acl_revision": 2}, "acl_forget_revision_changed_fail_closed"),        # revert
+    ({"acl_revision": 4}, "acl_forget_revision_changed_fail_closed"),        # advance
+    ({"forget_revision": 1}, "acl_forget_revision_changed_fail_closed"),
+    ({"forget_revision": 3}, "acl_forget_revision_changed_fail_closed"),
+    ({"acl_revision": REVISION_UNKNOWN}, "acl_forget_revision_invalid_fail_closed"),
+    ({"forget_revision": REVISION_UNKNOWN}, "acl_forget_revision_invalid_fail_closed"),
+    ({"acl_revision": None}, "acl_forget_revision_invalid_fail_closed"),      # None / type err
+    ({"forget_revision": "3"}, "acl_forget_revision_invalid_fail_closed"),
 ])
-def test_acl_forget_fail_closed(over):
+def test_acl_forget_fail_closed(over, reason):
+    # B(i): STRICT EQUALITY until C7 -- any change (advance OR revert) or invalid revision
+    # (unknown / None / non-int) on the live side fails closed; no prevalidated FULL.
     res = _attach(_packet(), _live_ctx(**over))
-    assert res.status is AttachStatus.NONE and res.reason == "acl_forget_fail_closed"
+    assert res.status is AttachStatus.NONE and res.reason == reason
 
 
-def test_acl_forget_advance_is_allowed():
-    # revisions legitimately advance between N and N+1 (C7 does ref-level revalidation)
-    res = _attach(_packet(), _live_ctx(acl_revision=4, forget_revision=3))
+def test_acl_forget_strict_equality_pass():
+    # source == live revisions -> the gate passes (FULL); C7 adds ref-level rights revalidation
+    res = _attach(_packet(), _live_ctx(acl_revision=3, forget_revision=2))
     assert res.status is AttachStatus.FULL
+
+
+def test_source_revision_invalid_fail_closed():
+    # an INVALID revision on the SOURCE (packet) side fails closed even if live is valid
+    src = _src_ctx(acl_revision=REVISION_UNKNOWN)
+    pkt = _packet(src=src)
+    res = _attach(pkt, _live_ctx(acl_revision=3))
+    assert res.status is AttachStatus.NONE and res.reason == "acl_forget_revision_invalid_fail_closed"
 
 
 # --- refs-only + hint hash (B4) ---------------------------------------------------------
@@ -323,6 +337,34 @@ def test_materialize_uses_validated_subset_not_all_refs():
     assert res.attached_refs == ("ev0", "ev2")
     ov = materialize_override(pkt, [], res)
     assert [r["event_id"] for r in ov["refs"]] == ["ev0", "ev2"]   # subset, not all 3
+
+
+# --- B(i): materialize rejects forged / cross-packet / unbound results ------------------
+
+def test_materialize_rejects_forged_result():
+    # a hand-crafted FULL result WITHOUT the packet's source fingerprint is rejected
+    pkt = _packet()
+    forged = AttachResult(AttachStatus.FULL, "ok", attached_refs=("ev0",),
+                          generation="g", bound_uid="uid-N1")   # no source_fingerprint
+    assert materialize_override(pkt, [], forged) is None
+
+
+def test_materialize_rejects_cross_packet_result():
+    # a result stamped for a DIFFERENT packet (different refs -> different fingerprint)
+    pkt_a = _packet()
+    pkt_b = _packet(events=[{"event_id": "evX", "message_key": "mkX"}])
+    res_b = _attach(pkt_b, _live_ctx())
+    assert materialize_override(pkt_a, [], res_b) is None        # cross-packet -> rejected
+    assert materialize_override(pkt_b, [], res_b) is not None    # its own packet -> works
+
+
+def test_materialize_rejects_missing_binding():
+    # FULL result with the correct fingerprint but no bound_uid/generation is rejected
+    pkt = _packet()
+    fp = _attach(pkt, _live_ctx()).source_fingerprint            # genuine fingerprint
+    bad = AttachResult(AttachStatus.FULL, "ok", attached_refs=("ev0",),
+                       source_fingerprint=fp)                    # no generation/bound_uid
+    assert materialize_override(pkt, [], bad) is None
 
 
 def test_all_refs_missing_tail_only():

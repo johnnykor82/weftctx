@@ -6,11 +6,14 @@ C2, so later steps are not built on a wrong contract:
 
   B1  successor claim -- a packet is prepared against the PREVIOUS committed admission
       (source snapshot: UID N + monotonic admission ordinal), NEVER a guessed future UID.
-      At the admission of N+1 the ready packet is claimed atomically by its *immediate
-      successor* (same profile/session/scope, exact source watermark, known predecessor),
-      which binds the actual new UID + generation/CAS. Retries of the same UID revalidate
-      (idempotent); N+2 / ordinal gap is stale (never late); a cancelled/failed intervening
-      turn consumes the opportunity (predecessor mismatch).
+      At the admission of N+1 the ready packet is claimed by its *immediate successor*
+      (same profile/session/scope, exact source watermark, known predecessor), which binds
+      the actual new UID + CAS generation. Retries of the same UID revalidate (idempotent);
+      N+2 / ordinal gap is stale (never late); a cancelled/failed intervening turn consumes
+      the opportunity (predecessor_mismatch). This pure claim is a NON-ATOMIC candidate
+      decision -- durable atomic admission (freeze the opportunity at the INITIAL N+1
+      admission, generation/state CAS, process-restart safety, no duplicate prepare) is
+      C2/C7, not this module.
   B2  deadline measures the *try_attach operation* duration (monotonic op_start/op_now,
       checked per stage), NOT the packet age. A packet prepared minutes earlier still
       attaches within the bound; an expired *operation* degrades to tail-only even if the
@@ -229,6 +232,10 @@ class AttachResult:
     attached_refs: Tuple[str, ...] = ()
     generation: Optional[str] = None     # bound CAS generation on a successful claim
     bound_uid: Optional[str] = None      # the actual successor UID bound at claim
+    source_fingerprint: Optional[str] = None  # packet identity (source+refs). try_attach
+                                              # stamps it on EVERY result; materialize_override
+                                              # requires a match -> rejects forged / cross-packet
+                                              # results (B(i)).
     override: Optional[Dict[str, Any]] = None
 
 
@@ -287,6 +294,30 @@ def next_generation_id(session_id: str, turn_id: str, cycle_id: int) -> str:
     return hashlib.sha256(f"{session_id}|{turn_id}|{cycle_id}".encode("utf-8")).hexdigest()[:24]
 
 
+# --- B(i) safety helpers ---------------------------------------------------------------
+
+def _revision_valid(rev: Any) -> bool:
+    """A trustworthy ACL/forget revision: a non-bool int >= 0. REVISION_UNKNOWN (-1),
+    None, str, and bool are NOT valid. Used for the strict-equality fail-closed gate
+    until C7 provides atomic ref-level rights revalidation."""
+    return isinstance(rev, int) and not isinstance(rev, bool) and rev >= 0
+
+
+def _packet_fingerprint(packet: "PreparedPacket") -> str:
+    """Identity fingerprint of a prepared packet (source snapshot + ref set). try_attach
+    stamps it on every result; materialize_override requires a match, so a forged result
+    (missing fingerprint) or a cross-packet result (a different packet) is rejected (B(i))."""
+    src = packet.source
+    refs_digest = hashlib.sha256(
+        "|".join(r.event_id for r in packet.refs).encode("utf-8")).hexdigest()[:12]
+    payload = "|".join([
+        src.profile_id, src.host_scope, src.session_id, src.source_uid,
+        str(src.source_ordinal), str(src.cycle_id), src.anchor_key,
+        ",".join(src.prefix_keys), src.model, src.route, refs_digest,
+    ])
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:20]
+
+
 # --- candidate refs (refs-only; heavy retrieval is C6) ---------------------------------
 
 def build_candidate_refs(events: Sequence[Dict[str, Any]], hint: str,
@@ -324,13 +355,18 @@ def _prefix_consistent(src: SourceSnapshot, live: "TurnContext") -> bool:
 
 
 def claim_packet(packet: PreparedPacket, live: "TurnContext") -> ClaimResult:
-    """Atomically claim ``packet`` for the newly admitted ``live`` turn (B1).
+    """Claim ``packet`` for the newly admitted ``live`` turn (B1) -- a NON-ATOMIC candidate
+    decision, NOT the actual CAS.
 
     The packet is keyed on the predecessor (committed N); the actual successor UID (N+1) is
     bound here from the live admission -- never guessed. Fails closed (no late attach) on:
     ordinal gap / N+2 (``not_immediate_successor``), intervening cancelled/failed turn
     (``predecessor_mismatch``), cross profile/session/scope, source-mode change, invalid
-    watermark/prefix (rebuild), or changed anchor/cycle/model/route."""
+    watermark/prefix (rebuild), or changed anchor/cycle/model/route.
+
+    B(i): durable atomic admission -- freeze the opportunity at the INITIAL N+1 admission,
+    generation/state CAS, process-restart safety, no duplicate prepare -- is C2/C7. Until
+    then this pure claim must not by itself license a late attach to an admitted turn."""
     src = packet.source
     # immediate successor: ordinal exactly +1 (a gap means an intervening turn consumed it)
     if live.admission_ordinal != src.source_ordinal + 1:
@@ -379,63 +415,78 @@ def try_attach(packet: PreparedPacket, live: "TurnContext", config: PolicyConfig
     if op_now is None:
         op_now = time.monotonic()
     src = packet.source
+    fp = _packet_fingerprint(packet)
 
-    # 1. successor claim (B1)
+    def _r(status: AttachStatus, reason: str, generation: Optional[str] = None,
+           bound_uid: Optional[str] = None, attached: Tuple[str, ...] = ()) -> AttachResult:
+        return AttachResult(status, reason, attached_refs=attached, generation=generation,
+                            bound_uid=bound_uid, source_fingerprint=fp)
+
+    # 1. successor claim (B1) -- NON-ATOMIC candidate decision; durable CAS is C2/C7
     claim = claim_packet(packet, live)
     if not claim.ok:
-        return AttachResult(AttachStatus.NONE, claim.reason)
+        return _r(AttachStatus.NONE, claim.reason)
 
     # 2. policy on the LIVE source_mode (B3)
     policy = resolve_policy(live.source_mode, config)
     if not policy.optional_allowed:
-        return AttachResult(AttachStatus.NONE, policy.reason,
-                            generation=claim.bound_generation, bound_uid=claim.bound_uid)
+        return _r(AttachStatus.NONE, policy.reason, claim.bound_generation, claim.bound_uid)
     if policy.mode is AssemblyMode.SHADOW:
         # shadow runs a bounded non-canonical experiment -- it must NOT materialize canonical
-        return AttachResult(AttachStatus.NONE, "shadow_noncanonical_no_attach",
-                            generation=claim.bound_generation, bound_uid=claim.bound_uid)
+        return _r(AttachStatus.NONE, "shadow_noncanonical_no_attach",
+                  claim.bound_generation, claim.bound_uid)
 
     # 3. deadline = OPERATION duration (B2), budget clamped (B5: no forged expansion)
     effective_budget = min(float(budget_ms), float(MAX_ATTACH_BUDGET_MS))
     if effective_budget <= 0 or (op_now - op_start) * 1000.0 > effective_budget:
-        return AttachResult(AttachStatus.TAIL_ONLY, "deadline_exceeded_tail_only",
-                            generation=claim.bound_generation, bound_uid=claim.bound_uid)
+        return _r(AttachStatus.TAIL_ONLY, "deadline_exceeded_tail_only",
+                  claim.bound_generation, claim.bound_uid)
 
     # 4. readiness: do not wait for unready heavy (early N+1 not ready -> never late)
     if not packet.heavy_done:
-        return AttachResult(AttachStatus.TAIL_ONLY, "prepare_not_ready_tail_only",
-                            generation=claim.bound_generation, bound_uid=claim.bound_uid)
+        return _r(AttachStatus.TAIL_ONLY, "prepare_not_ready_tail_only",
+                  claim.bound_generation, claim.bound_uid)
 
-    # 5. ACL/forget revisions authoritative (B3): fail closed on revert / unknown / error
-    if (live.acl_revision < src.acl_revision or live.acl_revision == REVISION_UNKNOWN
-            or live.forget_revision < src.forget_revision
-            or live.forget_revision == REVISION_UNKNOWN):
-        return AttachResult(AttachStatus.NONE, "acl_forget_fail_closed",
-                            generation=claim.bound_generation, bound_uid=claim.bound_uid)
+    # 5. ACL/forget revisions: STRICT EQUALITY until C7 atomic ref revalidation (B(i)).
+    #    Invalid (unknown / None / non-int) on EITHER side, or ANY change (advance OR
+    #    revert), fails closed -- no prevalidated FULL / canonical before C7's batched
+    #    ref-level rights revalidation. C7 may relax to advance-only-after-atomic-proof.
+    if not (_revision_valid(src.acl_revision) and _revision_valid(live.acl_revision)
+            and _revision_valid(src.forget_revision) and _revision_valid(live.forget_revision)):
+        return _r(AttachStatus.NONE, "acl_forget_revision_invalid_fail_closed")
+    if src.acl_revision != live.acl_revision or src.forget_revision != live.forget_revision:
+        return _r(AttachStatus.NONE, "acl_forget_revision_changed_fail_closed")
 
     # 6. refs: PARTIAL on some missing, NONE on none valid, TAIL_ONLY on all missing
     if not packet.refs:
-        return AttachResult(AttachStatus.NONE, "no_refs",
-                            generation=claim.bound_generation, bound_uid=claim.bound_uid)
+        return _r(AttachStatus.NONE, "no_refs", claim.bound_generation, claim.bound_uid)
     valid = [r for r in packet.refs if not r.missing and r.event_id]
     if not valid:
-        return AttachResult(AttachStatus.TAIL_ONLY, "all_refs_missing_tail_only",
-                            generation=claim.bound_generation, bound_uid=claim.bound_uid)
+        return _r(AttachStatus.TAIL_ONLY, "all_refs_missing_tail_only",
+                  claim.bound_generation, claim.bound_uid)
     status = AttachStatus.FULL if len(valid) == len(packet.refs) else AttachStatus.PARTIAL
-    return AttachResult(status, "ok", attached_refs=tuple(r.event_id for r in valid),
-                        generation=claim.bound_generation, bound_uid=claim.bound_uid)
+    return _r(status, "ok", claim.bound_generation, claim.bound_uid,
+              attached=tuple(r.event_id for r in valid))
 
 
 def materialize_override(packet: PreparedPacket, live_tail: Sequence[Dict[str, Any]],
                          result: AttachResult) -> Optional[Dict[str, Any]]:
     """Build the canonical override dict ONLY for a passing attach (FULL/PARTIAL), using the
     VALIDATED ``attached_refs`` subset (B4) -- never all packet refs. C7 persists it as the
-    actual confirmed materialization after ref-level rights. Returns None for NONE/TAIL_ONLY
-    or an empty subset, so a failed/forged/mismatched pure result never yields a fake
-    canonical override (REQ-05-55a)."""
+    actual confirmed materialization after ref-level rights.
+
+    B(i) validation: the result must be a genuine product of THIS packet's claim -- a
+    non-empty bound UID + generation, and a ``source_fingerprint`` matching this packet.
+    A forged result (missing fingerprint) or a cross-packet result (fingerprint of a
+    different packet) is rejected (None). NONE/TAIL_ONLY or an empty subset also return
+    None, so a failed attach never yields a fake canonical override (REQ-05-55a)."""
     if result.status not in (AttachStatus.FULL, AttachStatus.PARTIAL):
         return None
     if not result.attached_refs:
+        return None
+    if not result.bound_uid or not result.generation:
+        return None
+    if result.source_fingerprint != _packet_fingerprint(packet):
         return None
     attached = set(result.attached_refs)
     chosen = [r for r in packet.refs if r.event_id in attached and not r.missing]
