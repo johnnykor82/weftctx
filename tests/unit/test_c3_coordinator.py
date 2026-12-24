@@ -34,6 +34,18 @@ live permit, release only on actual worker completion or a proven-gone
 holder with a verifier-accepted remote end, and a stale generation proof
 never removes a newer permit (MockCompletionVerifier is the injected fake;
 production heavy stays disabled until the real provider proof, C7/C10).
+
+C3c-1 (FIX-1 Regression 6): the voice path NEVER waits — not even on mutex
+contention (the reproduced regression: voice admit blocked ~2s in the bounded
+mutex retry loop). Voice admission is ONE non-blocking attempt: a contended
+mutex is an instant typed skip (busy), 0 pending; the text path stays bounded.
+The text marker remains ONE latest-only bounded record; no raw prompt stored.
+
+C3c-2: races / atomicity / lost-signal fail-closed across the whole C3 chain
+— concurrent voice+text admission respects cap=1, mutex contention never
+blocks voice, duplicate/stale admits never grant a second permit, queued+
+active foreground atomicity, lost signals deny fail-closed (C3a+C3b
+invariants hold on BOTH the voice and text paths).
 """
 import os
 import signal
@@ -949,3 +961,66 @@ def test_recovery_needs_proven_gone_holder_and_verified_end(tmp_path):
         if child.poll() is None:
             child.kill()
             child.wait(timeout=10)
+
+
+# --------- C3c-1 (FIX-1 Regression 6): the voice path NEVER waits — not even
+# --------- on mutex contention (the reproduced regression: voice admit blocked
+# --------- ~2s in the bounded mutex retry loop). Voice = ONE non-blocking
+# --------- attempt -> instant typed skip, 0 pending. Text stays bounded.
+
+def test_voice_admit_under_mutex_contention_returns_immediately(coord):
+    # The mutex is held by "another operation" of this process (flock
+    # conflicts between fds of the same process too). Voice admission must
+    # NOT enter the bounded retry loop: it skips instantly (busy), waits
+    # nothing, queues nothing — even with the DEFAULT 2s mutex bound in play.
+    os.makedirs(coord.state_dir, mode=0o700, exist_ok=True)
+    handle = open(os.path.join(coord.state_dir, "state.lock"), "a", encoding="utf-8")
+    CM.fcntl.flock(handle.fileno(), CM.fcntl.LOCK_EX)
+    try:
+        started = time.monotonic()
+        voice = coord.admit("voice", profile_id="prof-2")
+        elapsed = time.monotonic() - started
+    finally:
+        CM.fcntl.flock(handle.fileno(), CM.fcntl.LOCK_UN)
+        handle.close()
+    assert not voice.allowed and voice.reason == REASON_BUSY
+    assert elapsed < 0.5                          # skipped instantly, never waited
+    assert coord.snapshot()["permits"] == {}      # voice pending = 0, nothing queued
+
+
+def test_text_admit_stays_bounded_while_voice_skips(coord, monkeypatch):
+    # Same contention, BOTH kinds: text keeps the BOUNDED retry (waits up to
+    # the bound, then denies lock_error), voice skips at once.
+    monkeypatch.setattr(CM, "MUTEX_TIMEOUT_SECONDS", 0.2)
+    os.makedirs(coord.state_dir, mode=0o700, exist_ok=True)
+    handle = open(os.path.join(coord.state_dir, "state.lock"), "a", encoding="utf-8")
+    CM.fcntl.flock(handle.fileno(), CM.fcntl.LOCK_EX)
+    try:
+        started = time.monotonic()
+        voice = coord.admit("voice", profile_id="prof-2")
+        voice_elapsed = time.monotonic() - started
+        started = time.monotonic()
+        text = coord.admit("text", profile_id="prof-1")
+        text_elapsed = time.monotonic() - started
+    finally:
+        CM.fcntl.flock(handle.fileno(), CM.fcntl.LOCK_UN)
+        handle.close()
+    assert not voice.allowed and voice.reason == REASON_BUSY
+    assert voice_elapsed < 0.5                    # voice: instant skip
+    assert not text.allowed and text.reason == REASON_LOCK_ERROR
+    assert 0.1 <= text_elapsed < 5                # text: bounded wait, then deny
+
+
+def test_text_marker_stays_one_latest_only_bounded_record(coord):
+    # C3c-1: the marker is ONE latest-only record — repeated prepares
+    # overwrite it (never a queue), its shape is bounded ({payload,
+    # updated_at}), and the module stores no prompt text of its own.
+    coord.set_text_marker({"generation": "g1", "refs": []})
+    coord.set_text_marker({"generation": "g2", "refs": ["a"]})
+    coord.set_text_marker({"generation": "g3", "refs": ["a", "b"]})
+    snap = coord.snapshot()
+    marker = snap["text_marker"]
+    assert set(marker) == {"payload", "updated_at"}     # bounded record shape
+    assert marker["payload"] == {"generation": "g3", "refs": ["a", "b"]}
+    assert coord.take_text_marker() == {"generation": "g3", "refs": ["a", "b"]}
+    assert coord.snapshot()["text_marker"] is None      # taken = cleared, no queue

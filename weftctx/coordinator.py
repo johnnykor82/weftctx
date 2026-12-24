@@ -85,6 +85,16 @@ latest-only marker (``set_text_marker`` overwrites; there is no job queue and
 it never grows); voice has 0 pending — a busy coordinator simply denies
 (skip), nothing is queued or retried.
 
+C3c-1 (FIX-1 Regression 6): the voice path NEVER waits — not even on mutex
+contention (the reproduced regression: voice admit blocked ~2s in the bounded
+mutex retry loop). ``admit("voice")`` is ONE non-blocking attempt: a contended
+mutex is an immediate typed skip (``busy``), any other lock/state error a
+typed deny — never a wait on the latency path. The text background path keeps
+the BOUNDED mutex retry (``MUTEX_TIMEOUT_SECONDS``, deny ``lock_error`` past
+the bound). The text marker stays ONE latest-only bounded record
+(``{payload, updated_at}``, overwritten — never a queue); the module stores
+no prompt text of its own.
+
 Boundary with later C tasks: config keys (``context_prepare.cap``,
 ``heavy_speculative``) are C5; the real wiring of prepare/attach and the
 host-side foreground/per-op signals are C6/C7/C10. Without an authoritative
@@ -150,7 +160,8 @@ MUTEX_JITTER_SECONDS = 0.010
 
 # Typed deny reasons (admit never raises).
 REASON_OK = "ok"
-REASON_BUSY = "busy"                      # cap reached by live in-flight jobs
+REASON_BUSY = "busy"                      # cap reached, or voice skip (C3c-1:
+                                          # contended mutex -> instant skip)
 REASON_FOREGROUND = "foreground"          # a foreground/manual op is queued|active
 REASON_QUARANTINED = "quarantined"        # an unknown-end job holds a permit
 REASON_LOCK_ERROR = "lock_error"          # flock/filesystem error (fail-closed)
@@ -170,6 +181,22 @@ def _warn_once(operation: str, error: BaseException) -> None:
     _warned.add(signature)
     logger.warning("WeftCtx heavy coordinator %s failed; heavy speculative is "
                    "DENIED (fail-closed): %s", operation, error)
+
+
+def _mutex_try_once(handle) -> bool:
+    """ONE non-blocking mutex acquisition attempt (C3c-1).
+
+    True on success, False when the mutex is contended — the voice path uses
+    this to skip instantly (no wait, not even the bounded retry). A flock
+    error is fail-closed (``CoordinatorError(lock_error)``), never a wait.
+    """
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        return False
+    except OSError as exc:
+        raise CoordinatorError(REASON_LOCK_ERROR, f"mutex flock failed: {exc}") from exc
 
 
 def coordinator_home() -> str:
@@ -538,6 +565,10 @@ class HeavyCoordinator:
         reached, missing/lost readiness authority) is a typed DENY. On ALLOW
         the permit flock is already held; the job must end through
         ``complete`` with an authoritative outcome.
+
+        C3c-1: ``admit("voice")`` NEVER waits — the mutex acquisition is ONE
+        non-blocking attempt (a contended mutex is an immediate ``busy``
+        skip); the text path keeps the bounded mutex retry.
         """
         if fcntl is None:  # pragma: no cover - non-POSIX
             return self._deny(REASON_DISABLED, "fcntl", job_id or "", kind)
@@ -556,7 +587,8 @@ class HeavyCoordinator:
             return self._deny(REASON_BAD_REQUEST, "job_id",
                               job_id if isinstance(job_id, str) else "", kind)
         try:
-            decision = self._admit_locked(kind, profile_id, db_path, job_id)
+            decision = self._admit_locked(kind, profile_id, db_path, job_id,
+                                          voice_skip=(kind == "voice"))
         except CoordinatorError as exc:
             _warn_once("admit", exc)
             return self._deny(exc.reason, "state", job_id, kind)
@@ -566,8 +598,9 @@ class HeavyCoordinator:
         return decision
 
     def _admit_locked(self, kind: str, profile_id: Optional[str],
-                      db_path: Optional[str], job_id: str) -> AdmissionDecision:
-        with self._mutex():
+                      db_path: Optional[str], job_id: str,
+                      *, voice_skip: bool = False) -> AdmissionDecision:
+        with self._mutex(voice_skip=voice_skip):
             state = self._read_state()
             # 0) C3b-1: authoritative readiness poll — ONLY an explicit READY
             #    signal proceeds. Missing authority was denied in admit();
@@ -816,10 +849,16 @@ class HeavyCoordinator:
         return os.path.join(self.state_dir, f"{PERMIT_PREFIX}{job_id}.lock")
 
     @contextlib.contextmanager
-    def _mutex(self) -> Iterator[None]:
-        """The state mutex: a bounded non-blocking flock retry loop. The mutex
-        is held only for short file I/O, so the admission decision is atomic
-        across processes (flock conflicts between fds of the same process too).
+    def _mutex(self, *, voice_skip: bool = False) -> Iterator[None]:
+        """The state mutex. Default: a bounded non-blocking flock retry loop —
+        the mutex is held only for short file I/O, so the admission decision is
+        atomic across processes (flock conflicts between fds of the same
+        process too).
+
+        ``voice_skip=True`` (C3c-1): ONE non-blocking attempt — a contended
+        mutex raises ``CoordinatorError(busy)`` IMMEDIATELY, so the voice
+        caller converts it into an instant skip; the voice path never waits,
+        not even for the bounded retry.
         """
         if self.state_dir is None:   # C3a-2: no registered scope -> fail-closed
             raise CoordinatorError(REASON_DISABLED, "no registered coordinator scope")
@@ -827,6 +866,11 @@ class HeavyCoordinator:
             handle = self._open_mutex_file()
         except OSError as exc:
             raise CoordinatorError(REASON_LOCK_ERROR, f"mutex file failed: {exc}") from exc
+        if voice_skip:
+            if not _mutex_try_once(handle):
+                handle.close()
+                raise CoordinatorError(
+                    REASON_BUSY, "voice skip: namespace mutex contended (no wait)")
         deadline = time.monotonic() + MUTEX_TIMEOUT_SECONDS
         while True:
             try:
