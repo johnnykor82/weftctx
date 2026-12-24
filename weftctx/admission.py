@@ -23,10 +23,13 @@ cannot see, by freezing the attach OPPORTUNITY at the *initial* admission of eac
     gate freezes the opportunity AND the exact packet (fingerprint + the attach decision).
     Absent / not-ready / stale-source => frozen (bound=None): a packet arriving later is late
     -> tail-only, never attached. Ready packet => the attach result + packet fingerprint are
-    BOUND: a retry with the SAME packet returns the SAME controlled result (idempotent); a
-    DIFFERENT packet (replacement) or an absent packet is rejected (``packet_replaced_or_stale``
-    / ``packet_absent_but_bound``); an initial FAIL also consumes the opportunity (the bound
-    failed result is returned, never a new attachment after the first admission). The packet's
+    BOUND: an initial FAIL is always reused as-is on a retry (never a new attachment); a
+    retry of a successful (FULL/PARTIAL) bind REVALIDATES the live authority (bounded
+    metadata-level: rights, model/route/anchor/prefix/policy, terminal outcome, exact packet
+    fingerprint, timeout -- the C7 store transaction is a separate scope) and drops
+    fail-closed on ANY change; only an unchanged authority returns the SAME controlled result
+    (idempotent). A DIFFERENT packet (replacement) or an absent packet is rejected
+    (``packet_replaced_or_stale`` / ``packet_absent_but_bound``). The packet's
     source must equal the gate's ACTUAL committed head -- a trusted packet flag alone is not
     enough (``source_not_committed_head``). ``packet=None`` (absent) is supported; no fake
     empty packet is required, and a completed turn is never attached late.
@@ -47,12 +50,14 @@ This module does NOT run retrieval (C6) and does NOT persist to the store (C7).
 from __future__ import annotations
 
 import enum
+import hashlib
+import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .prepare_attach import (
-    AttachResult, AttachStatus, PolicyConfig, PreparedPacket, SourceMode, TurnContext,
-    _packet_fingerprint, try_attach,
+    AttachResult, AttachStatus, MAX_ATTACH_BUDGET_MS, PolicyConfig, PreparedPacket,
+    SourceMode, TurnContext, _packet_fingerprint, _revision_valid, resolve_policy, try_attach,
 )
 
 
@@ -77,25 +82,105 @@ _DEFAULT_MAX_RECORDS = 512
 
 
 @dataclass(frozen=True)
+class RetryAuthority:
+    """Snapshot of the LIVE authority at the initial FULL/PARTIAL bind (C2 retry revalidation).
+
+    Bounded metadata-level revalidation material: on a retry of a successful bound the live
+    context is re-checked against THIS snapshot (rights, model/route/anchor/cycle/prefix,
+    resolved policy). The actual C7 refs/CAS store-transaction is a separate scope -- this is
+    NOT that transaction. Serializable (primitives only) for restart safety. NOT a credential:
+    a fingerprint match never licenses rights -- the rights (ACL/forget) re-check is a separate
+    step against this snapshot."""
+    acl_revision: int
+    forget_revision: int
+    model: str
+    route: str
+    anchor_key: str
+    cycle_id: int
+    prefix_keys: Tuple[str, ...]
+    policy_reason: str             # resolved-policy reason at the initial bind
+
+    @classmethod
+    def from_context(cls, live: TurnContext, policy_reason: str) -> "RetryAuthority":
+        return cls(acl_revision=live.acl_revision, forget_revision=live.forget_revision,
+                   model=live.model, route=live.route, anchor_key=live.anchor_key,
+                   cycle_id=live.cycle_id, prefix_keys=live.prefix_keys,
+                   policy_reason=policy_reason)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"acl_revision": self.acl_revision, "forget_revision": self.forget_revision,
+                "model": self.model, "route": self.route, "anchor_key": self.anchor_key,
+                "cycle_id": self.cycle_id, "prefix_keys": list(self.prefix_keys),
+                "policy_reason": self.policy_reason}
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "RetryAuthority":
+        for k in ("acl_revision", "forget_revision", "model", "route", "anchor_key",
+                  "cycle_id", "prefix_keys", "policy_reason"):
+            if k not in d:
+                raise ValueError(f"corrupt authority snapshot: missing {k}")
+        if not (_revision_valid(d["acl_revision"]) and _revision_valid(d["forget_revision"])):
+            raise ValueError("corrupt authority snapshot: invalid ACL/forget revision")
+        prefix = d["prefix_keys"]
+        if not isinstance(prefix, list) or not all(isinstance(p, str) for p in prefix):
+            raise ValueError("corrupt authority snapshot: bad prefix_keys")
+        return cls(acl_revision=int(d["acl_revision"]), forget_revision=int(d["forget_revision"]),
+                   model=str(d["model"]), route=str(d["route"]), anchor_key=str(d["anchor_key"]),
+                   cycle_id=int(d["cycle_id"]), prefix_keys=tuple(prefix),
+                   policy_reason=str(d["policy_reason"]))
+
+
+def _exact_packet_fingerprint(packet: PreparedPacket) -> str:
+    """EXACT identity of a prepared packet for the C2 retry revalidation: the full canonical
+    source identity INCLUDING the ACL/forget revisions + the full per-ref canonical identity
+    (event_id + message_key + missing + meta) -- NOT only the event IDs as in
+    ``_packet_fingerprint``. CORRELATION, NOT CREDENTIAL: a match here never licenses rights;
+    the rights (ACL/forget) revalidation is a separate step against the bound RetryAuthority."""
+    src = packet.source
+    refs_repr = repr([(r.event_id, r.message_key, bool(r.missing), r.meta) for r in packet.refs])
+    payload = "|".join([
+        src.profile_id, src.host_scope, src.session_id, src.source_uid,
+        str(src.source_ordinal), str(src.cycle_id), src.anchor_key,
+        ",".join(src.prefix_keys), src.model, src.route,
+        str(src.acl_revision), str(src.forget_revision), refs_repr,
+    ])
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:20]
+
+
+@dataclass(frozen=True)
 class BoundAttach:
     """Immutable binding of the initial attach decision for an admitted ordinal (Astra edge 3).
 
-    Frozen at the initial admission. A retry presenting the SAME packet fingerprint returns this
-    exact result (controlled same result); a DIFFERENT packet is rejected as a replacement. The
-    canonical ``override`` is NOT carried here -- materialization is C7's confirmed step; this is
-    a decision-only binding. Serializable (primitives only) for restart safety."""
+    Frozen at the initial admission. A retry presenting the SAME packet is revalidated against
+    the live authority (below) before the saved decision is returned again; a DIFFERENT packet
+    is rejected as a replacement. The canonical ``override`` is NOT carried here --
+    materialization is C7's confirmed step; this is a decision-only binding. Serializable
+    (primitives only) for restart safety.
+
+    Retry revalidation (C2 follow-up): ``exact_fingerprint`` is the exact packet identity
+    (source identity/revision + full ref identity); ``authority`` is the live-authority
+    snapshot at the initial bind, present ONLY for a successful (FULL/PARTIAL) bound -- an
+    initial NONE/TAIL_ONLY fail is ALWAYS reused as-is on a retry (never a new opportunity,
+    never an upgrade). A FULL/PARTIAL retry drops (fail-closed, never an attachable FULL) on
+    ANY change: rights (ACL/forget revision), model/route/anchor/cycle/prefix, resolved
+    policy, an intervenient terminal outcome, a timeout, or a fingerprint difference."""
     status: str                    # AttachStatus value
     reason: str
     generation: Optional[str]
     bound_uid: Optional[str]
     attached_refs: Tuple[str, ...]
-    source_fingerprint: str        # the bound packet's fingerprint
+    source_fingerprint: str        # the bound packet's fingerprint (C1 identity)
+    exact_fingerprint: str         # exact identity for the retry revalidation
+    authority: Optional[RetryAuthority] = None   # live-authority snapshot (success bounds only)
 
     @classmethod
-    def from_attach_result(cls, result: AttachResult, fingerprint: str) -> "BoundAttach":
+    def from_attach_result(cls, result: AttachResult, fingerprint: str,
+                           exact_fingerprint: str,
+                           authority: Optional[RetryAuthority] = None) -> "BoundAttach":
         return cls(status=result.status.value, reason=result.reason, generation=result.generation,
                    bound_uid=result.bound_uid, attached_refs=result.attached_refs,
-                   source_fingerprint=fingerprint)
+                   source_fingerprint=fingerprint, exact_fingerprint=exact_fingerprint,
+                   authority=authority)
 
     def to_attach_result(self) -> AttachResult:
         return AttachResult(status=AttachStatus(self.status), reason=self.reason,
@@ -104,23 +189,37 @@ class BoundAttach:
                             override=None)
 
     def to_dict(self) -> Dict[str, Any]:
-        return {"status": self.status, "reason": self.reason, "generation": self.generation,
-                "bound_uid": self.bound_uid, "attached_refs": list(self.attached_refs),
-                "source_fingerprint": self.source_fingerprint}
+        d: Dict[str, Any] = {"status": self.status, "reason": self.reason,
+                             "generation": self.generation, "bound_uid": self.bound_uid,
+                             "attached_refs": list(self.attached_refs),
+                             "source_fingerprint": self.source_fingerprint,
+                             "exact_fingerprint": self.exact_fingerprint}
+        if self.authority is not None:
+            d["authority"] = self.authority.to_dict()
+        return d
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "BoundAttach":
-        for k in ("status", "reason", "source_fingerprint"):
+        for k in ("status", "reason", "source_fingerprint", "exact_fingerprint"):
             if k not in d:
                 raise ValueError(f"corrupt bound snapshot: missing {k}")
         try:
-            AttachStatus(d["status"])            # validate the status value
+            status = AttachStatus(d["status"])    # validate the status value
         except ValueError:
             raise ValueError(f"corrupt bound snapshot: bad status {d['status']!r}")
+        authority = None
+        if d.get("authority") is not None:
+            authority = RetryAuthority.from_dict(d["authority"])
+        elif status in (AttachStatus.FULL, AttachStatus.PARTIAL):
+            # a successful bound WITHOUT its revalidation authority is corrupt -- fail closed,
+            # it could never support a revalidated retry.
+            raise ValueError("corrupt bound snapshot: FULL/PARTIAL bound without authority")
         return cls(status=d["status"], reason=str(d["reason"]), generation=d.get("generation"),
                    bound_uid=d.get("bound_uid"),
                    attached_refs=tuple(d.get("attached_refs") or ()),
-                   source_fingerprint=str(d["source_fingerprint"]))
+                   source_fingerprint=str(d["source_fingerprint"]),
+                   exact_fingerprint=str(d["exact_fingerprint"]),
+                   authority=authority)
 
 
 @dataclass
@@ -366,9 +465,18 @@ def attach_at_admission(gate: AdmissionGate, packet: Optional[PreparedPacket], l
     * a retry whose turn_id/source_mode/predecessor drifted -> ``retry_metadata_mismatch``;
     * an ordinal frozen at its initial admission (absent / not-ready / stale) -> a packet now is
       LATE -> tail-only, never attached (``admission_frozen_late_tail_only``);
-    * an ordinal with a bound packet: the SAME packet returns the SAME controlled result
-      (idempotent); a DIFFERENT packet or an absent packet is rejected (``packet_replaced_or_stale``
-      / ``packet_absent_but_bound``) -- an initial fail also consumes the opportunity;
+    * an ordinal with a bound packet: a DIFFERENT packet (exact fingerprint differs) or an
+      absent packet is rejected (``packet_replaced_or_stale`` / ``packet_absent_but_bound``);
+      an initial NONE/TAIL_ONLY fail is ALWAYS reused as-is (never a new opportunity, never
+      an upgrade); an initial FULL/PARTIAL bind is REVALIDATED against the live authority
+      before the saved result is returned again -- bounded metadata-level revalidation
+      (the C7 refs/CAS store transaction is a separate scope). The retry drops (fail-closed,
+      never an attachable FULL) on ANY change: rights (ACL/forget revision
+      ``retry_rights_*``), model/route/anchor/cycle/prefix (``retry_authority_changed``),
+      resolved policy (``retry_policy_changed``), an intervenient terminal outcome
+      (``retry_terminal_outcome_denied``), or a timeout (``retry_deadline_exceeded``);
+      only an unchanged authority + same exact fingerprint + no terminal + no timeout returns
+      the SAME controlled result (idempotent, no new dispatch side effects);
     * a first admission: validate the packet source against the gate's ACTUAL committed head
       (``source_not_committed_head``), then freeze + bind the attach decision.
     """
@@ -391,9 +499,44 @@ def attach_at_admission(gate: AdmissionGate, packet: Optional[PreparedPacket], l
             return AttachResult(AttachStatus.TAIL_ONLY, "admission_frozen_late_tail_only")
         if packet is None:
             return AttachResult(AttachStatus.NONE, "packet_absent_but_bound")
-        if _packet_fingerprint(packet) != rec.bound.source_fingerprint:
+        if _exact_packet_fingerprint(packet) != rec.bound.exact_fingerprint:
             return AttachResult(AttachStatus.NONE, "packet_replaced_or_stale")
-        # same packet, same ordinal/UID/metadata -> controlled same result (idempotent)
+        if AttachStatus(rec.bound.status) not in (AttachStatus.FULL, AttachStatus.PARTIAL):
+            # initial fail (NONE/TAIL_ONLY by an internal reason): the saved fail is ALWAYS
+            # reused as-is -- never a new opportunity, never re-run, never an upgrade to FULL.
+            return rec.bound.to_attach_result()
+        # ---- initial FULL/PARTIAL: revalidate the LIVE authority before returning it again.
+        # Bounded metadata-level revalidation (the actual C7 refs/CAS store transaction is a
+        # separate scope). Drop -- fail-closed, never an attachable FULL -- on ANY change.
+        auth = rec.bound.authority
+        if auth is None:
+            # unreachable for snapshots from from_dict (it enforces authority on success
+            # bounds); defensive fail-closed for hand-built bindings.
+            return AttachResult(AttachStatus.NONE, "retry_authority_missing_fail_closed")
+        if rec.outcome is not None and rec.outcome is not TurnOutcome.COMMITTED:
+            # intervenient terminal outcome (failed/interrupted/cancelled/unknown): the turn is
+            # resolved -- an attachable FULL here would be a new dispatch to a dead turn.
+            return AttachResult(AttachStatus.NONE, "retry_terminal_outcome_denied")
+        if not (_revision_valid(live.acl_revision) and _revision_valid(auth.acl_revision)
+                and _revision_valid(live.forget_revision) and _revision_valid(auth.forget_revision)):
+            return AttachResult(AttachStatus.NONE, "retry_rights_invalid_fail_closed")
+        if (live.acl_revision != auth.acl_revision
+                or live.forget_revision != auth.forget_revision):
+            return AttachResult(AttachStatus.NONE, "retry_rights_changed_fail_closed")
+        if (live.model != auth.model or live.route != auth.route
+                or live.anchor_key != auth.anchor_key or live.cycle_id != auth.cycle_id
+                or tuple(live.prefix_keys) != auth.prefix_keys):
+            return AttachResult(AttachStatus.NONE, "retry_authority_changed")
+        if resolve_policy(live.source_mode, config).reason != auth.policy_reason:
+            return AttachResult(AttachStatus.NONE, "retry_policy_changed")
+        if op_now is None:
+            op_now = time.monotonic()
+        effective_budget = min(float(budget_ms), float(MAX_ATTACH_BUDGET_MS))
+        if effective_budget <= 0 or (op_now - op_start) * 1000.0 > effective_budget:
+            # timeout: the retry operation must stay within the same bounded budget (B2/B5)
+            return AttachResult(AttachStatus.NONE, "retry_deadline_exceeded")
+        # unchanged authority + same exact fingerprint + no terminal + no timeout ->
+        # the SAME controlled result (idempotent; no new dispatch side effects)
         return rec.bound.to_attach_result()
 
     # ---- first admission of this ordinal ----
@@ -427,9 +570,18 @@ def attach_at_admission(gate: AdmissionGate, packet: Optional[PreparedPacket], l
             return AttachResult(AttachStatus.NONE, decision.reason)
         return AttachResult(AttachStatus.NONE, "source_not_committed_head")
 
-    # ready + valid source: run the C1 attach, then freeze + bind the decision (edge 3)
+    # ready + valid source: run the C1 attach, then freeze + bind the decision (edge 3).
+    # The bind carries the retry-revalidation material: the exact packet fingerprint
+    # (source identity/revision + full ref identity) and, for a SUCCESSFUL (FULL/PARTIAL)
+    # result, the live-authority snapshot. An initial fail (NONE/TAIL_ONLY) binds no
+    # authority -- its retry always reuses the fail as-is (never a new opportunity).
     result = try_attach(packet, live, config, live_tail, budget_ms, op_start, op_now)
-    bound = BoundAttach.from_attach_result(result, fingerprint)
+    exact_fingerprint = _exact_packet_fingerprint(packet)
+    authority = None
+    if result.status in (AttachStatus.FULL, AttachStatus.PARTIAL):
+        authority = RetryAuthority.from_context(
+            live, resolve_policy(live.source_mode, config).reason)
+    bound = BoundAttach.from_attach_result(result, fingerprint, exact_fingerprint, authority)
     decision = gate.admit(uid=live.durable_uid, ordinal=ordinal,
                           predecessor_uid=live.predecessor_uid, turn_id=live.turn_id,
                           source_mode=live.source_mode, bound=bound)

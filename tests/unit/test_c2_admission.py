@@ -10,7 +10,10 @@ D. attach_at_admission -- opportunity freeze at the INITIAL admission, packet
    fingerprint binding, controlled same result on retry, replacement/absent
    rejection, initial fail consumes the opportunity, source == actual committed head;
 E. restart roundtrip, corrupt snapshot fail-closed, bounded state with preserved
-   monotonic counter and UID-reuse index.
+   monotonic counter and UID-reuse index;
+F. retry-path bounded authority revalidation (Astra #12 follow-up): rights/route/
+   model/anchor/prefix/policy/metadata/fingerprint/terminal/timeout -> fail-closed
+   DENY; initial fail always reused (never FULL); positive control idempotent.
 """
 import copy
 
@@ -21,7 +24,7 @@ from weftctx.admission import (
     AdmissionGate, TurnOutcome, attach_at_admission,
 )
 from weftctx.prepare_attach import (
-    AttachStatus, PolicyConfig, PreparedPacket, SourceMode, TurnContext,
+    REVISION_UNKNOWN, AttachStatus, PolicyConfig, PreparedPacket, SourceMode, TurnContext,
     _packet_fingerprint, next_generation_id, prepare,
 )
 
@@ -62,6 +65,14 @@ def _packet(src, events=None):
     if events is None:
         events = _events()
     return prepare(src, events, "hint", limit=10, now=0.0)
+
+
+def _partial_packet(src=None):
+    """Ready packet with one missing ref -> PARTIAL attach."""
+    return _packet(src or _src5(), events=[
+        {"event_id": "ev0", "message_key": "mk0"},
+        {"message_key": "mkX"},          # missing -> PARTIAL
+        {"event_id": "ev2", "message_key": "mk2"}])
 
 
 def _admit(gate, uid, ordinal, predecessor_uid=None, **over):
@@ -483,3 +494,211 @@ def test_bounded_state_prunes_but_preserves_counter_and_uids():
     # a pruned UID is still in seen_uids -> never silently reusable
     d = _admit(gate, "uid-2", 6, predecessor_uid="uid-5")
     assert not d.admitted and d.reason == "uid_reused_different_ordinal"
+
+
+# --- F. attach_at_admission retry: bounded authority revalidation (Astra #12 follow-up) ----
+# A saved BoundAttach is a saved candidate decision, NOT a re-render right: a retry of a
+# successful (FULL/PARTIAL) bind revalidates the live authority and drops fail-closed on ANY
+# change; an initial fail is always reused as-is; the fingerprint is correlation, not
+# credential (rights are re-checked separately).
+
+def _bind_success(gate, initial_status):
+    """Initial FULL (or PARTIAL) bind at ordinal 6; returns (live, packet, result)."""
+    live = _live6()
+    pkt = _packet(_src5()) if initial_status == "full" else _partial_packet()
+    r1 = _attach(gate, pkt, live)
+    expected = AttachStatus.FULL if initial_status == "full" else AttachStatus.PARTIAL
+    assert r1.status is expected and r1.reason == "ok"
+    return live, pkt, r1
+
+
+@pytest.mark.parametrize("initial_status", ["full", "partial"])
+@pytest.mark.parametrize("over,expected_reason", [
+    ({"acl_revision": 4}, "retry_rights_changed_fail_closed"),        # advance
+    ({"acl_revision": 2}, "retry_rights_changed_fail_closed"),        # revert
+    ({"forget_revision": 3}, "retry_rights_changed_fail_closed"),
+    ({"acl_revision": REVISION_UNKNOWN}, "retry_rights_invalid_fail_closed"),
+    ({"forget_revision": REVISION_UNKNOWN}, "retry_rights_invalid_fail_closed"),
+])
+def test_retry_after_rights_change_denied(initial_status, over, expected_reason):
+    gate = _committed_gate_n()
+    live, pkt, r1 = _bind_success(gate, initial_status)
+    # retry with the SAME UID but changed live rights (advance / revert / unknown)
+    retry_live = _ctx("uid-N1", 6, "uid-N", **over)
+    assert retry_live.durable_uid == gate.record(6).uid          # same UID (not a conflict)
+    r2 = _attach(gate, pkt, retry_live)
+    assert r2.status is AttachStatus.NONE                        # never an attachable FULL
+    assert r2.reason == expected_reason
+
+
+@pytest.mark.parametrize("initial_status", ["full", "partial"])
+@pytest.mark.parametrize("outcome", [TurnOutcome.CANCELLED, TurnOutcome.FAILED,
+                                     TurnOutcome.INTERRUPTED, TurnOutcome.UNKNOWN])
+def test_retry_after_intervenant_terminal_outcome_denied(initial_status, outcome):
+    gate = _committed_gate_n()
+    live, pkt, r1 = _bind_success(gate, initial_status)
+    assert gate.complete(6, outcome)              # intervenient terminal completion/cancel
+    snap_after_terminal = gate.to_dict()
+    r2 = _attach(gate, pkt, live)
+    assert r2.status is AttachStatus.NONE         # DENY, no new dispatch
+    assert r2.reason == "retry_terminal_outcome_denied"
+    assert gate.to_dict() == snap_after_terminal  # the retry itself changes nothing
+
+
+def test_retry_after_own_committed_still_returns_same_result():
+    # the turn's OWN durable success is not an intervenient hazard: the saved result stays
+    # the controlled record of that commit (idempotent; pinned also by the roundtrip test)
+    gate = _committed_gate_n()
+    live, pkt, r1 = _bind_success(gate, "full")
+    assert gate.complete(6, TurnOutcome.COMMITTED)
+    assert gate.committed_head() == (6, "uid-N1")
+    r2 = _attach(gate, pkt, live)
+    assert (r2.status, r2.reason, r2.generation, r2.attached_refs) == \
+           (r1.status, r1.reason, r1.generation, r1.attached_refs)
+
+
+def test_initial_tail_only_fail_retry_never_full():
+    gate = _committed_gate_n()
+    live = _live6()
+    # all refs missing -> try_attach TAIL_ONLY all_refs_missing_tail_only (bound as a fail)
+    pkt = _packet(_src5(), events=[{"message_key": "mkX"}, {"message_key": "mkY"}])
+    r1 = _attach(gate, pkt, live)
+    assert r1.status is AttachStatus.TAIL_ONLY and r1.reason == "all_refs_missing_tail_only"
+    rec = gate.record(6)
+    assert rec.opportunity == OPPORTUNITY_ATTACHED       # the decision is frozen WITH the fail
+    assert rec.bound is not None and rec.bound.status == "tail_only"
+    assert rec.bound.authority is None                   # a fail binds no revalidation authority
+    # retry -> the SAME fail reused, never FULL, no new opportunity
+    r2 = _attach(gate, pkt, live)
+    assert r2.status is AttachStatus.TAIL_ONLY           # never FULL
+    assert (r2.reason, r2.attached_refs) == (r1.reason, r1.attached_refs)
+    # even with changed rights the fail is reused as-is (initial fail is ALWAYS the same fail)
+    r3 = _attach(gate, pkt, _ctx("uid-N1", 6, "uid-N", acl_revision=9))
+    assert r3.status is AttachStatus.TAIL_ONLY and r3.reason == r1.reason
+    assert gate.opportunity(6) == OPPORTUNITY_ATTACHED   # no new opportunity
+    assert gate.last_ordinal == 6                        # no new admission/dispatch
+
+
+@pytest.mark.parametrize("over", [
+    {"model": "qwen5"},                       # model changed
+    {"route": "low"},                         # route changed
+    {"anchor_key": "anchor-2"},               # anchor changed
+    {"cycle_id": 8},                          # cycle changed
+    {"prefix_keys": ("k1", "k2", "k3")},      # prefix extended
+    {"prefix_keys": ("k9", "k2")},            # prefix rewritten
+])
+def test_retry_after_authority_change_denied(over):
+    gate = _committed_gate_n()
+    live, pkt, r1 = _bind_success(gate, "full")
+    r2 = _attach(gate, pkt, _ctx("uid-N1", 6, "uid-N", **over))
+    assert r2.status is AttachStatus.NONE
+    assert r2.reason == "retry_authority_changed"
+
+
+def test_retry_after_policy_change_denied():
+    gate = _committed_gate_n()
+    live, pkt, r1 = _bind_success(gate, "full")
+    # policy flipped off between the initial bind and the retry
+    r2 = _attach(gate, pkt, live, _config(mode_text="inline"))
+    assert r2.status is AttachStatus.NONE
+    assert r2.reason == "retry_policy_changed"
+
+
+@pytest.mark.parametrize("over", [
+    {"turn_id": "turn-drift"},                     # metadata drift
+    {"source_mode": SourceMode.VOICE},             # source mode change
+    {"predecessor_uid": "pred-X"},                 # predecessor drift
+])
+def test_retry_metadata_or_source_drift_on_success_bound_denied(over):
+    gate = _committed_gate_n()
+    live, pkt, r1 = _bind_success(gate, "full")
+    kw = {"predecessor_uid": "uid-N"}
+    kw.update(over)
+    r2 = _attach(gate, pkt, _ctx("uid-N1", 6, **kw))
+    assert r2.status is AttachStatus.NONE
+    assert r2.reason == "retry_metadata_mismatch"
+
+
+def test_retry_different_uid_on_success_bound_denied():
+    gate = _committed_gate_n()
+    live, pkt, r1 = _bind_success(gate, "full")
+    r2 = _attach(gate, pkt, _ctx("uid-OTHER", 6, "uid-N"))
+    assert r2.status is AttachStatus.NONE and r2.reason == "ordinal_uid_conflict"
+
+
+def test_retry_exact_fingerprint_differs_denied():
+    gate = _committed_gate_n()
+    live, pkt, r1 = _bind_success(gate, "full")
+    # same event IDs but a different canonical ref identity (message_key): the exact
+    # fingerprint covers ref identity, NOT only event IDs
+    same_ids_other_key = _packet(_src5(), events=[
+        {"event_id": "ev0", "message_key": "mk0-CHANGED"},
+        {"event_id": "ev1", "message_key": "mk1"},
+        {"event_id": "ev2", "message_key": "mk2"}])
+    assert _packet_fingerprint(same_ids_other_key) == _packet_fingerprint(pkt)  # C1 fp equal
+    r2 = _attach(gate, same_ids_other_key, live)
+    assert r2.status is AttachStatus.NONE and r2.reason == "packet_replaced_or_stale"
+    # same event IDs + keys but different ref meta (retrieval revision/score)
+    same_key_other_meta = _packet(_src5(), events=[
+        {"event_id": "ev0", "message_key": "mk0", "score": "0.9"},
+        {"event_id": "ev1", "message_key": "mk1"},
+        {"event_id": "ev2", "message_key": "mk2"}])
+    r3 = _attach(gate, same_key_other_meta, live)
+    assert r3.status is AttachStatus.NONE and r3.reason == "packet_replaced_or_stale"
+    # packet prepared against a source with a different ACL revision: the exact fingerprint
+    # covers canonical source REVISION (the C1 fingerprint does not)
+    other_rev_packet = _packet(_ctx("uid-N", 5, "uid-P", acl_revision=9))
+    assert _packet_fingerprint(other_rev_packet) == _packet_fingerprint(pkt)    # C1 fp equal
+    r4 = _attach(gate, other_rev_packet, live)
+    assert r4.status is AttachStatus.NONE and r4.reason == "packet_replaced_or_stale"
+
+
+@pytest.mark.parametrize("budget,op_now", [
+    (200, 1.0),        # 1000ms elapsed > 200ms budget -> timeout
+    (0, 0.001),        # non-positive budget -> fail closed
+])
+def test_retry_timeout_denied(budget, op_now):
+    gate = _committed_gate_n()
+    live, pkt, r1 = _bind_success(gate, "full")
+    r2 = _attach(gate, pkt, live, budget=budget, op_now=op_now)
+    assert r2.status is AttachStatus.NONE
+    assert r2.reason == "retry_deadline_exceeded"
+
+
+@pytest.mark.parametrize("initial_status", ["full", "partial"])
+def test_retry_positive_control_idempotent_no_side_effects(initial_status):
+    # unchanged authority + same fingerprint + no terminal + no timeout ->
+    # the SAME controlled result; head not regressed; no new dispatch side effects
+    gate = _committed_gate_n()
+    live, pkt, r1 = _bind_success(gate, initial_status)
+    head_before = gate.committed_head()
+    snap_before = gate.to_dict()
+    r2 = _attach(gate, pkt, live)
+    assert (r2.status, r2.reason, r2.attached_refs, r2.generation, r2.bound_uid) == \
+           (r1.status, r1.reason, r1.attached_refs, r1.generation, r1.bound_uid)
+    assert r2.override is None
+    assert gate.committed_head() == head_before        # no head regression
+    assert gate.to_dict() == snap_before               # no mutation: no new dispatch
+
+
+def test_corrupt_bound_authority_fails_closed():
+    gate = _committed_gate_n()
+    res = _attach(gate, _packet(_src5()), _live6())    # FULL bound with authority
+    assert res.status is AttachStatus.FULL
+    base = gate.to_dict()
+
+    def bound(d):
+        return d["records"][-1]["bound"]               # ordinal 6 = the last record
+
+    def corrupt(mutate):
+        d = copy.deepcopy(base)
+        mutate(d)
+        with pytest.raises(ValueError):
+            AdmissionGate.from_dict(d)
+
+    corrupt(lambda d: bound(d).pop("authority"))            # FULL bound without authority
+    corrupt(lambda d: bound(d).pop("exact_fingerprint"))    # missing exact fingerprint
+    corrupt(lambda d: bound(d)["authority"].pop("acl_revision"))
+    corrupt(lambda d: bound(d)["authority"].update(acl_revision=-1))    # invalid revision
+    corrupt(lambda d: bound(d)["authority"].update(acl_revision=True))   # bool is not a rev
+    corrupt(lambda d: bound(d)["authority"].update(prefix_keys="k1"))    # bad prefix type
