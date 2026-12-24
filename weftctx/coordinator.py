@@ -54,8 +54,9 @@ Boundary with later C tasks: config keys (``context_prepare.cap``,
 host-side foreground/per-op signals are C6/C7/C10. Without an authoritative
 completion signal heavy speculative stays disabled/skipped until the safe
 gate (ADR-C-08/C-09) — at this layer that means: every uncertain state is a
-deny, and ``cap <= 0`` or a missing ``fcntl`` disables heavy work
-fail-closed (unlike ``RerankSlots``, which fails open).
+deny, and a ``cap`` outside the strict typed set {0, 1} (or a missing
+``fcntl``) disables heavy work fail-closed (unlike ``RerankSlots``, which
+fails open).
 """
 from __future__ import annotations
 
@@ -114,7 +115,7 @@ REASON_FOREGROUND = "foreground"          # a foreground/manual op is queued|act
 REASON_QUARANTINED = "quarantined"        # an unknown-end job holds a permit
 REASON_LOCK_ERROR = "lock_error"          # flock/filesystem error (fail-closed)
 REASON_STATE_ERROR = "state_error"        # corrupt/unreadable durable state
-REASON_DISABLED = "disabled"              # cap <= 0 or fcntl unavailable
+REASON_DISABLED = "disabled"              # cap not in {0,1} strict set, or fcntl unavailable
 REASON_BAD_REQUEST = "bad_request"        # invalid kind/job_id
 
 # One warning per process per failure signature (slots.py / health.py pattern).
@@ -186,17 +187,24 @@ class HeavyCoordinator:
     """The shared heavy-task coordinator: machine-wide cap, fail-closed.
 
     ``cap`` is the speculative global heavy cap (contract default 1; the
-    ``context_prepare.cap`` config key is C5). ``cap <= 0`` or missing
-    ``fcntl`` DISABLES heavy work fail-closed (every admit denies
-    ``disabled``) — the opposite of ``RerankSlots`` fail-open, on purpose
-    (ADR-C-09). ``state_dir`` overrides the registered namespace (tests).
+    ``context_prepare.cap`` config key is C5). STRICT typed cap: ONLY the
+    ints ``0`` and ``1`` are valid (``bool`` excluded — ``True``/``False``
+    are NOT caps); ANY other value (float, str, bool, int>1, int<0, NaN,
+    None, arbitrary object) DISABLES heavy work fail-closed — the
+    coordinator enforces its own typed cap and does NOT rely on C5
+    config-validation alone. ``cap == 0`` or missing ``fcntl`` likewise
+    DISABLES heavy (every admit denies ``disabled``) — the opposite of
+    ``RerankSlots`` fail-open, on purpose (ADR-C-09). ``state_dir``
+    overrides the registered namespace (tests).
     """
 
     def __init__(self, state_dir: Optional[str] = None, cap: int = 1):
         self.state_dir = os.path.abspath(state_dir) if state_dir else coordinator_home()
-        try:
-            self.cap = max(0, int(cap))
-        except (TypeError, ValueError):
+        # C3a-1: strict typed cap — exactly int 0 or 1, bool excluded.
+        # Everything else -> 0 (DISABLED, fail-closed deny of all heavy).
+        if type(cap) is int and cap in (0, 1):
+            self.cap = cap
+        else:
             self.cap = 0
         self._fds_guard = threading.Lock()
         # job_id -> open permit file handle, for jobs THIS process admitted

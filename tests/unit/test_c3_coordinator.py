@@ -421,6 +421,52 @@ def test_cancellation_is_isolated_and_nothing_global_is_killed(coord, monkeypatc
 # ------------------------------------------- (12) disabled = fail-closed, not open
 
 
+# C3a-1 (FIX-1 Regression 1): the STRICT typed cap is exactly {0, 1}.
+# Anything else — cap>1 (the regression: cap=2 allowed TWO heavy jobs),
+# cap<0, floats, strings, bools, None, NaN — must DISABLE the coordinator
+# fail-closed (deny every heavy admit), enforced by the coordinator itself
+# (not only by C5 config-validation).
+
+
+@pytest.mark.parametrize("bad_cap", [
+    2, 3, 100,            # int > 1 — the reproduced Astra regression
+    -1, -5,               # int < 0
+    1.5, 1.0, 0.0,        # floats (even integral ones: typed strictness)
+    "1", "0", "",         # strings
+    True, False,          # bools are NOT caps
+    None,                 # missing
+    float("nan"),         # NaN
+    object(),             # arbitrary
+])
+def test_strict_cap_any_value_outside_0_1_disables_fail_closed(tmp_path, bad_cap):
+    strict = HeavyCoordinator(str(tmp_path / "strict"), cap=bad_cap)
+    assert strict.cap == 0                       # normalised to disabled
+    decision = strict.admit("text", profile_id="prof-1", db_path="/stand/x.db")
+    assert not decision.allowed
+    assert decision.reason == REASON_DISABLED
+    # Deny is stable for EVERY kind — no heavy work at all, not just text.
+    voice = strict.admit("voice", profile_id="prof-1")
+    assert not voice.allowed and voice.reason == REASON_DISABLED
+
+
+def test_strict_cap_one_is_the_only_enabled_value(tmp_path):
+    one = HeavyCoordinator(str(tmp_path / "one"), cap=1)
+    assert one.cap == 1
+    first = one.admit("text", profile_id="prof-1")
+    assert first.allowed and first.reason == REASON_OK
+    second = one.admit("text", profile_id="prof-2")   # cap=1 -> single slot
+    assert not second.allowed and second.reason == REASON_BUSY
+    assert one.complete(first.job_id, HeavyOutcome.COMPLETED, EVIDENCE)
+    assert one.admit("text", profile_id="prof-2").allowed
+
+
+def test_strict_cap_zero_disables(tmp_path):
+    zero = HeavyCoordinator(str(tmp_path / "zero"), cap=0)
+    assert zero.cap == 0
+    denied = zero.admit("text", profile_id="prof-1")
+    assert not denied.allowed and denied.reason == REASON_DISABLED
+
+
 def test_cap_zero_and_missing_fcntl_disable_heavy_fail_closed(coord, tmp_path, monkeypatch):
     zero = HeavyCoordinator(str(tmp_path / "zero"), cap=0)
     denied = zero.admit("text", profile_id="prof-1")
