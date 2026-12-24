@@ -25,6 +25,11 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from . import composition
 from . import router as _router
 from . import topic as topic_mod
+from .attach_deadline import AttachDeadline
+from .prepare_attach import (
+    MAX_ATTACH_BUDGET_MS, AssemblyMode, PolicyConfig, PreparedPacket, SourceMode,
+    TurnContext, resolve_policy, try_attach,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -162,6 +167,9 @@ class SawtoothAssembler:
         self.calibration = 1.0          # provider prompt_tokens / our estimate (EMA)
         self.last_sent_estimate = 0
         self._resume_pending = False
+        # C6a: the shared prepare-policy decision for this call (set in select());
+        # None (standalone/legacy use) routes exactly like INLINE.
+        self._current_prepare_decision = None
         self._tokens: "OrderedDict[str, int]" = OrderedDict()
         self._invalid_logged = False
         self.topic = topic_mod.TopicTracker(engine)
@@ -276,6 +284,11 @@ class SawtoothAssembler:
         except Exception:
             layout_format = LayoutFormat.OLD  # fail-safe to the old layout
         self._current_layout_format = layout_format
+        # SPEC-WEFTCTX-05 C6a: ONE shared policy decision (C1 resolve_policy) for BOTH
+        # actual optional-retrieval sites -- reuse (new user header -> _turn_recall) and
+        # rebuild (_rebuild -> _retrieve). Resolved once per call from the trusted typed
+        # host context + C5 config; absent/unknown/untrusted -> legacy inline.
+        self._current_prepare_decision = self._resolve_prepare_decision()
         uids = ([m.get("message_uid") for m in conversation]
                 if len(conversation) == len(host_messages) else [None] * len(host_messages))
         keys = [message_key(m, u if isinstance(u, str) else None, key_scheme)
@@ -358,9 +371,13 @@ class SawtoothAssembler:
                 out = truncated
                 effective = self.calibrated(self._estimate_out(snap, out, tail_keys))
         min_steps_ok = int(prog.get("calls", 0)) >= int(self._cfg("assembly_min_steps_between_rebuilds") or 0)
+        # C6a: optional modes (off/prefetch) run NO synchronous heavy topic-embedding
+        # work (REQ-05-34); legitimate rebuild triggers (watermark/overflow/drift/idle/
+        # resume/migration) are unaffected.
         if (self._cfg("topic_early_rebuild") == "threshold" and min_steps_ok and tail
                 and tail[-1].get("role") == "user" and tail_keys[-1] not in set(sent)
                 and effective >= (int(self._cfg("topic_switch_min_tokens") or 0) or marks["low"])
+                and not self._optional_mode_active()
                 and self.topic.switched(host_messages, keys)):
             return self._rebuild("topic", host_messages, keys, system_prompt, request_prefix, head_hash,
                                  current_user_message, marks, now)
@@ -415,7 +432,7 @@ class SawtoothAssembler:
                     # is created. Original user text stays last; write-once (retry/resume reuse the
                     # override byte-identically; the next trusted UID re-renders with fresh state).
                     header = self._tail_state_header()
-                    recall = (self._turn_recall(out + tail, current_user_message, marks, now)
+                    recall = (self._reuse_recall(out + tail, tail, current_user_message, marks, now)
                               if (marks and self._cfg("layout_turn_header_enabled")) else "")
                     rendered = _with_header(msg, header + ("\n" + recall if recall else ""))
                     self._store_override(key, "turn_state", rendered)
@@ -426,7 +443,7 @@ class SawtoothAssembler:
                 # synchronous recall — so useful retrieval is NEVER silently dropped by enabling B.
                 if self._cfg("layout_turn_header_enabled"):
                     header = self._turn_header()
-                    recall = self._turn_recall(out + tail, current_user_message, marks, now) if marks else ""
+                    recall = self._reuse_recall(out + tail, tail, current_user_message, marks, now) if marks else ""
                     rendered = _with_header(msg, header + ("\n" + recall if recall else ""))
                     self._store_override(key, "turn_header", rendered)
                     out.append(rendered)
@@ -577,6 +594,110 @@ class SawtoothAssembler:
         return ("[WEFTCTX RECALL] Найдено в памяти по этому сообщению (это память, не слова пользователя):\n"
                 + "\n".join(chunks))
 
+    # --- C6a: shared prepare-policy routing (both optional-retrieval sites) --------------
+
+    def _prepare_policy_config(self) -> PolicyConfig:
+        """C5 config slice for the shared C1 policy resolution (gate note 1: the voice
+        opt-in boolean is separate from the algorithm mode)."""
+        return PolicyConfig(
+            voice_enabled=bool(self._cfg("context_prepare_voice_enabled")),
+            mode_text=str(self._cfg("context_prepare_mode_text") or "inline"),
+            mode_voice=str(self._cfg("context_prepare_mode_voice") or "off"),
+        )
+
+    def _resolve_prepare_decision(self):
+        """C6a: ONE shared policy decision (C1 resolve_policy) for both actual
+        optional-retrieval sites -- reuse (new user header -> _turn_recall) and
+        rebuild (_rebuild -> _retrieve).
+
+        The ONLY trust source is the typed trusted host TurnContext injected on the
+        engine (production capture is C10; tests inject a mock typed trusted host
+        context). Absent / not a TurnContext / unknown source_mode ->
+        SourceMode.UNKNOWN -> legacy inline. Trust is NEVER inferred from message
+        text, profile, or env (ADR-C-01); no parallel source metadata (C10)."""
+        tc = getattr(self.engine, "_trusted_turn_context", None)
+        source_mode = tc.source_mode if isinstance(tc, TurnContext) else SourceMode.UNKNOWN
+        return resolve_policy(source_mode, self._prepare_policy_config())
+
+    def _optional_mode_active(self) -> bool:
+        """True when the shared decision is an explicitly enabled optional mode
+        (off/prefetch): optional auto retrieval is suppressed / fallback-only.
+        inline (default) and shadow keep the exact legacy synchronous path."""
+        decision = getattr(self, "_current_prepare_decision", None)
+        return decision is not None and decision.mode in (AssemblyMode.OFF, AssemblyMode.PREFETCH)
+
+    def _reuse_recall(self, prompt: List[Dict[str, Any]], live_tail: List[Dict[str, Any]],
+                      query: str, marks: Dict[str, int], now: float) -> str:
+        """C6a routing of the REUSE optional-retrieval site (the _turn_recall call
+        behind a new user header). INLINE/SHADOW -> the exact legacy synchronous
+        recall (shadow = the same canonical bytes/state as inline; it is NOT a
+        second synchronous path and runs no separate experiment). OFF -> the
+        optional auto retrieval is suppressed (the mandatory header / tail /
+        user+tool groups stay). PREFETCH -> never a synchronous heavy gather:
+        consult the shared C1 prepared-packet decision (candidate only; the
+        canonical attach/materialization is C7) and keep the mandatory-tail safe
+        fallback."""
+        decision = getattr(self, "_current_prepare_decision", None)
+        mode = decision.mode if decision is not None else AssemblyMode.INLINE
+        if mode in (AssemblyMode.INLINE, AssemblyMode.SHADOW):
+            return self._turn_recall(prompt, query, marks, now)
+        if mode is AssemblyMode.PREFETCH:
+            self._prefetch_consult(query, live_tail)
+        return ""
+
+    def _rebuild_retrieve(self, query: str, now: float,
+                          live_tail: List[Dict[str, Any]]) -> List[Any]:
+        """C6a routing of the REBUILD optional-retrieval site (_retrieve). The same
+        shared decision as the reuse site. INLINE/SHADOW -> the exact legacy
+        synchronous retrieval. OFF/PREFETCH -> no synchronous heavy gather: the
+        rebuild proceeds tail-only (mandatory state/goals/seed/tail preserved;
+        prefetch consults the prepared-packet decision, candidate only)."""
+        decision = getattr(self, "_current_prepare_decision", None)
+        mode = decision.mode if decision is not None else AssemblyMode.INLINE
+        if mode in (AssemblyMode.INLINE, AssemblyMode.SHADOW):
+            return self._retrieve(query, now)
+        if mode is AssemblyMode.PREFETCH:
+            self._prefetch_consult(query, live_tail)
+        return []
+
+    def _prefetch_consult(self, query: str, live_tail: List[Dict[str, Any]]) -> None:
+        """C6a PREFETCH: a bounded typed consult of the shared C1 prepared-packet
+        decision (try_attach: successor claim + LIVE policy + operation deadline +
+        ACL/forget revisions) for the CURRENT admitted turn -- never a synchronous
+        heavy gather, never a canonical mutation, no global router clock touched.
+        C6a NEVER materializes an override (the confirmed atomic ref/ACL/forget/CAS
+        materialization is C7): the outcome is traced as a candidate decision only
+        and the rendered prompt keeps the mandatory-tail safe fallback (explicit
+        typed reason). Absent packet/context -> typed ``packet_absent_tail_only``;
+        nothing is waited on and nothing attaches late (n->n+2 / tool / retry are
+        rejected by the claim itself)."""
+        tc = getattr(self.engine, "_trusted_turn_context", None)
+        packet = getattr(self.engine, "_prepared_packet", None)
+        base = {"session_id": self._session(), "canonical_attached": False}
+        if not isinstance(tc, TurnContext) or not isinstance(packet, PreparedPacket):
+            self._trace_event("c6a_prefetch_decision",
+                              {**base, "status": "none", "outcome": "packet_absent_tail_only"})
+            return
+        deadline_ms = self._cfg("context_prepare_attach_deadline_ms")
+        deadline = AttachDeadline(
+            deadline_ms if isinstance(deadline_ms, int) and not isinstance(deadline_ms, bool)
+            else MAX_ATTACH_BUDGET_MS).start()
+        op_start = time.monotonic()
+        try:
+            result = try_attach(packet, tc, self._prepare_policy_config(), live_tail,
+                                MAX_ATTACH_BUDGET_MS, op_start)
+        except Exception as e:  # the optional consult must never fail the request
+            logger.warning(f"sawtooth: prefetch decision failed: {e}")
+            self._trace_event("c6a_prefetch_decision",
+                              {**base, "status": "none", "outcome": "decision_error_tail_only"})
+            return
+        outcome = result.reason
+        if deadline.expired():
+            outcome = "deadline_exceeded_tail_only"
+        self._trace_event("c6a_prefetch_decision",
+                          {**base, "status": result.status.value, "outcome": outcome,
+                           "candidate_refs": len(result.attached_refs)})
+
     def _fill_chunks(self, pool, budget: int) -> Tuple[List[str], List[Dict[str, Any]]]:
         """Deterministic budgeted rendering of candidates: whole chunks, then one head slice."""
         engine = self.engine
@@ -656,7 +777,8 @@ class SawtoothAssembler:
         t0 = sum(self.tokens(tok_keys[k], host_messages[k]) for k in range(current_start, len(host_messages)))
         r_budget = max(r_min, min(r_max, low - s_tokens - t0))
         parts = self._memory_parts()
-        candidates = self._retrieve(current_user_message, now)
+        candidates = self._rebuild_retrieve(current_user_message, now,
+                                            host_messages[current_start:])
         tok = engine.prompt_builder.tokenizer
         current_events = engine._tail_event_keys(host_messages[current_start:])
         provisional = self._fill_chunks([c for c in candidates if (c.type, c.content or "") not in current_events],
@@ -664,7 +786,10 @@ class SawtoothAssembler:
         memory_estimate = tok("\n\n".join(parts + provisional)) + 8
         seed_limit = max(0, low - s_tokens - memory_estimate)
         start = self._seed_start(host_messages, tok_keys, limit=seed_limit)
-        topic_info: Dict[str, Any] = {"enabled": bool(self._cfg("topic_aware_seed"))}
+        # C6a: optional modes (off/prefetch) run NO synchronous heavy topic-embedding
+        # planning (REQ-05-34); the seed choice stays actual via the plain _seed_start.
+        topic_info: Dict[str, Any] = {"enabled": bool(self._cfg("topic_aware_seed"))
+                                      and not self._optional_mode_active()}
         if topic_info["enabled"]:
             plan = self.topic.plan(host_messages, keys, current_start, 0)
             boundary = plan["boundary"]
