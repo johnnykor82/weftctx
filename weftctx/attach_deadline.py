@@ -82,8 +82,10 @@ def coerce_deadline_ms(value: Any) -> Tuple[int, bool]:
     default (:data:`DEFAULT_ATTACH_DEADLINE_MS`) with a warning. The fallback is the hard
     cap itself, so an invalid value can never silently widen the bound."""
     if isinstance(value, bool) or not isinstance(value, int):
-        logger.warning("attach deadline %r is not an int in [1, %d]; using safe fallback %d",
-                       value, MAX_ATTACH_BUDGET_MS, DEFAULT_ATTACH_DEADLINE_MS)
+        # log the TYPE only: never echo the raw value (it may be arbitrary sensitive content)
+        logger.warning("attach deadline of type %s is not an int in [1, %d]; "
+                       "using safe fallback %d", type(value).__name__,
+                       MAX_ATTACH_BUDGET_MS, DEFAULT_ATTACH_DEADLINE_MS)
         return DEFAULT_ATTACH_DEADLINE_MS, True
     if not (1 <= value <= MAX_ATTACH_BUDGET_MS):
         logger.warning("attach deadline %d out of [1, %d]; using safe fallback %d",
@@ -114,7 +116,11 @@ class AttachDeadline:
         return self._clock() if self._clock is not None else time.monotonic()
 
     def start(self) -> "AttachDeadline":
-        self._t0 = self._now()
+        """Start the operation clock. IDEMPOTENT: re-starting an already-started deadline
+        does NOT reset the origin -- a single-operation deadline has one start, so no
+        caller (e.g. run_prefetch's unconditional start) can silently widen elapsed."""
+        if self._t0 is None:
+            self._t0 = self._now()
         return self
 
     @property
@@ -474,13 +480,16 @@ class PrefetchOutcome:
     """Typed result of :func:`run_prefetch`. ``dispatched`` records whether the provider
     dispatch was attempted (a gate fail NEVER dispatches). ``mandatory`` carries the
     mandatory content (current user/tool pairs) unchanged on EVERY status -- a failed
-    attach mutates no canonical state and never silently drops pairs (REQ-05-55a/b)."""
+    attach mutates no canonical state and never silently drops pairs (REQ-05-55a/b).
+    ``dispatch_decision`` carries the typed allow/assemble decision RETURNED by the
+    dispatch enqueue callback (None when dispatch was not attempted or failed)."""
     kind: PrefetchOutcomeKind
     reason: str
     dispatched: bool
     fallback: Optional[str]        # FALLBACK_MANDATORY_TAIL on degraded/failed, None on COMPLETED
     mandatory: Tuple[Dict[str, Any], ...]
     elapsed_ms: float
+    dispatch_decision: Any = None
 
 
 def run_prefetch(mandatory: Sequence[Dict[str, Any]], hard_cap: int,
@@ -504,8 +513,12 @@ def run_prefetch(mandatory: Sequence[Dict[str, Any]], hard_cap: int,
     3. **post-assembly token validation** -- :func:`post_assembly_gate`: the assembled
        request's total token count > hard cap (or invalid/unavailable) -> ``TYPED_FAIL``
        BEFORE provider dispatch (an oversize never leaves the path, pairs preserved);
-    4. **dispatch** -- the injected provider dispatch (local; this module makes no HTTP
-       calls itself): a raise -> ``DISPATCH_FAILED`` (typed, mandatory preserved).
+    4. **dispatch** -- the injected dispatch callback is a NONBLOCKING ENQUEUE that
+       returns a typed allow/assemble decision: the provider dispatch itself lives OUTSIDE
+       the attach latency (the callback NEVER waits for the real LLM/provider response --
+       that is the C6/C7 wiring's contract). The decision is carried in
+       ``PrefetchOutcome.dispatch_decision``; a raise -> ``DISPATCH_FAILED`` (typed,
+       mandatory preserved).
 
     The primitive mutates no caller/canonical state -- it only returns typed results
     (REQ-05-55a: a failed attach leaves canonical state untouched)."""
@@ -534,11 +547,12 @@ def run_prefetch(mandatory: Sequence[Dict[str, Any]], hard_cap: int,
                                FALLBACK_MANDATORY_TAIL, tuple(mandatory),
                                deadline.elapsed_ms())
     try:
-        dispatch()
+        decision = dispatch()          # nonblocking enqueue: returns the typed decision,
+                                       # NEVER waits for the real provider response
     except Exception as exc:
         return PrefetchOutcome(PrefetchOutcomeKind.DISPATCH_FAILED,
                                f"dispatch_error:{type(exc).__name__}", True,
                                FALLBACK_MANDATORY_TAIL, tuple(mandatory),
                                deadline.elapsed_ms())
     return PrefetchOutcome(PrefetchOutcomeKind.COMPLETED, "completed", True, None,
-                           tuple(mandatory), deadline.elapsed_ms())
+                           tuple(mandatory), deadline.elapsed_ms(), decision)

@@ -553,6 +553,7 @@ class TestMandatoryOverCapTypedFail:
         assert outcome.dispatched is True
         assert outcome.fallback == FALLBACK_MANDATORY_TAIL
         assert outcome.mandatory == PAIRS
+        assert outcome.dispatch_decision is None        # no decision when dispatch failed
 
 
 # --- failed attach -> zero canonical mutation; mandatory/pairs any status -----------------------
@@ -891,3 +892,68 @@ class TestStageContract:
         assert done == [1]                               # the callback did complete: late effect
                                                          # is a documented contract limit, not a
                                                          # false guarantee -- hence skip/refuse above
+
+
+# --- regression 5 (Astra #12): idempotent start + dispatch outside attach latency ---------------
+
+class TestIdempotentStartDispatchOutsideLatency:
+    def test_start_twice_idempotent_no_reset(self):
+        # REGRESSION 5 REPRO: start() used to reset the origin (hidden reset -> widened bound)
+        clock = FakeClock()
+        d = AttachDeadline(200, clock=clock)
+        d.start()
+        clock.advance_ms(100)
+        d.start()                            # re-start: MUST NOT reset
+        assert d.started is True
+        assert d.elapsed_ms() == 100.0       # not 0.0 -- the origin is kept
+        assert d.remaining_ms() == 100.0
+
+    def test_run_prefetch_does_not_widen_elapsed_on_restarted_deadline(self):
+        # the caller started the deadline and consumed 50 ms; run_prefetch's unconditional
+        # start() must be idempotent, so elapsed reflects the WHOLE operation (50 + 10)
+        clock = FakeClock()
+        d = AttachDeadline(200, clock=clock).start()
+        clock.advance_ms(50)
+        outcome = run_prefetch(
+            PAIRS, hard_cap=10,
+            stages=[("lock", lambda dl: clock.advance_ms(10))],
+            deadline=d, dispatch=lambda: None,
+            mandatory_size_tokens=2, assembled_size_tokens=4)
+        assert outcome.kind is PrefetchOutcomeKind.COMPLETED
+        assert outcome.elapsed_ms == pytest.approx(60.0)   # widened-start: would report 10.0
+
+    def test_dispatch_returns_typed_decision_without_waiting(self):
+        # dispatch is a nonblocking enqueue OUTSIDE the attach latency: it returns the
+        # typed allow/assemble decision and NEVER waits for the real LLM/provider
+        clock = FakeClock()
+        d = AttachDeadline(200, clock=clock)
+        decision = {"decision": "allow", "queued": True}
+
+        def enqueue():
+            return decision                  # immediate: no provider wait
+
+        outcome = run_prefetch(
+            PAIRS, hard_cap=10,
+            stages=[("lock", lambda dl: clock.advance_ms(5))],
+            deadline=d, dispatch=enqueue,
+            mandatory_size_tokens=2, assembled_size_tokens=4)
+        assert outcome.kind is PrefetchOutcomeKind.COMPLETED
+        assert outcome.dispatched is True
+        assert outcome.dispatch_decision is decision    # typed decision carried in the result
+        # attach latency covers gate + stages + enqueue only: the clock moved by the
+        # stage's 5 ms exclusively -- no provider time is inside elapsed
+        assert outcome.elapsed_ms == 5.0
+
+    @pytest.mark.parametrize("value,forbidden", [
+        ("SENSITIVE-CONTENT-XYZ", "SENSITIVE-CONTENT-XYZ"),
+        ({"token": "SECRET"}, "SECRET"),
+        (["api-key-ABC"], "api-key-ABC"),
+        (b"SECRET-BYTES", "SECRET-BYTES"),
+    ])
+    def test_invalid_value_logged_without_echoing_content(self, value, forbidden, caplog):
+        with caplog.at_level("WARNING"):
+            effective, fell_back = coerce_deadline_ms(value)
+        assert effective == DEFAULT_ATTACH_DEADLINE_MS and fell_back is True
+        assert "attach deadline" in caplog.text
+        # the raw arbitrary content is NEVER echoed -- only the type name
+        assert forbidden not in caplog.text
