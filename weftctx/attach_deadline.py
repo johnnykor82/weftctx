@@ -1,0 +1,312 @@
+"""SPEC-WEFTCTX-05 C4: monotonic hard deadline primitive + slot safety (OFFLINE part).
+
+ADR-C-04: ``try_attach`` on the request path must not create a hidden synchronous pause.
+This module is the STANDALONE primitive (separate file, independent of C3): the deadline
+value is an INJECTED parameter (int ms) -- the primitive never reads config (the key
+``context_prepare.attach_deadline_ms`` is C5; activation wiring is C6/C11). C1
+(:mod:`weftctx.prepare_attach`) enforces the budget cap and a fake clock; C4 supplies the
+real monotonic timing and the bounded execution of the lock + batch sqlite/read/render
+steps. Integration with C1/C2 is only through their public API (``MAX_ATTACH_BUDGET_MS``
+is the single source of the 200 ms hard cap).
+
+Guarantees (REQ-05-25/33; AC-05-25b/c offline part, AC-05-55a/b):
+
+* **monotonic hard deadline** (:func:`time.monotonic`, NEVER wall-clock) covering the lock
+  + batch sqlite/read/render steps; **no unbounded wait** anywhere;
+* **bounded lock acquire** (deadline-bounded probe loop -> typed cancel), **bounded
+  busy_timeout** (never above the remaining deadline); **no local HTTP** -- this module
+  performs no HTTP calls of its own and runs only injected local steps;
+* **deadline fallback = mandatory tail**: a typed result that always carries the mandatory
+  content (the current user/tool pairs) through -- never a silent drop;
+* **mandatory > hard cap -> explicit typed fail BEFORE provider dispatch** in the prefetch
+  path (the legacy fail-open is NOT safe: no oversize, no silent drop of pairs);
+* **failed attach -> zero canonical mutation**: the primitive is pure w.r.t. caller state
+  -- every outcome is typed and carries the mandatory tail unchanged (AC-05-55a/b).
+
+Out of scope (separate cards): durable quarantine / crash-≠-GPU-end permit logic
+(ADR-C-09, C3); config keys/docs (C5); activation wiring prefetch/shadow/off (C6/C11);
+the live p95 measurement of AC-05-25a (LIVE-GATED, agreed window only).
+"""
+from __future__ import annotations
+
+import enum
+import logging
+import time
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, Optional, Sequence, Tuple
+
+from .prepare_attach import MAX_ATTACH_BUDGET_MS
+
+logger = logging.getLogger(__name__)
+
+__all__ = [
+    "DEFAULT_ATTACH_DEADLINE_MS", "coerce_deadline_ms", "AttachDeadline",
+    "bounded_busy_timeout_ms", "LockAcquireResult", "acquire_lock_bounded",
+    "StageRunResult", "run_bounded_stages",
+    "PrefetchGateResult", "prefetch_gate",
+    "PrefetchOutcomeKind", "PrefetchOutcome", "FALLBACK_MANDATORY_TAIL", "run_prefetch",
+]
+
+# ADR-C-04 default (config `context_prepare.attach_deadline_ms` default 200). The hard cap
+# itself is C1's MAX_ATTACH_BUDGET_MS -- single source, never duplicated or expanded here.
+DEFAULT_ATTACH_DEADLINE_MS = MAX_ATTACH_BUDGET_MS
+
+# Default probe pause of the bounded lock acquire (seconds).
+_DEFAULT_POLL_SECONDS = 0.01
+
+
+# --- parameter validation (strict; NO NaN/bool coercion) ---------------------------------
+
+def coerce_deadline_ms(value: Any) -> Tuple[int, bool]:
+    """Validate an injected deadline value (int ms) against [1, MAX_ATTACH_BUDGET_MS].
+
+    Returns ``(effective_ms, fell_back)``. A valid int in [1, 200] is accepted as-is.
+    Anything else -- 0, negative, > 200, NaN/inf floats, bools (``True``/``False`` are
+    ints in Python and must NOT be coerced), strings, None -- falls back to the safe
+    default (:data:`DEFAULT_ATTACH_DEADLINE_MS`) with a warning. The fallback is the hard
+    cap itself, so an invalid value can never silently widen the bound."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        logger.warning("attach deadline %r is not an int in [1, %d]; using safe fallback %d",
+                       value, MAX_ATTACH_BUDGET_MS, DEFAULT_ATTACH_DEADLINE_MS)
+        return DEFAULT_ATTACH_DEADLINE_MS, True
+    if not (1 <= value <= MAX_ATTACH_BUDGET_MS):
+        logger.warning("attach deadline %d out of [1, %d]; using safe fallback %d",
+                       value, MAX_ATTACH_BUDGET_MS, DEFAULT_ATTACH_DEADLINE_MS)
+        return DEFAULT_ATTACH_DEADLINE_MS, True
+    return value, False
+
+
+# --- the monotonic hard deadline ------------------------------------------------------------
+
+class AttachDeadline:
+    """Monotonic hard deadline of ONE try_attach operation (C1 B2 semantics: the deadline
+    measures the OPERATION duration, not the packet age).
+
+    The clock defaults to :func:`time.monotonic` (never wall-clock); a ``clock`` callable
+    may be injected ONLY for deterministic offline tests (precedent: the C1 fake clock).
+    An unstarted deadline is never "expired" -- callers must :meth:`start` it; the bounded
+    primitives refuse to run against an unstarted deadline instead of waiting unbounded."""
+
+    __slots__ = ("deadline_ms", "used_fallback", "_clock", "_t0")
+
+    def __init__(self, deadline_ms: Any, clock: Optional[Callable[[], float]] = None):
+        self.deadline_ms, self.used_fallback = coerce_deadline_ms(deadline_ms)
+        self._clock = clock
+        self._t0: Optional[float] = None
+
+    def _now(self) -> float:
+        return self._clock() if self._clock is not None else time.monotonic()
+
+    def start(self) -> "AttachDeadline":
+        self._t0 = self._now()
+        return self
+
+    @property
+    def started(self) -> bool:
+        return self._t0 is not None
+
+    def elapsed_ms(self) -> float:
+        if self._t0 is None:
+            return 0.0
+        return (self._now() - self._t0) * 1000.0
+
+    def remaining_ms(self) -> float:
+        return max(0.0, self.deadline_ms - self.elapsed_ms())
+
+    def expired(self) -> bool:
+        return self.started and self.elapsed_ms() >= self.deadline_ms
+
+
+def bounded_busy_timeout_ms(deadline: AttachDeadline) -> int:
+    """A SQLite busy_timeout (ms) that can NEVER exceed the remaining deadline -- the
+    batch sqlite/read step must not outlive the attach bound (no unbounded wait).
+    An unstarted or fully consumed deadline yields 0 (fail-closed)."""
+    if not deadline.started:
+        return 0
+    return int(deadline.remaining_ms())
+
+
+# --- bounded lock acquire (deadline-bound probe loop -> typed cancel) ------------------------
+
+@dataclass(frozen=True)
+class LockAcquireResult:
+    """Typed outcome of a bounded lock acquire. ``reason``: ``acquired`` |
+    ``lock_deadline_exceeded`` (cancel: the caller must NOT proceed and degrades to the
+    mandatory tail) | ``deadline_not_started`` | ``lock_error:<ExcType>``."""
+    acquired: bool
+    reason: str
+    waited_ms: float
+
+
+def acquire_lock_bounded(try_acquire: Callable[[], Any], deadline: AttachDeadline,
+                         poll_seconds: float = _DEFAULT_POLL_SECONDS,
+                         sleeper: Callable[[float], Any] = time.sleep) -> LockAcquireResult:
+    """Bounded, cooperative lock acquire for the attach path.
+
+    ``try_acquire`` returns a handle (truthy) when the lock is taken and raises
+    :exc:`BlockingIOError` while it is busy; any other exception is a typed ``lock_error``
+    (fail-closed -- the caller degrades to the mandatory tail, never proceeds lockless on
+    an error). The probe loop is bounded by the monotonic deadline: on expiry it returns
+    the typed ``lock_deadline_exceeded`` (cancel semantics) -- there is NO unbounded wait
+    and no HTTP. An unstarted deadline is refused (it could never expire -> unbounded).
+    ``sleeper`` is injectable for deterministic offline tests; default :func:`time.sleep`."""
+    if not deadline.started:
+        return LockAcquireResult(False, "deadline_not_started", 0.0)
+    if (isinstance(poll_seconds, bool) or not isinstance(poll_seconds, (int, float))
+            or poll_seconds <= 0):
+        logger.warning("invalid poll_seconds %r; using default %.3f s",
+                       poll_seconds, _DEFAULT_POLL_SECONDS)
+        poll_seconds = _DEFAULT_POLL_SECONDS
+    while True:
+        try:
+            handle = try_acquire()
+        except BlockingIOError:
+            handle = None                                   # busy: probe again, bounded
+        except Exception as exc:
+            return LockAcquireResult(False, f"lock_error:{type(exc).__name__}",
+                                     deadline.elapsed_ms())
+        if handle is not None:
+            return LockAcquireResult(True, "acquired", deadline.elapsed_ms())
+        if deadline.expired():
+            return LockAcquireResult(False, "lock_deadline_exceeded", deadline.elapsed_ms())
+        sleeper(poll_seconds)
+
+
+# --- bounded stage execution (lock + batch sqlite/read/render) --------------------------------
+
+@dataclass(frozen=True)
+class StageRunResult:
+    """Typed outcome of running ordered local stages under the deadline. ``reason``:
+    ``completed`` | ``deadline_exceeded:<stage>`` | ``stage_error:<stage>:<ExcType>`` |
+    ``deadline_not_started``. ``stopped_at`` is the stage where the run stopped (None on
+    completion)."""
+    ok: bool
+    reason: str
+    stopped_at: Optional[str]
+    elapsed_ms: float
+
+
+def run_bounded_stages(stages: Sequence[Tuple[str, Callable[[], Any]]],
+                       deadline: AttachDeadline) -> StageRunResult:
+    """Run the named local stages (e.g. ``lock``, ``sqlite_read``, ``render``) in order,
+    each under the monotonic hard deadline: the deadline is checked BEFORE every stage, so
+    an expiry between steps stops the run with a typed ``deadline_exceeded:<stage>`` and
+    the remaining stages are NOT attempted; a run whose LAST stage consumed the whole
+    budget also stops (fail-closed ``deadline_exceeded``). A raising stage is a typed
+    ``stage_error`` (never a silent pass). Local steps only -- no HTTP."""
+    if not deadline.started:
+        return StageRunResult(False, "deadline_not_started", None, 0.0)
+    for name, fn in stages:
+        if deadline.expired():
+            return StageRunResult(False, f"deadline_exceeded:{name}", name,
+                                  deadline.elapsed_ms())
+        try:
+            fn()
+        except Exception as exc:
+            return StageRunResult(False, f"stage_error:{name}:{type(exc).__name__}", name,
+                                  deadline.elapsed_ms())
+    if deadline.expired():
+        # the last stage consumed the whole budget: no work may run past the deadline
+        return StageRunResult(False, "deadline_exceeded", None, deadline.elapsed_ms())
+    return StageRunResult(True, "completed", None, deadline.elapsed_ms())
+
+
+# --- prefetch path: mandatory-vs-cap gate + bounded run with provider dispatch ----------------
+
+@dataclass(frozen=True)
+class PrefetchGateResult:
+    """Typed gate outcome. ``reason``: ``ok`` | ``mandatory_exceeds_hard_cap`` |
+    ``invalid_mandatory_size`` | ``invalid_hard_cap``."""
+    ok: bool
+    reason: str
+
+
+def prefetch_gate(mandatory_size: Any, hard_cap: Any) -> PrefetchGateResult:
+    """Explicit typed feasibility gate of the prefetch path (REQ-05-25): if the mandatory
+    part alone exceeds the hard cap, the request cannot be built without an oversize or a
+    silent drop of the current user/tool pairs -- so this is an explicit fail-safe that
+    MUST run BEFORE any provider dispatch (the legacy fail-open is not safe). Strict
+    parameters (no bool/NaN coercion); invalid input fails closed, never dispatches."""
+    if (isinstance(mandatory_size, bool) or not isinstance(mandatory_size, int)
+            or mandatory_size < 0):
+        return PrefetchGateResult(False, "invalid_mandatory_size")
+    if isinstance(hard_cap, bool) or not isinstance(hard_cap, int) or hard_cap < 1:
+        return PrefetchGateResult(False, "invalid_hard_cap")
+    if mandatory_size > hard_cap:
+        return PrefetchGateResult(False, "mandatory_exceeds_hard_cap")
+    return PrefetchGateResult(True, "ok")
+
+
+class PrefetchOutcomeKind(enum.Enum):
+    """Typed outcome of the bounded prefetch path. PLAIN Enum (C1 B4 lesson: fieldless
+    members must not compare equal)."""
+    COMPLETED = "completed"               # gate + stages + dispatch all within the bound
+    MANDATORY_TAIL = "mandatory_tail"     # deadline/lock/stage failure -> degraded to the mandatory tail
+    TYPED_FAIL = "typed_fail"             # gate fail BEFORE dispatch (mandatory > hard cap / invalid)
+    DISPATCH_FAILED = "dispatch_failed"   # provider dispatch raised -> typed, mandatory preserved
+
+
+# Fallback marker carried on EVERY degraded/failed outcome: the mandatory tail is the
+# fallback -- it is never dropped, whatever the status (AC-05-25b/55b).
+FALLBACK_MANDATORY_TAIL = "mandatory_tail"
+
+
+@dataclass(frozen=True)
+class PrefetchOutcome:
+    """Typed result of :func:`run_prefetch`. ``dispatched`` records whether the provider
+    dispatch was attempted (a gate fail NEVER dispatches). ``mandatory`` carries the
+    mandatory content (current user/tool pairs) unchanged on EVERY status -- a failed
+    attach mutates no canonical state and never silently drops pairs (REQ-05-55a/b)."""
+    kind: PrefetchOutcomeKind
+    reason: str
+    dispatched: bool
+    fallback: Optional[str]        # FALLBACK_MANDATORY_TAIL on degraded/failed, None on COMPLETED
+    mandatory: Tuple[Dict[str, Any], ...]
+    elapsed_ms: float
+
+
+def run_prefetch(mandatory: Sequence[Dict[str, Any]], hard_cap: int,
+                 stages: Sequence[Tuple[str, Callable[[], Any]]],
+                 deadline: AttachDeadline, dispatch: Callable[[], Any]) -> PrefetchOutcome:
+    """Bounded prefetch attach path (offline primitive; activation wiring is C6/C11).
+
+    Ordered steps -- first failure wins; the mandatory tail survives EVERY status:
+
+    1. **gate** -- :func:`prefetch_gate`: mandatory > hard cap (or invalid parameters) ->
+       ``TYPED_FAIL`` BEFORE any work and BEFORE provider dispatch (no oversize, no silent
+       drop; the legacy fail-open is not safe);
+    2. **stages** -- the lock + batch sqlite/read/render steps under the monotonic hard
+       deadline (:func:`run_bounded_stages`): expiry/failure -> ``MANDATORY_TAIL``
+       (typed fallback = mandatory tail, never a silent drop, dispatch never attempted);
+    3. **dispatch** -- the injected provider dispatch (local; this module makes no HTTP
+       calls itself): a raise -> ``DISPATCH_FAILED`` (typed, mandatory preserved).
+
+    The primitive mutates no caller/canonical state -- it only returns typed results
+    (REQ-05-55a: a failed attach leaves canonical state untouched)."""
+    deadline.start()
+    gate = prefetch_gate(len(mandatory), hard_cap)
+    if not gate.ok:
+        return PrefetchOutcome(PrefetchOutcomeKind.TYPED_FAIL, gate.reason, False,
+                               FALLBACK_MANDATORY_TAIL, tuple(mandatory),
+                               deadline.elapsed_ms())
+    run = run_bounded_stages(stages, deadline)
+    if not run.ok:
+        return PrefetchOutcome(PrefetchOutcomeKind.MANDATORY_TAIL, run.reason, False,
+                               FALLBACK_MANDATORY_TAIL, tuple(mandatory),
+                               deadline.elapsed_ms())
+    if deadline.expired():
+        # the clock may have moved between the stage check and here: fail closed --
+        # a provider dispatch must never start past the deadline
+        return PrefetchOutcome(PrefetchOutcomeKind.MANDATORY_TAIL,
+                               "deadline_exceeded:dispatch", False,
+                               FALLBACK_MANDATORY_TAIL, tuple(mandatory),
+                               deadline.elapsed_ms())
+    try:
+        dispatch()
+    except Exception as exc:
+        return PrefetchOutcome(PrefetchOutcomeKind.DISPATCH_FAILED,
+                               f"dispatch_error:{type(exc).__name__}", True,
+                               FALLBACK_MANDATORY_TAIL, tuple(mandatory),
+                               deadline.elapsed_ms())
+    return PrefetchOutcome(PrefetchOutcomeKind.COMPLETED, "completed", True, None,
+                           tuple(mandatory), deadline.elapsed_ms())

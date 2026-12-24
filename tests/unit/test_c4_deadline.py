@@ -1,0 +1,452 @@
+"""SPEC-WEFTCTX-05 C4: deadline primitive + slot safety tests (OFFLINE, synthetic, CPU-only).
+
+Covers the AC offline part: AC-05-25b/c (deadline fallback = mandatory tail; mandatory >
+hard cap -> typed fail BEFORE provider dispatch) and AC-05-55a/b (failed attach -> zero
+canonical mutation; mandatory/pairs intact on every status), plus the strict [1,200]
+parameter validation (no NaN/bool coercion), monotonic (not wall-clock) timing, bounded
+lock acquire (timeout -> typed cancel, no unbounded wait), bounded busy_timeout, and the
+no-local-HTTP guarantee (runtime spies + structural source guard).
+
+AC-05-25a (live p95 <= 200 ms, n >= 40-50, cold/hot) is LIVE-GATED and NOT tested here.
+Heavy inference: none -- all stages/dispatch are injected synthetic callables.
+"""
+import copy
+import inspect
+import socket
+import time
+import urllib.request
+
+import pytest
+
+import weftctx.attach_deadline as mod
+from weftctx.attach_deadline import (
+    DEFAULT_ATTACH_DEADLINE_MS, FALLBACK_MANDATORY_TAIL, AttachDeadline,
+    PrefetchOutcomeKind, acquire_lock_bounded,
+    bounded_busy_timeout_ms, coerce_deadline_ms, prefetch_gate, run_bounded_stages,
+    run_prefetch,
+)
+from weftctx.prepare_attach import MAX_ATTACH_BUDGET_MS
+
+
+class FakeClock:
+    """Deterministic monotonic clock for offline tests (C1 fake-clock precedent)."""
+
+    def __init__(self, t: float = 0.0):
+        self.t = t
+
+    def __call__(self) -> float:
+        return self.t
+
+    def advance_ms(self, ms: float) -> None:
+        self.t += ms / 1000.0
+
+
+# The mandatory content (current user/tool pairs) -- must survive EVERY status.
+PAIRS = ({"role": "user", "content": "u1"}, {"role": "tool", "content": "t1"})
+
+
+def _canonical_fixture():
+    """A synthetic canonical state the primitive must NEVER mutate (AC-05-55a)."""
+    return {"messages": [{"role": "system", "content": "s"}, *PAIRS],
+            "revision": 3, "overrides": None, "tail_state": {"cycle": 7}}
+
+
+def _started(ms=200, clock=None):
+    return AttachDeadline(ms, clock=clock).start()
+
+
+# --- parameter validation: strict [1,200], NO NaN/bool coercion ------------------------------
+
+class TestDeadlineParamValidation:
+    @pytest.mark.parametrize("value", [1, 2, 100, 199, MAX_ATTACH_BUDGET_MS])
+    def test_valid_int_range_accepted(self, value):
+        effective, fell_back = coerce_deadline_ms(value)
+        assert (effective, fell_back) == (value, False)
+
+    @pytest.mark.parametrize("value", [0, -1, -200, 201, 1000, 10 ** 9,
+                                       float("nan"), float("inf"), float("-inf"),
+                                       True, False, None, "100", "20", 100.5, [], {}])
+    def test_invalid_falls_back_to_hard_cap_with_warning(self, value, caplog):
+        with caplog.at_level("WARNING"):
+            effective, fell_back = coerce_deadline_ms(value)
+        # safe fallback = the hard cap itself: an invalid value never widens the bound
+        assert effective == DEFAULT_ATTACH_DEADLINE_MS == MAX_ATTACH_BUDGET_MS
+        assert fell_back is True
+        assert "attach deadline" in caplog.text
+
+    def test_no_nan_bool_coercion(self):
+        # bools are ints in Python -- they must be REJECTED, never coerced to 1/0
+        assert coerce_deadline_ms(True) == (DEFAULT_ATTACH_DEADLINE_MS, True)
+        assert coerce_deadline_ms(False) == (DEFAULT_ATTACH_DEADLINE_MS, True)
+        # NaN/inf floats must be rejected as non-int, never float-coerced
+        assert coerce_deadline_ms(float("nan")) == (DEFAULT_ATTACH_DEADLINE_MS, True)
+        assert coerce_deadline_ms(float("inf")) == (DEFAULT_ATTACH_DEADLINE_MS, True)
+        d = AttachDeadline(True)
+        assert d.deadline_ms == DEFAULT_ATTACH_DEADLINE_MS
+        assert d.used_fallback is True
+        assert isinstance(d.deadline_ms, int)
+
+    def test_attach_deadline_keeps_valid_value(self):
+        d = AttachDeadline(150)
+        assert d.deadline_ms == 150 and d.used_fallback is False
+
+
+# --- monotonic hard deadline, NOT wall-clock --------------------------------------------------
+
+class TestMonotonicNotWallClock:
+    def test_wall_clock_jump_does_not_expire_deadline(self, monkeypatch):
+        mono = FakeClock()
+        monkeypatch.setattr(time, "monotonic", mono)
+        monkeypatch.setattr(time, "time", lambda: 1_000_000_000.0)
+        d = AttachDeadline(200).start()
+        assert not d.expired()
+        # wall-clock jumps +100 s: irrelevant -- the deadline is monotonic-only
+        monkeypatch.setattr(time, "time", lambda: 1_000_000_000.0 + 100_000.0)
+        assert not d.expired()
+        assert d.elapsed_ms() == 0.0
+        # monotonic advance past the budget expires it
+        mono.advance_ms(200)
+        assert d.expired()
+
+    def test_unstarted_deadline_is_never_expired(self):
+        d = AttachDeadline(1, clock=FakeClock(10 ** 6))
+        assert not d.started and not d.expired() and d.elapsed_ms() == 0.0
+
+
+# --- deadline expiry mid lock/read/render -> fallback = mandatory tail ------------------------
+
+class TestDeadlineExpiryMidStages:
+    def test_expiry_between_stages_stops_typed(self):
+        clock = FakeClock()
+        d = _started(200, clock)
+        ran = []
+        stages = [("lock", lambda: (ran.append("lock"), clock.advance_ms(150))),
+                  ("sqlite_read", lambda: (ran.append("read"), clock.advance_ms(100))),
+                  ("render", lambda: ran.append("render"))]
+        res = run_bounded_stages(stages, d)
+        assert res.ok is False
+        assert res.reason == "deadline_exceeded:render"   # render NEVER attempted
+        assert res.stopped_at == "render"
+        assert ran == ["lock", "read"]
+
+    def test_expiry_before_first_stage(self):
+        clock = FakeClock()
+        d = AttachDeadline(50, clock=clock)
+        d.start()
+        clock.advance_ms(60)
+        ran = []
+        res = run_bounded_stages([("lock", lambda: ran.append("lock"))], d)
+        assert (res.ok, res.reason, res.stopped_at) == (False, "deadline_exceeded:lock", "lock")
+        assert ran == []
+
+    def test_last_stage_consuming_budget_is_fail_closed(self):
+        clock = FakeClock()
+        d = _started(50, clock)
+        res = run_bounded_stages([("lock", lambda: clock.advance_ms(50))], d)
+        assert res.ok is False and res.reason == "deadline_exceeded"
+
+    def test_unstarted_deadline_refused(self):
+        d = AttachDeadline(200, clock=FakeClock())
+        res = run_bounded_stages([("lock", lambda: None)], d)
+        assert (res.ok, res.reason) == (False, "deadline_not_started")
+
+    def test_stage_error_is_typed_not_silent(self):
+        clock = FakeClock()
+        d = _started(200, clock)
+
+        def boom():
+            raise RuntimeError("sqlite exploded")
+
+        res = run_bounded_stages([("lock", lambda: None), ("sqlite_read", boom)], d)
+        assert res.ok is False
+        assert res.reason == "stage_error:sqlite_read:RuntimeError"
+        assert res.stopped_at == "sqlite_read"
+
+    def test_prefetch_deadline_fallback_is_mandatory_tail_typed(self):
+        clock = FakeClock()
+        d = AttachDeadline(200, clock=clock)
+        dispatched = []
+        outcome = run_prefetch(
+            PAIRS, hard_cap=10,
+            stages=[("lock", lambda: clock.advance_ms(150)),
+                    ("sqlite_read", lambda: clock.advance_ms(100)),
+                    ("render", lambda: None)],
+            deadline=d, dispatch=lambda: dispatched.append(1))
+        assert outcome.kind is PrefetchOutcomeKind.MANDATORY_TAIL
+        assert outcome.reason == "deadline_exceeded:render"
+        assert outcome.fallback == FALLBACK_MANDATORY_TAIL
+        assert outcome.dispatched is False and dispatched == []   # no dispatch past deadline
+        assert outcome.mandatory == PAIRS                         # never a silent drop
+
+    def test_all_stages_within_budget_completes(self):
+        clock = FakeClock()
+        d = AttachDeadline(200, clock=clock)
+        dispatched = []
+        outcome = run_prefetch(
+            PAIRS, hard_cap=10,
+            stages=[("lock", lambda: clock.advance_ms(30)),
+                    ("sqlite_read", lambda: clock.advance_ms(40)),
+                    ("render", lambda: clock.advance_ms(50))],
+            deadline=d, dispatch=lambda: dispatched.append(1))
+        assert outcome.kind is PrefetchOutcomeKind.COMPLETED
+        assert outcome.reason == "completed" and outcome.fallback is None
+        assert outcome.dispatched is True and len(dispatched) == 1
+        assert outcome.mandatory == PAIRS
+
+
+# --- bounded lock acquire: timeout -> cancel, no unbounded wait --------------------------------
+
+class TestBoundedLockAcquire:
+    def test_busy_lock_times_out_typed_cancel_bounded(self):
+        clock = FakeClock()
+        d = _started(50, clock)
+        probes = []
+
+        def busy():
+            probes.append(1)
+            raise BlockingIOError("slot held")
+
+        res = acquire_lock_bounded(busy, d, poll_seconds=0.005,
+                                   sleeper=lambda s: clock.advance_ms(s * 1000))
+        assert res.acquired is False
+        assert res.reason == "lock_deadline_exceeded"
+        # stopped at the deadline (float-step tolerance: one poll cycle past 50 ms at most)
+        assert 50.0 <= res.waited_ms <= 60.0
+        # bounded probe loop: ~50 ms / 5 ms poll -> a handful of probes, NOT unbounded
+        assert 1 <= len(probes) <= 20
+
+    def test_acquired_after_busy_probes(self):
+        clock = FakeClock()
+        d = _started(200, clock)
+        state = {"n": 0}
+
+        def sometimes():
+            state["n"] += 1
+            if state["n"] < 3:
+                raise BlockingIOError
+            return object()
+
+        res = acquire_lock_bounded(sometimes, d, poll_seconds=0.001,
+                                   sleeper=lambda s: clock.advance_ms(s * 1000))
+        assert res.acquired is True and res.reason == "acquired"
+        assert state["n"] == 3
+
+    def test_lock_error_is_typed_fail_closed(self):
+        d = _started(200, clock=FakeClock())
+
+        def denied():
+            raise OSError("lock failed")
+
+        res = acquire_lock_bounded(denied, d)
+        assert res.acquired is False and res.reason == "lock_error:OSError"
+
+    def test_unstarted_deadline_refused_without_any_wait(self):
+        d = AttachDeadline(200, clock=FakeClock())
+        probes, slept = [], []
+
+        def busy():
+            probes.append(1)
+            raise BlockingIOError
+
+        res = acquire_lock_bounded(busy, d, sleeper=lambda s: slept.append(s))
+        assert res.reason == "deadline_not_started"
+        assert probes == [] and slept == []      # no probe, no sleep: never unbounded
+
+    def test_invalid_poll_seconds_uses_default_with_warning(self, caplog):
+        clock = FakeClock()
+        d = _started(200, clock)
+        with caplog.at_level("WARNING"):
+            res = acquire_lock_bounded(lambda: object(), d, poll_seconds=True)
+        assert res.acquired is True
+        assert "poll_seconds" in caplog.text
+
+
+# --- no local HTTP: runtime spies + structural source guard ------------------------------------
+
+class TestNoLocalHttp:
+    def test_prefetch_path_makes_zero_http_calls(self, monkeypatch):
+        http_calls = []
+
+        def _spy(*a, **kw):
+            http_calls.append((a, kw))
+            raise AssertionError("HTTP attempted on the attach path")
+
+        monkeypatch.setattr(urllib.request, "urlopen", _spy)
+        monkeypatch.setattr(socket, "socket", _spy)
+        clock = FakeClock()
+        d = AttachDeadline(200, clock=clock)
+        # lock stage composed with the bounded acquire primitive (busy once, then free)
+        state = {"n": 0}
+
+        def lock_try():
+            state["n"] += 1
+            if state["n"] == 1:
+                raise BlockingIOError
+            return object()
+
+        def lock_stage():
+            res = acquire_lock_bounded(lock_try, d, poll_seconds=0.001,
+                                       sleeper=lambda s: clock.advance_ms(s * 1000))
+            assert res.acquired
+
+        dispatched = []
+        outcome = run_prefetch(
+            PAIRS, hard_cap=10,
+            stages=[("lock", lock_stage), ("sqlite_read", lambda: None),
+                    ("render", lambda: None)],
+            deadline=d, dispatch=lambda: dispatched.append(1))
+        assert outcome.kind is PrefetchOutcomeKind.COMPLETED
+        assert http_calls == []                  # mock-спай на HTTP-вызовы: 0 вызовов
+
+    def test_module_source_has_no_http_imports(self):
+        src = inspect.getsource(mod)
+        for forbidden in ("import urllib", "import requests", "import http",
+                          "import socket", "import aiohttp", "import grpc"):
+            assert forbidden not in src
+
+
+# --- mandatory > hard cap -> typed fail BEFORE provider dispatch --------------------------------
+
+class TestMandatoryOverCapTypedFail:
+    def test_gate_fail_before_dispatch_and_stages(self):
+        dispatched, ran = [], []
+        outcome = run_prefetch(
+            tuple({"role": "user", "content": f"u{i}"} for i in range(5)),
+            hard_cap=3,
+            stages=[("lock", lambda: ran.append("lock"))],
+            deadline=_started(200),
+            dispatch=lambda: dispatched.append(1))
+        assert outcome.kind is PrefetchOutcomeKind.TYPED_FAIL
+        assert outcome.reason == "mandatory_exceeds_hard_cap"
+        assert outcome.dispatched is False and dispatched == []   # dispatch spy НЕ вызван
+        assert ran == []                                           # gate short-circuits all work
+        assert outcome.fallback == FALLBACK_MANDATORY_TAIL
+        assert len(outcome.mandatory) == 5                         # pairs never dropped
+
+    def test_gate_boundary_equal_cap_passes(self):
+        outcome = run_prefetch(PAIRS, hard_cap=2, stages=[], deadline=_started(200),
+                               dispatch=lambda: None)
+        assert outcome.kind is PrefetchOutcomeKind.COMPLETED
+
+    @pytest.mark.parametrize("cap", [0, -1, True, float("nan")])
+    def test_invalid_cap_fails_closed_no_dispatch(self, cap):
+        dispatched = []
+        gate = prefetch_gate(len(PAIRS), cap)
+        assert (gate.ok, gate.reason) == (False, "invalid_hard_cap")
+        outcome = run_prefetch(PAIRS, cap, stages=[], deadline=_started(200),
+                               dispatch=lambda: dispatched.append(1))
+        assert outcome.kind is PrefetchOutcomeKind.TYPED_FAIL
+        assert outcome.reason == "invalid_hard_cap" and dispatched == []
+
+    @pytest.mark.parametrize("size", [-1, True, float("nan")])
+    def test_invalid_mandatory_size_fails_closed(self, size):
+        gate = prefetch_gate(size, 10)
+        assert (gate.ok, gate.reason) == (False, "invalid_mandatory_size")
+
+    def test_dispatch_error_is_typed_mandatory_preserved(self):
+        def bad_dispatch():
+            raise TimeoutError("provider timeout")
+
+        outcome = run_prefetch(PAIRS, hard_cap=10, stages=[], deadline=_started(200),
+                               dispatch=bad_dispatch)
+        assert outcome.kind is PrefetchOutcomeKind.DISPATCH_FAILED
+        assert outcome.reason == "dispatch_error:TimeoutError"
+        assert outcome.dispatched is True
+        assert outcome.fallback == FALLBACK_MANDATORY_TAIL
+        assert outcome.mandatory == PAIRS
+
+
+# --- failed attach -> zero canonical mutation; mandatory/pairs any status -----------------------
+
+class TestZeroCanonicalMutation:
+    @pytest.mark.parametrize("scenario", [
+        "gate_fail", "deadline_mid_stages", "lock_timeout", "dispatch_error", "completed",
+    ])
+    def test_canonical_untouched_and_pairs_intact_every_status(self, scenario):
+        canonical = _canonical_fixture()
+        snapshot = copy.deepcopy(canonical)
+        clock = FakeClock()
+        d = AttachDeadline(200, clock=clock)
+
+        def lock_stage():
+            if scenario == "lock_timeout":
+                def busy():
+                    raise BlockingIOError
+
+                res = acquire_lock_bounded(busy, d, poll_seconds=0.005,
+                                           sleeper=lambda s: clock.advance_ms(s * 1000))
+                # typed cancel: the stage propagates the timeout as a failure
+                if not res.acquired:
+                    raise TimeoutError("lock_timeout")
+            else:
+                clock.advance_ms(10)
+
+        stages = [("lock", lock_stage), ("sqlite_read", lambda: clock.advance_ms(10)),
+                  ("render", lambda: None)]
+        if scenario == "gate_fail":
+            cap = 1                                   # 2 mandatory pairs > cap 1
+        elif scenario == "deadline_mid_stages":
+            cap = 10
+            stages = [("lock", lambda: clock.advance_ms(150)),
+                      ("sqlite_read", lambda: clock.advance_ms(100)),
+                      ("render", lambda: None)]
+        else:
+            cap = 10
+
+        def dispatch():
+            if scenario == "dispatch_error":
+                raise RuntimeError("provider failed")
+
+        outcome = run_prefetch(PAIRS, cap, stages=stages, deadline=d, dispatch=dispatch)
+
+        expected_kind = {
+            "gate_fail": PrefetchOutcomeKind.TYPED_FAIL,
+            "deadline_mid_stages": PrefetchOutcomeKind.MANDATORY_TAIL,
+            "lock_timeout": PrefetchOutcomeKind.MANDATORY_TAIL,
+            "dispatch_error": PrefetchOutcomeKind.DISPATCH_FAILED,
+            "completed": PrefetchOutcomeKind.COMPLETED,
+        }[scenario]
+        assert outcome.kind is expected_kind
+        # AC-05-55a: zero canonical mutation on EVERY status, failed or not
+        assert canonical == snapshot
+        # AC-05-55b: mandatory/pairs intact on EVERY status
+        assert outcome.mandatory == PAIRS
+
+    def test_lock_timeout_scenario_reason(self):
+        clock = FakeClock()
+        d = AttachDeadline(50, clock=clock)
+
+        def lock_stage():
+            def busy():
+                raise BlockingIOError
+
+            res = acquire_lock_bounded(busy, d, poll_seconds=0.005,
+                                       sleeper=lambda s: clock.advance_ms(s * 1000))
+            if not res.acquired:
+                raise TimeoutError("lock_timeout")
+
+        outcome = run_prefetch(PAIRS, 10, stages=[("lock", lock_stage)],
+                               deadline=d, dispatch=lambda: None)
+        assert outcome.kind is PrefetchOutcomeKind.MANDATORY_TAIL
+        assert outcome.reason == "stage_error:lock:TimeoutError"
+        assert outcome.fallback == FALLBACK_MANDATORY_TAIL
+
+
+# --- bounded busy_timeout ------------------------------------------------------------------------
+
+class TestBoundedBusyTimeout:
+    def test_busy_timeout_never_exceeds_remaining(self):
+        clock = FakeClock()
+        d = _started(200, clock)
+        clock.advance_ms(80)
+        assert bounded_busy_timeout_ms(d) == 120      # exactly the remaining deadline
+
+    def test_busy_timeout_zero_when_unstarted_or_consumed(self):
+        unstarted = AttachDeadline(200, clock=FakeClock())
+        assert bounded_busy_timeout_ms(unstarted) == 0
+        clock = FakeClock()
+        d = _started(50, clock)
+        clock.advance_ms(50)
+        assert bounded_busy_timeout_ms(d) == 0
+        clock.advance_ms(1000)                        # past the deadline: still 0, never negative
+        assert bounded_busy_timeout_ms(d) == 0
