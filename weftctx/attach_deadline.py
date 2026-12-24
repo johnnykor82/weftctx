@@ -495,10 +495,15 @@ def post_assembly_gate(assembled_size_tokens: Any, hard_cap: Any) -> PrefetchGat
 class PrefetchOutcomeKind(enum.Enum):
     """Typed outcome of the bounded prefetch path. PLAIN Enum (C1 B4 lesson: fieldless
     members must not compare equal)."""
-    COMPLETED = "completed"               # gate + stages + dispatch all within the bound
+    DISPATCH_ALLOWED = "dispatch_allowed"  # gate + stages + post-assembly validation all
+                                           # within the bound: the typed ALLOW decision.
+                                           # The provider enqueue itself is NOT performed
+                                           # here -- it lives downstream (C6/C7) AFTER
+                                           # run_prefetch returns (FIX-2 R3': the primitive
+                                           # invokes no callback, so COMPLETED past the
+                                           # deadline is structurally impossible).
     MANDATORY_TAIL = "mandatory_tail"     # deadline/lock/stage failure -> degraded to the mandatory tail
-    TYPED_FAIL = "typed_fail"             # gate fail BEFORE dispatch (mandatory > hard cap / invalid)
-    DISPATCH_FAILED = "dispatch_failed"   # provider dispatch raised -> typed, mandatory preserved
+    TYPED_FAIL = "typed_fail"             # gate fail BEFORE any work (mandatory > hard cap / invalid)
 
 
 # Fallback marker carried on EVERY degraded/failed outcome: the mandatory tail is the
@@ -508,24 +513,24 @@ FALLBACK_MANDATORY_TAIL = "mandatory_tail"
 
 @dataclass(frozen=True)
 class PrefetchOutcome:
-    """Typed result of :func:`run_prefetch`. ``dispatched`` records whether the provider
-    dispatch was attempted (a gate fail NEVER dispatches). ``mandatory`` carries the
-    mandatory content (current user/tool pairs) unchanged on EVERY status -- a failed
-    attach mutates no canonical state and never silently drops pairs (REQ-05-55a/b).
-    ``dispatch_decision`` carries the typed allow/assemble decision RETURNED by the
-    dispatch enqueue callback (None when dispatch was not attempted or failed)."""
+    """Typed result of :func:`run_prefetch` -- the typed allow/assemble DECISION of the
+    prefetch path. ``dispatch_allowed`` is True ONLY on
+    :attr:`PrefetchOutcomeKind.DISPATCH_ALLOWED` (the downstream C6/C7 enqueue may
+    proceed); the primitive itself performs NO dispatch and invokes NO callback
+    (FIX-2 R3'). ``mandatory`` carries the mandatory content (current user/tool pairs)
+    unchanged on EVERY status -- a failed attach mutates no canonical state and never
+    silently drops pairs (REQ-05-55a/b)."""
     kind: PrefetchOutcomeKind
     reason: str
-    dispatched: bool
-    fallback: Optional[str]        # FALLBACK_MANDATORY_TAIL on degraded/failed, None on COMPLETED
+    dispatch_allowed: bool
+    fallback: Optional[str]        # FALLBACK_MANDATORY_TAIL on degraded/failed, None when allowed
     mandatory: Tuple[Dict[str, Any], ...]
     elapsed_ms: float
-    dispatch_decision: Any = None
 
 
 def run_prefetch(mandatory: Sequence[Dict[str, Any]], hard_cap: int,
                  stages: Sequence[Tuple[str, Callable[..., Any]]],
-                 deadline: AttachDeadline, dispatch: Callable[[], Any], *,
+                 deadline: AttachDeadline, *,
                  mandatory_size_tokens: Any, assembled_size_tokens: Any) -> PrefetchOutcome:
     """Bounded prefetch attach path (offline primitive; activation wiring is C6/C11).
 
@@ -536,20 +541,21 @@ def run_prefetch(mandatory: Sequence[Dict[str, Any]], hard_cap: int,
     Ordered steps -- first failure wins; the mandatory tail survives EVERY status:
 
     1. **gate** -- :func:`prefetch_gate`: mandatory token count > hard cap (or invalid /
-       unavailable parameters) -> ``TYPED_FAIL`` BEFORE any work and BEFORE provider
-       dispatch (no oversize, no silent drop; the legacy fail-open is not safe);
+       unavailable parameters) -> ``TYPED_FAIL`` BEFORE any work (no oversize, no silent
+       drop; the legacy fail-open is not safe);
     2. **stages** -- the lock + batch sqlite/read/render steps under the monotonic hard
        deadline (:func:`run_bounded_stages`): expiry/failure -> ``MANDATORY_TAIL``
-       (typed fallback = mandatory tail, never a silent drop, dispatch never attempted);
+       (typed fallback = mandatory tail, never a silent drop);
     3. **post-assembly token validation** -- :func:`post_assembly_gate`: the assembled
        request's total token count > hard cap (or invalid/unavailable) -> ``TYPED_FAIL``
-       BEFORE provider dispatch (an oversize never leaves the path, pairs preserved);
-    4. **dispatch** -- the injected dispatch callback is a NONBLOCKING ENQUEUE that
-       returns a typed allow/assemble decision: the provider dispatch itself lives OUTSIDE
-       the attach latency (the callback NEVER waits for the real LLM/provider response --
-       that is the C6/C7 wiring's contract). The decision is carried in
-       ``PrefetchOutcome.dispatch_decision``; a raise -> ``DISPATCH_FAILED`` (typed,
-       mandatory preserved).
+       (an oversize never leaves the path, pairs preserved);
+    4. **typed decision** -- if the deadline still holds: ``DISPATCH_ALLOWED`` (the
+       typed allow/assemble decision). FIX-2 R3': the primitive performs NO dispatch
+       and invokes NO callback -- an arbitrary dispatch callback inside the attach
+       primitive could run unbounded work and report success past the deadline (the
+       structural fix is that no such callback exists here). The actual nonblocking
+       enqueue lives DOWNSTREAM (C6/C7 wiring) AFTER run_prefetch returns; it must not
+       start once ``dispatch_allowed`` is False or the deadline has expired.
 
     The primitive mutates no caller/canonical state -- it only returns typed results
     (REQ-05-55a: a failed attach leaves canonical state untouched)."""
@@ -566,24 +572,16 @@ def run_prefetch(mandatory: Sequence[Dict[str, Any]], hard_cap: int,
                                deadline.elapsed_ms())
     agate = post_assembly_gate(assembled_size_tokens, hard_cap)
     if not agate.ok:
-        # post-assembly oversize/invalid/unavailable: reject BEFORE any dispatch
+        # post-assembly oversize/invalid/unavailable: reject BEFORE the allow decision
         return PrefetchOutcome(PrefetchOutcomeKind.TYPED_FAIL, agate.reason, False,
                                FALLBACK_MANDATORY_TAIL, tuple(mandatory),
                                deadline.elapsed_ms())
     if deadline.expired():
         # the clock may have moved between the stage check and here: fail closed --
-        # a provider dispatch must never start past the deadline
+        # the downstream enqueue must never be allowed to start past the deadline
         return PrefetchOutcome(PrefetchOutcomeKind.MANDATORY_TAIL,
-                               "deadline_exceeded:dispatch", False,
+                               "deadline_exceeded:decision", False,
                                FALLBACK_MANDATORY_TAIL, tuple(mandatory),
                                deadline.elapsed_ms())
-    try:
-        decision = dispatch()          # nonblocking enqueue: returns the typed decision,
-                                       # NEVER waits for the real provider response
-    except Exception as exc:
-        return PrefetchOutcome(PrefetchOutcomeKind.DISPATCH_FAILED,
-                               f"dispatch_error:{type(exc).__name__}", True,
-                               FALLBACK_MANDATORY_TAIL, tuple(mandatory),
-                               deadline.elapsed_ms())
-    return PrefetchOutcome(PrefetchOutcomeKind.COMPLETED, "completed", True, None,
-                           tuple(mandatory), deadline.elapsed_ms(), decision)
+    return PrefetchOutcome(PrefetchOutcomeKind.DISPATCH_ALLOWED, "dispatch_allowed",
+                           True, None, tuple(mandatory), deadline.elapsed_ms())
