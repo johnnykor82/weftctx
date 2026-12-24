@@ -71,6 +71,11 @@ DEFAULT_ATTACH_DEADLINE_MS = MAX_ATTACH_BUDGET_MS
 # Default probe pause of the bounded lock acquire (seconds).
 _DEFAULT_POLL_SECONDS = 0.01
 
+# Supported progress-handler interval cap (C4-R3a): the SQLite progress handler takes a
+# C signed int -- anything above INT_MAX overflows during handler setup (OverflowError),
+# so such values must be refused BEFORE any DB access, not fail late in setup.
+_MAX_PROGRESS_CYCLES = 2 ** 31 - 1
+
 
 # --- parameter validation (strict; NO NaN/bool coercion) ---------------------------------
 
@@ -374,19 +379,28 @@ def run_bounded_sqlite_read(conn: Any, sql: str, params: Sequence[Any] = (),
     * POST-READ expiry check (FIX-2 R5'): a read that COMPLETED past the bound is not
       success -- fail-closed even if the handler never fired.
 
-    ``progress_cycles`` must be a STRICT FINITE POSITIVE INT, validated BEFORE any DB
-    access (FIX-2 R5'): ``0``/negative/bool/non-int are REFUSED with ``ValueError``
+    ``progress_cycles`` must be a STRICT FINITE POSITIVE INT within the supported
+    range ``[1, _MAX_PROGRESS_CYCLES]``, validated BEFORE any DB access (FIX-2 R5' /
+    C4-R3a): ``0``/negative/bool/non-int/above-INT_MAX are REFUSED with ``ValueError``
     before the connection is touched -- ``cycles=0`` would DISABLE the progress handler
-    and turn the "bounded" read into an unbounded scan (the raw value is never echoed
-    into the log).
+    and a value above INT_MAX overflows the handler setup (OverflowError AFTER the
+    bounded busy_timeout was set, leaking it onto the connection). There is no silent
+    safe-default here: an unsupported value is a typed rejection (the raw value is
+    never echoed into the log).
+
+    The setup (bounded busy_timeout + progress handler) runs inside the protected
+    cleanup path (C4-R3a): a partial setup failure still restores ``busy_timeout``
+    and removes the handler -- no state spill on partial failure.
 
     Fail-closed when the deadline is unstarted or already consumed (the DB is not
     touched)."""
-    # FIX-2 R5': strict input validation FIRST -- rejected BEFORE the connection is touched
+    # FIX-2 R5' / C4-R3a: strict input validation FIRST -- rejected BEFORE the connection
+    # is touched (upper bound: handler setup above INT_MAX raises OverflowError late)
     if (isinstance(progress_cycles, bool) or not isinstance(progress_cycles, int)
-            or progress_cycles < 1):
-        logger.warning("progress_cycles of type %s is not a positive int; refusing the "
-                       "bounded read before any DB access", type(progress_cycles).__name__)
+            or progress_cycles < 1 or progress_cycles > _MAX_PROGRESS_CYCLES):
+        logger.warning("progress_cycles of type %s is not an int in [1, %d]; refusing "
+                       "the bounded read before any DB access",
+                       type(progress_cycles).__name__, _MAX_PROGRESS_CYCLES)
         raise ValueError("invalid_progress_cycles")
     if deadline is None or not deadline.started:
         raise BoundedDeadlineExceeded("deadline_not_started")
@@ -398,20 +412,25 @@ def run_bounded_sqlite_read(conn: Any, sql: str, params: Sequence[Any] = (),
     # save the connection's current busy_timeout: the temporary bounded value must not
     # spill onto the live shared connection (FIX-2 R5')
     prev_busy_timeout = int(conn.execute("PRAGMA busy_timeout").fetchone()[0])
-    conn.execute("PRAGMA busy_timeout = %d" % int(remaining_ms))
-
-    def _progress():
-        if deadline.expired():
-            raise BoundedDeadlineExceeded("deadline_exceeded:during_read")
-        return 0
-
-    # sqlite3 API-name shim (set_progress_handler(cb, cycles) vs setprogress_handler(cycles, cb))
-    if hasattr(conn, "set_progress_handler"):
-        conn.set_progress_handler(_progress, progress_cycles)
-    else:
-        conn.setprogress_handler(progress_cycles, _progress)
-    rows = None
+    handler_installed = False
     try:
+        # C4-R3a: the WHOLE setup (bounded busy_timeout + progress handler) lives inside
+        # the protected cleanup path -- a partial setup failure (e.g. the handler raising
+        # OverflowError) still restores busy_timeout: no state spill on partial failure.
+        conn.execute("PRAGMA busy_timeout = %d" % int(remaining_ms))
+
+        def _progress():
+            if deadline.expired():
+                raise BoundedDeadlineExceeded("deadline_exceeded:during_read")
+            return 0
+
+        # sqlite3 API-name shim (set_progress_handler(cb, cycles) vs setprogress_handler(cycles, cb))
+        if hasattr(conn, "set_progress_handler"):
+            conn.set_progress_handler(_progress, progress_cycles)
+        else:
+            conn.setprogress_handler(progress_cycles, _progress)
+        handler_installed = True
+        rows = None
         cur = conn.execute(sql, params)
         try:
             rows = cur.fetchall()
@@ -425,12 +444,24 @@ def run_bounded_sqlite_read(conn: Any, sql: str, params: Sequence[Any] = (),
         raise
     finally:
         # deactivate the handler AND restore busy_timeout: no late effect / state spill
-        # on the shared connection
-        if hasattr(conn, "set_progress_handler"):
-            conn.set_progress_handler(None, 0)
-        else:
-            conn.setprogress_handler(0, None)
-        conn.execute("PRAGMA busy_timeout = %d" % prev_busy_timeout)
+        # on the shared connection (C4-R3a: each step protected, so a failing
+        # deactivation cannot skip the busy_timeout restore)
+        if handler_installed:
+            try:
+                if hasattr(conn, "set_progress_handler"):
+                    conn.set_progress_handler(None, 0)
+                else:
+                    conn.setprogress_handler(0, None)
+            except Exception as exc:
+                # log the TYPE only: the original outcome must still propagate
+                logger.warning("progress-handler deactivation failed (type %s) on the "
+                               "exclusive read-only connection", type(exc).__name__)
+        try:
+            conn.execute("PRAGMA busy_timeout = %d" % prev_busy_timeout)
+        except Exception as exc:
+            # log the TYPE only: never mask the setup/read outcome with a cleanup error
+            logger.warning("busy_timeout restore failed (type %s) on the exclusive "
+                           "read-only connection", type(exc).__name__)
     # FIX-2 R5': post-read expiry check -- a read completing past the bound is failure,
     # never success (covers queries that finish between handler ticks)
     if deadline.expired():

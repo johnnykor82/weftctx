@@ -1215,7 +1215,8 @@ class TestStrictProgressCyclesAndNoStateSpill:
         conn.close()
 
     @pytest.mark.parametrize("cycles", [0, -1, True, False, "100", 1.5, None,
-                                        float("nan"), float("inf")])
+                                        float("nan"), float("inf"),
+                                        2 ** 31, 10 ** 20])   # C4-R3a: above INT_MAX
     def test_invalid_progress_cycles_rejected_before_any_db_access(self, cycles):
         conn = _RecordingConn()
         d = _started(200)
@@ -1273,3 +1274,80 @@ class TestStrictProgressCyclesAndNoStateSpill:
                 deadline=d, progress_cycles=50)
         assert conn.execute("SELECT 1").fetchone()[0] == 1   # handler deactivated after
         conn.close()
+
+
+# --- C4-R3a (Astra C3-C4-INDEPENDENT-REVIEW-18): supported progress_cycles upper bound +
+#     busy_timeout restore on partial setup failure --------------------------------------------------
+
+class TestC4R3aProgressCyclesBoundAndSetupCleanup:
+    """Independent repro (.a0-stand/review-18-YDBlpA/sqlite-parameter-review.log): an
+    unsupported POSITIVE progress_cycles (> INT_MAX) passed the R5' validation, then
+    raised OverflowError in the progress-handler setup -- which sat OUTSIDE the cleanup
+    path, so the bounded busy_timeout leaked onto the connection (repro: 1000 -> 49).
+    C4-R3a: the supported range [1, INT_MAX] is enforced BEFORE any DB access, and the
+    whole setup runs inside the protected restore path (busy_timeout always restored)."""
+
+    def test_too_large_positive_cycles_rejected_before_db_access_real_conn(self):
+        # in-memory SELECT 1 with busy_timeout=1000: the repro value must be a typed
+        # rejection and the connection state must be EXACTLY as before
+        conn = sqlite3.connect(":memory:")
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("PRAGMA busy_timeout = 1000")
+        d = AttachDeadline(50).start()
+        with pytest.raises(ValueError) as ei:
+            run_bounded_sqlite_read(conn, "SELECT 1", deadline=d,
+                                    progress_cycles=2 ** 31)
+        assert "invalid_progress_cycles" in str(ei.value)
+        # busy_timeout UNCHANGED: the bounded value was never set, no state spilled
+        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 1000
+        conn.close()
+
+    def test_bound_itself_accepted_real_in_memory(self):
+        # the supported bound itself is a valid positive int: normal read + full restore
+        conn = sqlite3.connect(":memory:")
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("PRAGMA busy_timeout = 1000")
+        d = AttachDeadline(50).start()
+        rows = run_bounded_sqlite_read(conn, "SELECT 1", deadline=d,
+                                       progress_cycles=mod._MAX_PROGRESS_CYCLES)
+        assert rows == [(1,)]
+        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 1000  # restored
+        conn.close()
+
+    def test_handler_setup_failure_restores_busy_timeout_no_spill(self):
+        # simulated setup exception (the repro: OverflowError in the handler setup):
+        # cleanup must restore busy_timeout to the ORIGINAL value -- state never spills
+        conn = _RecordingConn(prev_busy_timeout=1000)
+
+        def boom(cb, cycles):
+            raise OverflowError("signed integer is greater than maximum")
+
+        conn.set_progress_handler = boom
+        d = _started(50)                          # the bounded SET would use ~50 ms
+        with pytest.raises(OverflowError):
+            run_bounded_sqlite_read(conn, "SELECT 1", deadline=d)
+        # the bounded SET happened ... then cleanup restored the ORIGINAL value last
+        assert any(s.startswith("PRAGMA busy_timeout = ") for s in conn.executed)
+        assert conn.executed[-1] == "PRAGMA busy_timeout = 1000"
+        assert conn.queries == []                 # the query never ran
+        assert conn.handler_sets == []            # no handler was ever installed
+
+    def test_handler_deactivation_failure_does_not_block_busy_timeout_restore(self):
+        # a failing deactivation must not skip the busy_timeout restore (each cleanup
+        # step is protected): the read outcome stands, the connection state is restored
+        conn = _RecordingConn(prev_busy_timeout=1000)
+        real = conn.set_progress_handler
+        installed = {"v": False}
+
+        def flaky(cb, cycles):
+            if cb is None:                        # the deactivation call
+                raise sqlite3.DatabaseError("simulated deactivation failure")
+            installed["v"] = True
+            real(cb, cycles)
+
+        conn.set_progress_handler = flaky
+        d = _started(50)
+        rows = run_bounded_sqlite_read(conn, "SELECT 1", deadline=d)
+        assert rows == ((1,),)                    # the read itself succeeded
+        assert installed["v"]
+        assert conn.executed[-1] == "PRAGMA busy_timeout = 1000"   # restore still ran
