@@ -1,0 +1,472 @@
+"""SPEC-WEFTCTX-05 C1: the shared prepare->try_attach contract (text + voice).
+
+ONE common mechanism, no second queue (DEC-05-06). This module is the *pure typed
+contract* foundation. Redesigned per Astra r1 independent review (5 blockers) BEFORE
+C2, so later steps are not built on a wrong contract:
+
+  B1  successor claim -- a packet is prepared against the PREVIOUS committed admission
+      (source snapshot: UID N + monotonic admission ordinal), NEVER a guessed future UID.
+      At the admission of N+1 the ready packet is claimed atomically by its *immediate
+      successor* (same profile/session/scope, exact source watermark, known predecessor),
+      which binds the actual new UID + generation/CAS. Retries of the same UID revalidate
+      (idempotent); N+2 / ordinal gap is stale (never late); a cancelled/failed intervening
+      turn consumes the opportunity (predecessor mismatch).
+  B2  deadline measures the *try_attach operation* duration (monotonic op_start/op_now,
+      checked per stage), NOT the packet age. A packet prepared minutes earlier still
+      attaches within the bound; an expired *operation* degrades to tail-only even if the
+      packet is fresh. Packet age/TTL, if ever needed, is a separate concern -- not 200ms.
+  B3  the live authoritative ``TurnContext`` (actual profile/scope/session/source_mode/
+      anchor/prefix/watermark/revisions) is validated separately from the prepared source
+      snapshot. Cross profile/session/scope/source, a changed anchor/prefix/cycle/model/
+      route, or an older/unknown/error ACL/forget revision all fail closed. Policy resolves
+      from the LIVE source_mode, not the packet's.
+  B4  ``AttachStatus`` is a plain Enum (fieldless members must NOT compare equal); the
+      override is materialized ONLY for a passing result and ONLY from the *validated*
+      ``attached_refs`` subset (never all packet refs); ``CandidateRef.meta`` carries a hint
+      HASH, never raw hint text (a hint may contain a user snippet).
+  B5  the attach budget is capped at ``MAX_ATTACH_BUDGET_MS`` (200, gate note 3: lower is
+      valid, higher is not a hidden expansion) with a typed safe fallback; an arbitrary
+      forged large budget cannot extend it. C1 enforces the cap + fake clock; C4 enforces
+      the real monotonic timing.
+
+Boundary with later C tasks (this module stays store-free so it is unit testable now):
+  * C6 wires real ``select()`` retrieval into ``prepare`` (heavy work runs there, isolated).
+  * C7 wires ACL/forget + CAS generation to the real store and does ref-level rights
+    revalidation; the generation bound here is the CAS token C7 commits against.
+  * C10 (host adapter) supplies the durable-success bool + trusted source-mode capture and
+    the monotonic admission ordinal / predecessor wiring.
+
+Invariants (approved SPEC r4, immutable): candidate refs are metadata-only BEFORE attach;
+a materialized canonical override is produced ONLY after rights/CAS pass and the actual
+materialization is confirmed; the packet targets exactly the next *admitted* user-turn and
+is never attached late; a failed attach never mutates canonical state; retry of the same
+turn is idempotent; no exactly-once claim for external tool effects.
+"""
+from __future__ import annotations
+
+import enum
+import hashlib
+import time
+from dataclasses import dataclass
+from typing import Any, Dict, Optional, Sequence, Tuple
+
+__all__ = [
+    "MAX_ATTACH_BUDGET_MS", "REVISION_UNKNOWN",
+    "SourceMode", "AssemblyMode", "TurnContext", "SourceSnapshot", "CandidateRef",
+    "PreparedPacket", "AttachStatus", "ClaimResult", "AttachResult", "PolicyConfig",
+    "PolicyDecision", "resolve_policy", "next_generation_id", "build_candidate_refs",
+    "claim_packet", "materialize_override", "prepare", "try_attach",
+]
+
+# Gate note 3: hard attach bound for the initial prefetch rollout. Lower is valid; higher
+# is NOT a hidden expansion -- the contract clamps to this (B5). C4 enforces real timing.
+MAX_ATTACH_BUDGET_MS = 200
+# Sentinel for an unknown/error ACL/forget revision -> fail closed (B3).
+REVISION_UNKNOWN = -1
+
+
+class SourceMode(enum.Enum):
+    """Trusted per-turn classification of how the user message arrived.
+
+    Captured from trusted Gateway/Hermes per-turn metadata BEFORE ``_voice_turn_pending``
+    is consumed (C10). Never inferred from message text, profile, or env (ADR-C-01).
+    Missing/unknown/old host -> ``UNKNOWN`` -> legacy inline behaviour.
+    """
+    EXPLICIT_TEXT = "explicit_text"
+    VOICE = "voice"
+    UNKNOWN = "unknown"
+
+    @classmethod
+    def parse(cls, value: Any) -> "SourceMode":
+        if isinstance(value, cls):
+            return value
+        if isinstance(value, str):
+            try:
+                return cls(value.strip().lower())
+            except ValueError:
+                return cls.UNKNOWN
+        return cls.UNKNOWN
+
+
+class AssemblyMode(enum.Enum):
+    """Algorithm mode (C5 config feeds these). Gate note 1 semantics:
+
+    * ``inline``   = legacy synchronous retrieval (the old path);
+    * ``shadow``   = legacy plus a bounded non-canonical experiment (no canonical effect);
+    * ``prefetch`` = try_attach with safe fallback (the only mode that materializes);
+    * ``off``      = disable C optional retrieval/background (NOT mandatory history/safety,
+                     archival, or manual search -- those stay intact).
+    """
+    INLINE = "inline"
+    SHADOW = "shadow"
+    PREFETCH = "prefetch"
+    OFF = "off"
+
+    @classmethod
+    def parse(cls, value: Any) -> Optional["AssemblyMode"]:
+        if isinstance(value, cls):
+            return value
+        if isinstance(value, str):
+            try:
+                return cls(value.strip().lower())
+            except ValueError:
+                return None
+        return None
+
+
+@dataclass(frozen=True)
+class TurnContext:
+    """Authoritative typed immutable per-turn context (ADR-C-01, PLAN §1.1).
+
+    Used BOTH as the *source* snapshot at ``prepare`` (the previous committed admission N)
+    and as the *live* admission at ``try_attach`` (the newly admitted N+1). Every field is
+    supplied by the authoritative host/runtime path -- never guessed from message text.
+    Immutable: a model/route change produces a new context and invalidates old packets.
+    """
+    profile_id: str                 # actual security/host profile (NOT text/voice)
+    host_scope: str                 # host scope (gui/profile/...) -- distinct from source_mode
+    session_id: str                 # durable session id
+    durable_uid: str                # this admission's UID; tool/retry steps are NOT a new UID
+    predecessor_uid: Optional[str]  # UID of the previous admitted turn (None for the first)
+    admission_ordinal: int          # monotonic durable admission ordinal (B1 successor claim)
+    source_mode: SourceMode         # explicit_text | voice | unknown (trusted metadata)
+    cycle_id: int                   # WeftCtx assembly cycle
+    anchor_key: str                 # cycle anchor identity key
+    prefix_keys: Tuple[str, ...]    # sent_keys watermark boundary
+    model: str                      # model id at admission
+    route: str                      # route/effort at admission
+    acl_revision: int               # ACL revision (REVISION_UNKNOWN = unknown/error)
+    forget_revision: int            # forget revision (REVISION_UNKNOWN = unknown/error)
+    watermark_high: int             # H
+    watermark_low: int              # L
+    hard_max: int                   # hard cap
+    turn_id: str                    # stable host-generated turn/admission id
+
+    def identity(self) -> str:
+        """Stable identity of this turn's authority (model/route included -> invalidation)."""
+        return hashlib.sha256(
+            f"{self.session_id}|{self.durable_uid}|{self.cycle_id}|{self.model}|{self.route}".encode("utf-8")
+        ).hexdigest()[:20]
+
+
+@dataclass(frozen=True)
+class SourceSnapshot:
+    """Immutable snapshot of the PREDECESSOR (committed N) admission a packet was prepared
+    for (B1). Holds no future UID -- the successor is bound at claim time from the live
+    admission, never guessed."""
+    profile_id: str
+    host_scope: str
+    session_id: str
+    source_uid: str
+    source_ordinal: int
+    source_mode: SourceMode
+    cycle_id: int
+    anchor_key: str
+    prefix_keys: Tuple[str, ...]
+    model: str
+    route: str
+    acl_revision: int
+    forget_revision: int
+
+    @classmethod
+    def from_context(cls, tc: "TurnContext") -> "SourceSnapshot":
+        return cls(profile_id=tc.profile_id, host_scope=tc.host_scope, session_id=tc.session_id,
+                   source_uid=tc.durable_uid, source_ordinal=tc.admission_ordinal,
+                   source_mode=tc.source_mode, cycle_id=tc.cycle_id, anchor_key=tc.anchor_key,
+                   prefix_keys=tc.prefix_keys, model=tc.model, route=tc.route,
+                   acl_revision=tc.acl_revision, forget_revision=tc.forget_revision)
+
+
+@dataclass(frozen=True)
+class CandidateRef:
+    """A reference to a recalled event -- metadata ONLY, never canonical content (B4: meta
+    carries a hint HASH, never raw hint text). ``missing`` marks an unresolvable ref (drives
+    PARTIAL attach, AC-05-33b); it is never silently dropped and never blocks the tail."""
+    event_id: str
+    message_key: str
+    missing: bool = False
+    meta: Tuple[Tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True)
+class PreparedPacket:
+    """Immutable candidate packet produced by ``prepare`` (refs-only, no canonical effect).
+    The CAS generation is NOT here -- it is bound at a successful successor claim (B1)."""
+    source: SourceSnapshot
+    refs: Tuple[CandidateRef, ...]
+    heavy_done: bool            # heavy prepare (extraction/sort/topic-embeddings) completed
+    created_at: float
+
+
+class AttachStatus(enum.Enum):
+    """Attach outcome. PLAIN Enum (B4): fieldless members must NOT compare equal -- a
+    ``@dataclass`` here would make every member equal and let NONE/TAIL_ONLY slip past the
+    ``not in (FULL, PARTIAL)`` materialization guard, producing a fake canonical override."""
+    FULL = "full"
+    PARTIAL = "partial"
+    TAIL_ONLY = "tail_only"
+    NONE = "none"
+
+
+@dataclass(frozen=True)
+class ClaimResult:
+    """Outcome of the atomic successor claim (B1). On success carries the bound generation
+    (CAS token) + the actual new UID; on failure a specific reason (no guess, no late)."""
+    ok: bool
+    reason: str
+    bound_generation: Optional[str] = None
+    bound_uid: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class AttachResult:
+    """Outcome of ``try_attach``. ``attached_refs`` is the VALIDATED subset (event ids);
+    ``override`` stays None unless a later confirmed materialization produces it (C7).
+    A failed/None/TAIL_ONLY result never carries an override and never mutated canonical
+    state (REQ-05-55a)."""
+    status: AttachStatus
+    reason: str
+    attached_refs: Tuple[str, ...] = ()
+    generation: Optional[str] = None     # bound CAS generation on a successful claim
+    bound_uid: Optional[str] = None      # the actual successor UID bound at claim
+    override: Optional[Dict[str, Any]] = None
+
+
+@dataclass(frozen=True)
+class PolicyConfig:
+    """C5 config slice used for policy resolution (gate note 1: ``voice_enabled`` is a
+    separate opt-in boolean, default false, distinct from the algorithm mode)."""
+    voice_enabled: bool
+    mode_text: str
+    mode_voice: str
+
+
+@dataclass(frozen=True)
+class PolicyDecision:
+    mode: AssemblyMode
+    optional_allowed: bool      # True only for shadow/prefetch with the policy explicitly on
+    reason: str
+
+
+# --- policy resolution (gate note 1; B3: resolves from the LIVE source_mode) -----------
+
+def resolve_policy(source_mode: SourceMode, config: PolicyConfig) -> PolicyDecision:
+    """Resolve the effective mode + whether optional retrieval may run.
+
+    A *voice-specific* feature is gated by the separate ``voice_enabled`` opt-in boolean
+    (default false), NOT by ``mode_voice``. When ``voice_enabled`` is false (or the mode is
+    unknown), voice behaves as **legacy inline** regardless of ``mode_voice``. Text defaults
+    to inline. An explicitly enabled ``off`` is a deliberate optional-memory suppression --
+    not a silent default and not golden-equal to inline retrieval. Mnemosyne ``skip_voice``
+    is a separate toggle, independent of this WeftCtx voice opt-in (C10/C12a).
+    """
+    if source_mode is SourceMode.VOICE:
+        if not config.voice_enabled:
+            return PolicyDecision(AssemblyMode.INLINE, False, "voice_disabled_legacy_inline")
+        mode = AssemblyMode.parse(config.mode_voice)
+        if mode is None:
+            return PolicyDecision(AssemblyMode.INLINE, False, "voice_mode_unknown_legacy_inline")
+    elif source_mode is SourceMode.EXPLICIT_TEXT:
+        mode = AssemblyMode.parse(config.mode_text)
+        if mode is None:
+            return PolicyDecision(AssemblyMode.INLINE, False, "text_mode_unknown_legacy_inline")
+    else:  # UNKNOWN -> legacy inline
+        return PolicyDecision(AssemblyMode.INLINE, False, "source_unknown_legacy_inline")
+
+    optional_allowed = mode in (AssemblyMode.SHADOW, AssemblyMode.PREFETCH)
+    return PolicyDecision(mode, optional_allowed, f"mode_{mode.value}")
+
+
+# --- CAS generation token --------------------------------------------------------------
+
+def next_generation_id(session_id: str, turn_id: str, cycle_id: int) -> str:
+    """Deterministic CAS token for an admitted turn. Idempotent: retrying the same
+    (session, turn, cycle) yields the same generation, so a retry commits the same
+    materialization rather than replaying side effects. Bound at claim from the LIVE
+    admission (B1) -- never from a guessed future UID."""
+    return hashlib.sha256(f"{session_id}|{turn_id}|{cycle_id}".encode("utf-8")).hexdigest()[:24]
+
+
+# --- candidate refs (refs-only; heavy retrieval is C6) ---------------------------------
+
+def build_candidate_refs(events: Sequence[Dict[str, Any]], hint: str,
+                         limit: int) -> Tuple[CandidateRef, ...]:
+    """Project retrieved events into metadata-only candidate refs (no canonical content).
+
+    B4: the hint is stored as a HASH prefix, never raw text -- a hint may contain a user
+    snippet. An event whose id cannot be resolved is marked ``missing`` (drives PARTIAL,
+    never a silent drop)."""
+    hint_tag: Tuple[Tuple[str, str], ...] = ()
+    if hint:
+        hint_tag = (("hint_sha", hashlib.sha256(hint.encode("utf-8")).hexdigest()[:12]),)
+    refs = []
+    for ev in events[: max(0, limit)]:
+        event_id = str(ev.get("event_id") or "")
+        message_key = str(ev.get("message_key") or "")
+        missing = not event_id
+        meta: list = []
+        for k in ("score", "source", "cycle_id"):
+            if k in ev:
+                meta.append((k, str(ev[k])))
+        refs.append(CandidateRef(event_id=event_id, message_key=message_key,
+                                 missing=missing, meta=tuple(meta) + hint_tag))
+    return tuple(refs)
+
+
+# --- B1: the atomic successor claim (pure) ---------------------------------------------
+
+def _prefix_consistent(src: SourceSnapshot, live: "TurnContext") -> bool:
+    """The source watermark must have grown by append-only: the packet's ``prefix_keys``
+    remain a prefix of the live ``prefix_keys``. A rebuild/rewrite invalidates this (a
+    genuine rebuild needs a separate correct candidate, never a blind reuse)."""
+    n = len(src.prefix_keys)
+    return tuple(live.prefix_keys[:n]) == src.prefix_keys
+
+
+def claim_packet(packet: PreparedPacket, live: "TurnContext") -> ClaimResult:
+    """Atomically claim ``packet`` for the newly admitted ``live`` turn (B1).
+
+    The packet is keyed on the predecessor (committed N); the actual successor UID (N+1) is
+    bound here from the live admission -- never guessed. Fails closed (no late attach) on:
+    ordinal gap / N+2 (``not_immediate_successor``), intervening cancelled/failed turn
+    (``predecessor_mismatch``), cross profile/session/scope, source-mode change, invalid
+    watermark/prefix (rebuild), or changed anchor/cycle/model/route."""
+    src = packet.source
+    # immediate successor: ordinal exactly +1 (a gap means an intervening turn consumed it)
+    if live.admission_ordinal != src.source_ordinal + 1:
+        return ClaimResult(False, "not_immediate_successor")
+    # known predecessor: the live turn's predecessor is the packet's source UID
+    if live.predecessor_uid != src.source_uid:
+        return ClaimResult(False, "predecessor_mismatch")
+    # same profile / session / scope (B3: no cross-boundary attach)
+    if (live.profile_id != src.profile_id or live.session_id != src.session_id
+            or live.host_scope != src.host_scope):
+        return ClaimResult(False, "cross_profile_session_scope")
+    # source mode must not change across the claim (text<->voice -> drop)
+    if live.source_mode is not src.source_mode:
+        return ClaimResult(False, "source_mode_changed")
+    # exact source watermark (append-only prefix continuity)
+    if not _prefix_consistent(src, live):
+        return ClaimResult(False, "watermark_prefix_invalid")
+    # anchor / cycle / model / route exact (B3)
+    if live.anchor_key != src.anchor_key:
+        return ClaimResult(False, "anchor_changed")
+    if live.cycle_id != src.cycle_id:
+        return ClaimResult(False, "cycle_changed")
+    if live.model != src.model or live.route != src.route:
+        return ClaimResult(False, "model_route_changed")
+    bound = next_generation_id(live.session_id, live.turn_id, live.cycle_id)
+    return ClaimResult(True, "claimed", bound_generation=bound, bound_uid=live.durable_uid)
+
+
+# --- the bounded, fail-closed attach ---------------------------------------------------
+
+def try_attach(packet: PreparedPacket, live: "TurnContext", config: PolicyConfig,
+               live_tail: Sequence[Dict[str, Any]], budget_ms: float,
+               op_start: float, op_now: Optional[float] = None) -> AttachResult:
+    """Bounded, fail-closed attach decision at the successor admission. Pure: no I/O, no
+    canonical mutation. Ordered gates (first failure wins):
+
+    1. successor claim (B1)        -- immediate successor, known predecessor, no cross/late;
+    2. policy on LIVE source_mode  (B3/gate note 1) -- optional retrieval must be allowed;
+    3. deadline = OPERATION duration (B2), budget capped at MAX_ATTACH_BUDGET_MS (B5);
+    4. readiness                   -- never wait for unready heavy (early N+1 -> tail-only);
+    5. ACL/forget revisions        (B3) -- fail closed on revert / unknown / error;
+    6. refs                        -- PARTIAL on some missing, NONE on none, TAIL_ONLY all.
+
+    Returns an :class:`AttachResult`; ``override`` is left None -- materialization is C7's
+    confirmed step (:func:`materialize_override` builds it only from the validated subset)."""
+    if op_now is None:
+        op_now = time.monotonic()
+    src = packet.source
+
+    # 1. successor claim (B1)
+    claim = claim_packet(packet, live)
+    if not claim.ok:
+        return AttachResult(AttachStatus.NONE, claim.reason)
+
+    # 2. policy on the LIVE source_mode (B3)
+    policy = resolve_policy(live.source_mode, config)
+    if not policy.optional_allowed:
+        return AttachResult(AttachStatus.NONE, policy.reason,
+                            generation=claim.bound_generation, bound_uid=claim.bound_uid)
+    if policy.mode is AssemblyMode.SHADOW:
+        # shadow runs a bounded non-canonical experiment -- it must NOT materialize canonical
+        return AttachResult(AttachStatus.NONE, "shadow_noncanonical_no_attach",
+                            generation=claim.bound_generation, bound_uid=claim.bound_uid)
+
+    # 3. deadline = OPERATION duration (B2), budget clamped (B5: no forged expansion)
+    effective_budget = min(float(budget_ms), float(MAX_ATTACH_BUDGET_MS))
+    if effective_budget <= 0 or (op_now - op_start) * 1000.0 > effective_budget:
+        return AttachResult(AttachStatus.TAIL_ONLY, "deadline_exceeded_tail_only",
+                            generation=claim.bound_generation, bound_uid=claim.bound_uid)
+
+    # 4. readiness: do not wait for unready heavy (early N+1 not ready -> never late)
+    if not packet.heavy_done:
+        return AttachResult(AttachStatus.TAIL_ONLY, "prepare_not_ready_tail_only",
+                            generation=claim.bound_generation, bound_uid=claim.bound_uid)
+
+    # 5. ACL/forget revisions authoritative (B3): fail closed on revert / unknown / error
+    if (live.acl_revision < src.acl_revision or live.acl_revision == REVISION_UNKNOWN
+            or live.forget_revision < src.forget_revision
+            or live.forget_revision == REVISION_UNKNOWN):
+        return AttachResult(AttachStatus.NONE, "acl_forget_fail_closed",
+                            generation=claim.bound_generation, bound_uid=claim.bound_uid)
+
+    # 6. refs: PARTIAL on some missing, NONE on none valid, TAIL_ONLY on all missing
+    if not packet.refs:
+        return AttachResult(AttachStatus.NONE, "no_refs",
+                            generation=claim.bound_generation, bound_uid=claim.bound_uid)
+    valid = [r for r in packet.refs if not r.missing and r.event_id]
+    if not valid:
+        return AttachResult(AttachStatus.TAIL_ONLY, "all_refs_missing_tail_only",
+                            generation=claim.bound_generation, bound_uid=claim.bound_uid)
+    status = AttachStatus.FULL if len(valid) == len(packet.refs) else AttachStatus.PARTIAL
+    return AttachResult(status, "ok", attached_refs=tuple(r.event_id for r in valid),
+                        generation=claim.bound_generation, bound_uid=claim.bound_uid)
+
+
+def materialize_override(packet: PreparedPacket, live_tail: Sequence[Dict[str, Any]],
+                         result: AttachResult) -> Optional[Dict[str, Any]]:
+    """Build the canonical override dict ONLY for a passing attach (FULL/PARTIAL), using the
+    VALIDATED ``attached_refs`` subset (B4) -- never all packet refs. C7 persists it as the
+    actual confirmed materialization after ref-level rights. Returns None for NONE/TAIL_ONLY
+    or an empty subset, so a failed/forged/mismatched pure result never yields a fake
+    canonical override (REQ-05-55a)."""
+    if result.status not in (AttachStatus.FULL, AttachStatus.PARTIAL):
+        return None
+    if not result.attached_refs:
+        return None
+    attached = set(result.attached_refs)
+    chosen = [r for r in packet.refs if r.event_id in attached and not r.missing]
+    if not chosen:
+        return None
+    src = packet.source
+    return {
+        "role": "user",
+        "generation_id": result.generation,
+        "durable_uid": result.bound_uid,
+        "cycle_id": src.cycle_id,
+        "source_mode": src.source_mode.value,
+        "status": result.status.value,
+        "refs": [
+            {"event_id": r.event_id, "message_key": r.message_key, "meta": dict(r.meta)}
+            for r in chosen
+        ],
+    }
+
+
+# --- contract entry points (thin; C6/C7 supply retrieval + store state) ----------------
+
+def prepare(source: "TurnContext", events: Sequence[Dict[str, Any]], hint: str,
+            limit: int, now: Optional[float] = None) -> PreparedPacket:
+    """Build the ref-only candidate packet for the *previous committed* admission ``source``
+    (no canonical mutation, no future UID). C6 supplies ``events`` from real retrieval (heavy
+    work runs here, isolated, off the request path). The CAS generation is bound later, at a
+    successful successor claim (B1)."""
+    if now is None:
+        now = time.monotonic()
+    refs = build_candidate_refs(events, hint, limit)
+    heavy_done = bool(events)
+    return PreparedPacket(source=SourceSnapshot.from_context(source), refs=refs,
+                          heavy_done=heavy_done, created_at=now)
