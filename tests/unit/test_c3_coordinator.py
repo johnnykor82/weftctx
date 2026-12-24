@@ -1,0 +1,449 @@
+"""SPEC-WEFTCTX-05 C3: shared heavy coordinator — machine-wide fail-closed cap=1.
+
+OFFLINE synthetic coverage (ADR-C-03 + ADR-C-09; REQ-05-22/23/56; NO heavy
+inference): the cap=1 semaphore across processes AND profiles/databases,
+lock/state errors denying heavy (fail-closed, never fail-open), crash/unknown
+remote end quarantining the permit (flock free is NOT a release), recovery
+ONLY after authoritative completion, queued+active foreground blocking
+admission (AC-05-23b), the latest-only text marker (AC-05-22a), voice
+busy->skip with 0 pending (AC-05-22b), isolated cooperative cancellation with
+no global kill (AC-05-56b offline proxy), and the registered machine-wide
+namespace.
+
+LIVE-GATED (NOT run here, agreed window only): AC-05-23a/c (cap=1 multiprocess
+LIVE + foreground no-regression), AC-05-56a (semaphore=1 live, slot after the
+actual worker end). Offline runs below never substitute those results.
+"""
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+import pytest
+
+from weftctx import coordinator as CM
+from weftctx.coordinator import (
+    HeavyCoordinator, HeavyOutcome, CoordinatorError, coordinator_home,
+    REASON_BAD_REQUEST, REASON_BUSY, REASON_DISABLED, REASON_FOREGROUND,
+    REASON_LOCK_ERROR, REASON_OK, REASON_QUARANTINED, REASON_STATE_ERROR,
+)
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+EVIDENCE = "provider-task=synthetic;status=finished"
+
+
+@pytest.fixture()
+def coord(tmp_path):
+    return HeavyCoordinator(str(tmp_path / "ns"))
+
+
+# --------------------------------------------------------------- child scripts
+
+CHILD_RACE = """
+import sys
+from weftctx.coordinator import HeavyCoordinator, HeavyOutcome
+state_dir, kind, profile, db = sys.argv[1:5]
+coord = HeavyCoordinator(state_dir)
+d = coord.admit(kind, profile_id=profile, db_path=db)
+print(("ALLOWED" if d.allowed else "DENIED:" + d.reason), d.job_id, flush=True)
+if d.allowed:
+    line = sys.stdin.readline().strip()
+    if line == "go":
+        ok = coord.complete(d.job_id, HeavyOutcome.COMPLETED, sys.argv[5])
+        print("COMPLETED" if ok else "COMPLETE-FAILED", flush=True)
+"""
+
+CHILD_ONCE = """
+import sys
+from weftctx.coordinator import HeavyCoordinator, HeavyOutcome
+state_dir, kind, profile, db = sys.argv[1:5]
+coord = HeavyCoordinator(state_dir)
+d = coord.admit(kind, profile_id=profile, db_path=db)
+if d.allowed:
+    ok = coord.complete(d.job_id, HeavyOutcome.COMPLETED, sys.argv[5])
+    print("ALLOWED-COMPLETED" if ok else "COMPLETE-FAILED", flush=True)
+else:
+    print("DENIED:" + d.reason, flush=True)
+"""
+
+CHILD_CRASH = """
+import sys, time
+from weftctx.coordinator import HeavyCoordinator
+coord = HeavyCoordinator(sys.argv[1])
+d = coord.admit("text", profile_id="prof-crash", db_path="/stand/crash.db")
+assert d.allowed, d.reason
+print(d.job_id, flush=True)
+time.sleep(60)
+"""
+
+
+def _spawn(script, state_dir, kind, profile, db, evidence=EVIDENCE):
+    env = {key: value for key, value in os.environ.items()
+           if key.upper() not in {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "PYTHONPATH"}}
+    return subprocess.Popen(
+        [sys.executable, "-c", script, state_dir, kind, profile, db, evidence],
+        cwd=ROOT, env=env, stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+
+# --------------------------------------------- (1) cap=1 in-process (8 threads)
+
+
+def test_eight_threads_share_one_slot(coord):
+    results = []
+    barrier = threading.Barrier(8)
+
+    def worker(index):
+        barrier.wait()
+        results.append(coord.admit("text", profile_id=f"prof-{index}",
+                                   db_path=f"/stand/db-{index}.db"))
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+
+    allowed = [row for row in results if row.allowed]
+    assert len(results) == 8
+    assert len(allowed) == 1                      # the cap holds in-process too
+    assert all(row.reason == REASON_BUSY for row in results if not row.allowed)
+
+
+# ------------------------------- (2) cap=1 across processes, profiles AND databases
+
+
+def test_cap_one_across_processes_profiles_and_databases(tmp_path):
+    state_dir = str(tmp_path / "ns")
+    children = [
+        _spawn(CHILD_RACE, state_dir, "text", "prof-a", str(tmp_path / "db-a" / "plugin.db")),
+        _spawn(CHILD_RACE, state_dir, "text", "prof-b", str(tmp_path / "db-b" / "plugin.db")),
+        _spawn(CHILD_RACE, state_dir, "text", "prof-c", str(tmp_path / "db-c" / "plugin.db")),
+    ]
+    try:
+        first_lines = []
+        for child in children:
+            line = child.stdout.readline().strip()   # type: ignore[union-attr]
+            assert line, child.stderr.read()
+            first_lines.append(line)
+        allowed = [line for line in first_lines if line.startswith("ALLOWED")]
+        denied = [line for line in first_lines if line.startswith("DENIED:")]
+        assert len(allowed) == 1                    # machine-wide cap=1 across the three
+        assert len(denied) == 2
+        assert all("busy" in line for line in denied)
+
+        # The holder keeps the slot until it reports an authoritative completion.
+        holder = children[first_lines.index(allowed[0])]
+        assert holder.stdin is not None
+        holder.stdin.write("go\n")
+        holder.stdin.flush()
+        stdout, stderr = holder.communicate(timeout=60)   # communicate closes stdin
+        assert holder.returncode == 0, stderr
+        assert "COMPLETED" in stdout
+
+        # After the authoritative completion the namespace is free again — for
+        # ANY process/profile/database (a fourth one is admitted now).
+        fourth = _spawn(CHILD_ONCE, state_dir, "voice", "prof-d",
+                        str(tmp_path / "db-d" / "plugin.db"))
+        stdout, stderr = fourth.communicate(timeout=60)
+        assert fourth.returncode == 0, stderr
+        assert "ALLOWED-COMPLETED" in stdout
+
+        # The completed job left no permit record behind.
+        after = HeavyCoordinator(state_dir).snapshot()
+        assert after["permits"] == {}
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=10)
+
+
+# -------------------------------------------------- (3) machine-wide namespace
+
+
+def test_namespace_is_one_registered_machine_wide_folder(monkeypatch, tmp_path):
+    monkeypatch.setenv("WEFTCTX_HOME", str(tmp_path / "home"))
+    assert coordinator_home() == os.path.join(str(tmp_path / "home"), "heavy-coordinator")
+    monkeypatch.delenv("WEFTCTX_HOME")
+    assert coordinator_home() == os.path.join(os.path.expanduser("~/.weftctx"),
+                                              "heavy-coordinator")
+
+
+def test_cross_profiles_databases_share_one_namespace_in_process(coord):
+    first = coord.admit("text", profile_id="prof-1", db_path="/stand/db1/plugin.db")
+    assert first.allowed and first.reason == REASON_OK
+    # A second coordinator instance, another profile AND another database:
+    # same machine-wide namespace -> the cap is shared (not a per-db folder).
+    second = HeavyCoordinator(coord.state_dir)
+    denied = second.admit("text", profile_id="prof-2", db_path="/stand/db2/plugin.db")
+    assert not denied.allowed and denied.reason == REASON_BUSY
+    assert coord.complete(first.job_id, HeavyOutcome.COMPLETED, EVIDENCE)
+    assert second.admit("text", profile_id="prof-2",
+                        db_path="/stand/db2/plugin.db").allowed
+
+
+# ------------------------------------------------- (4) lock errors fail closed
+
+
+def test_lock_errors_deny_heavy_and_never_fail_open(coord, monkeypatch):
+    def broken_flock(*args, **kwargs):
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(CM.fcntl, "flock", broken_flock)
+    decision = coord.admit("text", profile_id="prof-1")
+    assert not decision.allowed and decision.reason == REASON_LOCK_ERROR
+    with pytest.raises(CoordinatorError):
+        coord.signal_foreground("op-1", "active")
+
+
+def test_mutex_timeout_denies_heavy(coord, monkeypatch):
+    monkeypatch.setattr(CM, "MUTEX_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(CM, "MUTEX_PAUSE_SECONDS", 0.005)
+    # Hold the namespace mutex from this process: every admit must time out.
+    os.makedirs(coord.state_dir, mode=0o700, exist_ok=True)
+    handle = open(os.path.join(coord.state_dir, "state.lock"), "a", encoding="utf-8")
+    CM.fcntl.flock(handle.fileno(), CM.fcntl.LOCK_EX)
+    try:
+        started = time.monotonic()
+        decision = coord.admit("text", profile_id="prof-1")
+        elapsed = time.monotonic() - started
+    finally:
+        CM.fcntl.flock(handle.fileno(), CM.fcntl.LOCK_UN)
+        handle.close()
+    assert not decision.allowed and decision.reason == REASON_LOCK_ERROR
+    assert elapsed < 5                            # bounded, never hangs
+
+
+def test_namespace_unavailable_denies_heavy(coord, tmp_path):
+    # The namespace path replaced by a file: it can never be created.
+    blocker = tmp_path / "ns"
+    blocker.write_text("not a directory", encoding="utf-8")
+    blocked = HeavyCoordinator(str(blocker))
+    decision = blocked.admit("text", profile_id="prof-1")
+    assert not decision.allowed and decision.reason == REASON_LOCK_ERROR
+    with pytest.raises(CoordinatorError):
+        blocked.signal_foreground("op-1", "queued")
+
+
+# --------------------------------------------------- (5) corrupt state fails closed
+
+
+def test_corrupt_state_denies_heavy_and_raises_for_signals(tmp_path):
+    state_dir = str(tmp_path / "ns")
+    os.makedirs(state_dir, mode=0o700, exist_ok=True)
+    with open(os.path.join(state_dir, "state.json"), "w", encoding="utf-8") as fh:
+        fh.write("{corrupt!!")
+    fresh = HeavyCoordinator(state_dir)
+    decision = fresh.admit("text", profile_id="prof-2")
+    assert not decision.allowed and decision.reason == REASON_STATE_ERROR
+    with pytest.raises(CoordinatorError):
+        fresh.snapshot()
+    with pytest.raises(CoordinatorError):
+        fresh.signal_foreground("op-1", "active")
+
+
+# ------------------------------- (6) crash/unknown end -> quarantine, deny new heavy
+
+
+def test_crash_quarantines_the_permit_and_denies_new_heavy(tmp_path):
+    state_dir = str(tmp_path / "ns")
+    child = _spawn(CHILD_CRASH, state_dir, "text", "prof-crash", "/stand/crash.db")
+    try:
+        job_id = child.stdout.readline().strip()   # type: ignore[union-attr]
+        assert job_id
+        os.kill(child.pid, signal.SIGKILL)         # kill the TEST child only
+        child.wait(timeout=10)
+        assert child.returncode == -signal.SIGKILL
+
+        coord = HeavyCoordinator(state_dir)
+        # The OS dropped the dead holder's flock — but flock free is NOT proof
+        # of the remote task ending: the permit is quarantined and new heavy
+        # admission is denied (no false slot release).
+        permit = os.path.join(state_dir, f"permit-{job_id}.lock")
+        assert os.path.exists(permit)
+        probe = open(permit, "a", encoding="utf-8")
+        CM.fcntl.flock(probe.fileno(), CM.fcntl.LOCK_EX | CM.fcntl.LOCK_NB)  # free now
+        CM.fcntl.flock(probe.fileno(), CM.fcntl.LOCK_UN)
+        probe.close()
+
+        denied = coord.admit("text", profile_id="prof-new", db_path="/stand/new.db")
+        assert not denied.allowed and denied.reason == REASON_QUARANTINED
+        snapshot = coord.snapshot()
+        assert snapshot["permits"][job_id]["state"] == "quarantined"
+
+        # Recovery ONLY with authoritative evidence.
+        with pytest.raises(ValueError):
+            coord.complete(job_id, HeavyOutcome.COMPLETED, "")
+        with pytest.raises(ValueError):
+            coord.complete(job_id, HeavyOutcome.COMPLETED, "   ")
+        still = coord.admit("text", profile_id="prof-new")
+        assert not still.allowed and still.reason == REASON_QUARANTINED
+
+        assert coord.complete(job_id, HeavyOutcome.COMPLETED, EVIDENCE)
+        after = coord.snapshot()
+        assert job_id not in after["permits"]
+        recovered = coord.admit("text", profile_id="prof-new", db_path="/stand/new.db")
+        assert recovered.allowed and recovered.reason == REASON_OK
+        coord.complete(recovered.job_id, HeavyOutcome.COMPLETED, EVIDENCE)
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=10)
+
+
+# ------------------------------- (7) foreground admission priority (AC-05-23b)
+
+
+def test_queued_and_active_foreground_block_admission(coord):
+    # QUEUED (not only active) already denies heavy admission.
+    coord.signal_foreground("op-manual", "queued")
+    queued = coord.admit("text", profile_id="prof-1")
+    assert not queued.allowed and queued.reason == REASON_FOREGROUND
+    coord.signal_foreground("op-manual", "active")
+    active = coord.admit("text", profile_id="prof-1")
+    assert not active.allowed and active.reason == REASON_FOREGROUND
+    coord.clear_foreground("op-manual")
+    allowed = coord.admit("text", profile_id="prof-1")
+    assert allowed.allowed and allowed.reason == REASON_OK
+    coord.complete(allowed.job_id, HeavyOutcome.COMPLETED, EVIDENCE)
+
+
+def test_late_foreground_does_not_preempt_a_running_heavy(coord):
+    running = coord.admit("text", profile_id="prof-1")
+    assert running.allowed
+    coord.signal_foreground("op-llm", "active")     # arrives AFTER admission
+    # No preemption promise: the running job is untouched (not cancelled,
+    # slot still held), a second heavy admission is denied.
+    assert coord.cancel_requested(running.job_id) is False
+    snapshot = coord.snapshot()
+    assert snapshot["permits"][running.job_id]["state"] == "in_flight"
+    second = coord.admit("text", profile_id="prof-2")
+    assert not second.allowed and second.reason == REASON_FOREGROUND
+    coord.clear_foreground("op-llm")
+    coord.complete(running.job_id, HeavyOutcome.COMPLETED, EVIDENCE)
+
+
+def test_foreground_signal_validation(coord):
+    with pytest.raises(ValueError):
+        coord.signal_foreground("op-1", "paused")
+    with pytest.raises(ValueError):
+        coord.signal_foreground("", "active")
+    with pytest.raises(ValueError):
+        coord.signal_foreground("op\n1", "active")
+
+
+# ------------------------- (8) cooperative cancel holds the slot until worker exit
+
+
+def test_cooperative_cancel_holds_slot_until_authoritative_end(coord):
+    first = coord.admit("text", profile_id="prof-1")
+    assert first.allowed
+    assert coord.request_cancel(first.job_id) is True
+    assert coord.request_cancel(first.job_id) is False   # already requested
+    assert coord.cancel_requested(first.job_id) is True
+    # The worker has NOT exited: the slot is still held (no preemption, no kill).
+    blocked = coord.admit("text", profile_id="prof-2")
+    assert not blocked.allowed and blocked.reason == REASON_BUSY
+    # Worker exits and reports the authoritative remote end -> slot released.
+    assert coord.complete(first.job_id, HeavyOutcome.FAILED,
+                          "provider-task=synthetic;status=confirmed-failed")
+    second = coord.admit("text", profile_id="prof-2")
+    assert second.allowed
+    coord.complete(second.job_id, HeavyOutcome.COMPLETED, EVIDENCE)
+    # Unknown jobs: cancel is a no-op False, never touches other records.
+    assert coord.request_cancel("no-such-job") is False
+    assert coord.cancel_requested("no-such-job") is False
+    assert coord.complete("no-such-job", HeavyOutcome.COMPLETED, EVIDENCE) is False
+
+
+# ---------------------------------- (9) text latest-only marker (AC-05-22a)
+
+
+def test_text_marker_is_latest_only_and_never_grows(coord):
+    coord.set_text_marker({"generation": "g1"})
+    coord.set_text_marker({"generation": "g2"})
+    coord.set_text_marker({"generation": "g3"})
+    snapshot = coord.snapshot()
+    marker = snapshot["text_marker"]
+    assert isinstance(marker, dict) and not isinstance(marker, list)
+    assert marker["payload"] == {"generation": "g3"}     # the last one wins
+    assert coord.take_text_marker() == {"generation": "g3"}
+    assert coord.take_text_marker() is None              # taken = cleared, no queue
+    assert coord.snapshot()["text_marker"] is None
+
+
+def test_text_marker_rejects_non_serialisable(coord):
+    with pytest.raises(ValueError):
+        coord.set_text_marker(object())
+
+
+# ------------------------------------- (10) voice busy -> skip, 0 pending (AC-05-22b)
+
+
+def test_voice_skips_immediately_when_busy_and_pends_nothing(coord):
+    busy = coord.admit("text", profile_id="prof-1")
+    assert busy.allowed
+    started = time.monotonic()
+    voice = coord.admit("voice", profile_id="prof-2")
+    elapsed = time.monotonic() - started
+    assert not voice.allowed and voice.reason == REASON_BUSY
+    assert elapsed < 1.0                                # skip, never wait/queue
+    pending_voice = [rec for rec in coord.snapshot()["permits"].values()
+                     if rec["kind"] == "voice"]
+    assert pending_voice == []                          # voice pending = 0
+    coord.complete(busy.job_id, HeavyOutcome.COMPLETED, EVIDENCE)
+    free = coord.admit("voice", profile_id="prof-2")
+    assert free.allowed and free.reason == REASON_OK
+    coord.complete(free.job_id, HeavyOutcome.COMPLETED, EVIDENCE)
+
+
+# --------------------- (11) isolated cancellation, no global kill (AC-05-56b, offline)
+
+
+def test_cancellation_is_isolated_and_nothing_global_is_killed(coord, monkeypatch):
+    kill_calls = []
+    monkeypatch.setattr(os, "kill", lambda *args: kill_calls.append(args))
+    first = coord.admit("text", profile_id="prof-1")
+    assert first.allowed
+    coord.request_cancel(first.job_id)
+    coord.signal_foreground("op-1", "active")
+    coord.clear_foreground("op-1")
+    coord.complete(first.job_id, HeavyOutcome.COMPLETED, EVIDENCE)
+    assert kill_calls == []                             # no global process kill
+    # The whole lifecycle touched ONLY the coordinator's own namespace.
+    entries = set(os.listdir(coord.state_dir))
+    assert entries <= {"state.json", "state.lock", f"permit-{first.job_id}.lock"}
+
+
+# ------------------------------------------- (12) disabled = fail-closed, not open
+
+
+def test_cap_zero_and_missing_fcntl_disable_heavy_fail_closed(coord, tmp_path, monkeypatch):
+    zero = HeavyCoordinator(str(tmp_path / "zero"), cap=0)
+    denied = zero.admit("text", profile_id="prof-1")
+    assert not denied.allowed and denied.reason == REASON_DISABLED
+    broken = HeavyCoordinator(str(tmp_path / "broken"), cap="not-a-number")
+    assert broken.cap == 0
+    monkeypatch.setattr(CM, "fcntl", None)
+    denied2 = broken.admit("text", profile_id="prof-1")
+    assert not denied2.allowed and denied2.reason == REASON_DISABLED
+
+
+# ------------------------------------------------------- (13) bad requests deny
+
+
+def test_bad_requests_deny_without_raising(coord):
+    assert not coord.admit("video").allowed
+    assert coord.admit("video").reason == REASON_BAD_REQUEST
+    for bad_id in ("../../etc/passwd", "a" * 65, "with space", ""):
+        decision = coord.admit("text", job_id=bad_id)
+        assert not decision.allowed and decision.reason == REASON_BAD_REQUEST
+    job = coord.admit("text", profile_id="prof-1")
+    assert job.allowed
+    with pytest.raises(ValueError):
+        coord.complete(job.job_id, "completed", EVIDENCE)   # not a HeavyOutcome
+    assert coord.snapshot()["permits"][job.job_id]["state"] == "in_flight"
+    coord.complete(job.job_id, HeavyOutcome.COMPLETED, EVIDENCE)

@@ -1,0 +1,578 @@
+"""SPEC-WEFTCTX-05 C3: the shared heavy-task coordinator (ADR-C-03 + ADR-C-09).
+
+ONE coordinator for heavy background work (text + voice), no second queue
+(DEC-05-06). It reuses the slot-file/flock MECHANISM of ``weftctx.slots``
+(flock, not ``fcntl.lockf``: locks conflict between different fds of the same
+process too) but NOT ``RerankSlots`` as a mode: the legacy rerank limit is
+deliberately fail-open, per-db folder and widest-N — wrong semantics for
+speculative correctness (ADR-C-09). The legacy foreground cap (``slots.py``)
+is NOT touched by this module.
+
+Machine-wide namespace (ADR-C-09): one registered state directory shared
+across profiles and databases — ``$WEFTCTX_HOME/heavy-coordinator``
+(default ``~/.weftctx/heavy-coordinator``, the same convention as
+``inbox.py``), never a per-db folder. Inside it:
+
+  * ``state.lock``  — flock mutex serialising every state read-modify-write,
+    so the admission decision (foreground queued+active, quarantine sweep,
+    cap) is ATOMIC across processes (REQ-05-23);
+  * ``state.json``  — the durable state (permits, foreground signals, the
+    single latest-only text marker), written atomically (tmp + os.replace,
+    fsync) under the mutex;
+  * ``permit-<job>.lock`` — the flock slot file of one admitted heavy job,
+    held until the job ends.
+
+Strict fail-closed (ADR-C-09): ANY lock/state error denies heavy work
+(``admit`` returns a typed DENY, never raises, never fails open). Only the
+signal methods (foreground/text-marker) raise ``CoordinatorError`` so the
+host notices a lost per-operation signal.
+
+Durable quarantine (ADR-C-09, ADR-C-04): flock/TTL/PID are NOT proof of
+remote completion. A permit whose holder process died (flock free, or the
+holder vanished) is QUARANTINED in the durable state: new heavy admission is
+denied until ``complete()`` delivers an AUTHORITATIVE remote outcome with
+non-empty evidence. Elapsed time is recorded for observability only — there
+is no TTL branch anywhere: unknown timeout/crash never releases a permit.
+
+Admission priority (REQ-05-23): foreground/manual operations register an
+actual per-operation signal (``signal_foreground`` queued/active,
+``clear_foreground``); while ANY such operation is queued or active, heavy
+admission is denied. The router alone does not coordinate Fish/LLM, so the
+signal must come from the operation itself. There is NO preemption: a running
+heavy job is never interrupted by a late foreground signal. Cooperative
+cancel (``request_cancel``) only sets a flag the worker polls; the slot is
+held until the worker actually exits and reports an authoritative outcome.
+There is no global process kill anywhere in this module.
+
+Text/voice semantics (REQ-05-22): text work is represented by ONE
+latest-only marker (``set_text_marker`` overwrites; there is no job queue and
+it never grows); voice has 0 pending — a busy coordinator simply denies
+(skip), nothing is queued or retried.
+
+Boundary with later C tasks: config keys (``context_prepare.cap``,
+``heavy_speculative``) are C5; the real wiring of prepare/attach and the
+host-side foreground/per-op signals are C6/C7/C10. Without an authoritative
+completion signal heavy speculative stays disabled/skipped until the safe
+gate (ADR-C-08/C-09) — at this layer that means: every uncertain state is a
+deny, and ``cap <= 0`` or a missing ``fcntl`` disables heavy work
+fail-closed (unlike ``RerankSlots``, which fails open).
+"""
+from __future__ import annotations
+
+import contextlib
+import enum
+import json
+import logging
+import os
+import random
+import re
+import threading
+import time
+import uuid
+from typing import Any, Dict, Iterator, Optional
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX: no inter-process locks
+    fcntl = None
+
+logger = logging.getLogger(__name__)
+
+__all__ = [
+    "NAMESPACE_DIR_NAME", "HeavyCoordinator", "HeavyOutcome", "AdmissionDecision",
+    "CoordinatorError", "coordinator_home",
+    "REASON_OK", "REASON_BUSY", "REASON_FOREGROUND", "REASON_QUARANTINED",
+    "REASON_LOCK_ERROR", "REASON_STATE_ERROR", "REASON_DISABLED", "REASON_BAD_REQUEST",
+]
+
+# The one registered machine-wide namespace name (under WEFTCTX_HOME).
+NAMESPACE_DIR_NAME = "heavy-coordinator"
+
+STATE_FILE = "state.json"
+MUTEX_FILE = "state.lock"
+PERMIT_PREFIX = "permit-"
+STATE_VERSION = 1
+
+KINDS = ("text", "voice")
+FOREGROUND_PHASES = ("queued", "active")
+PERMIT_STATES = ("in_flight", "quarantined")
+
+# job_id lands in a file name -> strict, traversal-safe shape.
+_JOB_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_MAX_OP_ID = 128
+
+# Bounded mutex wait: the mutex is only ever held for short file I/O, but no
+# branch waits forever (ADR-C-04: no unbounded wait).
+MUTEX_TIMEOUT_SECONDS = 2.0
+MUTEX_PAUSE_SECONDS = 0.005
+MUTEX_JITTER_SECONDS = 0.010
+
+# Typed deny reasons (admit never raises).
+REASON_OK = "ok"
+REASON_BUSY = "busy"                      # cap reached by live in-flight jobs
+REASON_FOREGROUND = "foreground"          # a foreground/manual op is queued|active
+REASON_QUARANTINED = "quarantined"        # an unknown-end job holds a permit
+REASON_LOCK_ERROR = "lock_error"          # flock/filesystem error (fail-closed)
+REASON_STATE_ERROR = "state_error"        # corrupt/unreadable durable state
+REASON_DISABLED = "disabled"              # cap <= 0 or fcntl unavailable
+REASON_BAD_REQUEST = "bad_request"        # invalid kind/job_id
+
+# One warning per process per failure signature (slots.py / health.py pattern).
+_warned: set = set()
+
+
+def _warn_once(operation: str, error: BaseException) -> None:
+    signature = f"coordinator:{operation}:{type(error).__name__}:{error}"
+    if signature in _warned:
+        return
+    _warned.add(signature)
+    logger.warning("WeftCtx heavy coordinator %s failed; heavy speculative is "
+                   "DENIED (fail-closed): %s", operation, error)
+
+
+def coordinator_home() -> str:
+    """The registered machine-wide namespace directory (not per-db, not per-profile).
+
+    ``$WEFTCTX_HOME/heavy-coordinator``, default ``~/.weftctx/heavy-coordinator``
+    (same convention as ``inbox.py``): every WeftCtx process of this user on
+    this machine — any profile, any database — coordinates through it.
+    """
+    home = os.environ.get("WEFTCTX_HOME") or os.path.expanduser("~/.weftctx")
+    return os.path.join(home, NAMESPACE_DIR_NAME)
+
+
+class CoordinatorError(Exception):
+    """Fail-closed infrastructure error; carries the typed deny reason.
+
+    Raised by the signal methods (foreground/text-marker) so the host notices;
+    ``admit`` converts it into a typed DENY instead (never fails open).
+    """
+
+    def __init__(self, reason: str, message: str):
+        super().__init__(message)
+        self.reason = reason
+
+
+class HeavyOutcome(enum.Enum):
+    """Authoritative remote outcomes accepted by ``complete`` (both prove the
+    remote task ended: finished OR confirmed failed). Anything else — timeout,
+    crash, unknown — is NOT an outcome and never releases a permit."""
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+
+class AdmissionDecision:
+    """The typed result of one admission decision (allowed or a deny reason)."""
+
+    __slots__ = ("allowed", "reason", "job_id", "kind")
+
+    def __init__(self, allowed: bool, reason: str, job_id: str, kind: str):
+        self.allowed = allowed
+        self.reason = reason
+        self.job_id = job_id
+        self.kind = kind
+
+    def __repr__(self) -> str:
+        return (f"AdmissionDecision(allowed={self.allowed}, reason={self.reason!r}, "
+                f"job_id={self.job_id!r}, kind={self.kind!r})")
+
+
+def _default_state() -> Dict[str, Any]:
+    return {"version": STATE_VERSION, "permits": {}, "foreground": {},
+            "text_marker": None, "seq": 0}
+
+
+class HeavyCoordinator:
+    """The shared heavy-task coordinator: machine-wide cap, fail-closed.
+
+    ``cap`` is the speculative global heavy cap (contract default 1; the
+    ``context_prepare.cap`` config key is C5). ``cap <= 0`` or missing
+    ``fcntl`` DISABLES heavy work fail-closed (every admit denies
+    ``disabled``) — the opposite of ``RerankSlots`` fail-open, on purpose
+    (ADR-C-09). ``state_dir`` overrides the registered namespace (tests).
+    """
+
+    def __init__(self, state_dir: Optional[str] = None, cap: int = 1):
+        self.state_dir = os.path.abspath(state_dir) if state_dir else coordinator_home()
+        try:
+            self.cap = max(0, int(cap))
+        except (TypeError, ValueError):
+            self.cap = 0
+        self._fds_guard = threading.Lock()
+        # job_id -> open permit file handle, for jobs THIS process admitted
+        # (complete() closes its own fd; a cross-process complete() unlinks
+        # the file instead — the holder's stale fd then locks an unlinked
+        # inode and is harmless).
+        self._permits: Dict[str, Any] = {}
+
+    # ------------------------------------------------------------------ admit
+
+    def admit(self, kind: str, *, profile_id: Optional[str] = None,
+              db_path: Optional[str] = None, job_id: Optional[str] = None
+              ) -> AdmissionDecision:
+        """Atomically decide whether a heavy speculative job may start.
+
+        Never raises and never fails open: every uncertainty (lock error,
+        corrupt state, quarantined permit, live foreground/manual op, cap
+        reached) is a typed DENY. On ALLOW the permit flock is already held;
+        the job must end through ``complete`` with an authoritative outcome.
+        """
+        if fcntl is None:  # pragma: no cover - non-POSIX
+            return self._deny(REASON_DISABLED, "fcntl", job_id or "", kind)
+        if self.cap <= 0:
+            return self._deny(REASON_DISABLED, "cap", job_id or "", kind)
+        if kind not in KINDS:
+            return self._deny(REASON_BAD_REQUEST, "kind",
+                              job_id if isinstance(job_id, str) else "", str(kind))
+        if job_id is None:
+            job_id = uuid.uuid4().hex
+        elif not isinstance(job_id, str) or not _JOB_ID_RE.match(job_id):
+            return self._deny(REASON_BAD_REQUEST, "job_id",
+                              job_id if isinstance(job_id, str) else "", kind)
+        try:
+            decision = self._admit_locked(kind, profile_id, db_path, job_id)
+        except CoordinatorError as exc:
+            _warn_once("admit", exc)
+            return self._deny(exc.reason, "state", job_id, kind)
+        except OSError as exc:
+            _warn_once("admit", exc)
+            return self._deny(REASON_LOCK_ERROR, "state", job_id, kind)
+        return decision
+
+    def _admit_locked(self, kind: str, profile_id: Optional[str],
+                      db_path: Optional[str], job_id: str) -> AdmissionDecision:
+        with self._mutex():
+            state = self._read_state()
+            # 1) Crash sweep: an in-flight permit whose holder is gone (flock
+            #    free) is quarantined durably — flock alone is NOT proof of
+            #    remote completion (ADR-C-09). Unknown end -> deny new heavy.
+            quarantined_now = False
+            for held_id, rec in state["permits"].items():
+                if rec["state"] == "in_flight" and not self._holder_alive(held_id):
+                    rec["state"] = "quarantined"
+                    rec["updated_at"] = time.time()
+                    quarantined_now = True
+            if quarantined_now:
+                self._write_state(state)
+            if any(rec["state"] == "quarantined" for rec in state["permits"].values()):
+                return self._deny(REASON_QUARANTINED, "quarantine", job_id, kind)
+            # 2) Foreground/manual admission priority: ANY queued OR active
+            #    per-op signal denies heavy admission (REQ-05-23, AC-05-23b).
+            if state["foreground"]:
+                return self._deny(REASON_FOREGROUND, "foreground", job_id, kind)
+            # 3) The cap: live in-flight jobs (cap=1 -> machine-wide single slot).
+            in_flight = sum(1 for rec in state["permits"].values()
+                            if rec["state"] == "in_flight")
+            if in_flight >= self.cap:
+                return self._deny(REASON_BUSY, "cap", job_id, kind)
+            # 4) Grant: lock the permit FIRST, then write the record. A crash
+            #    between the two leaves an orphan lock file the OS drops —
+            #    never a phantom in-flight record that would quarantine forever.
+            handle = self._lock_permit(job_id)
+            if handle is None:
+                return self._deny(REASON_LOCK_ERROR, "permit", job_id, kind)
+            state["permits"][job_id] = {
+                "state": "in_flight", "kind": kind,
+                "profile_id": profile_id, "db_path": db_path,
+                "cancel_requested": False, "updated_at": time.time(),
+            }
+            state["seq"] += 1
+            try:
+                self._write_state(state)
+            except CoordinatorError:
+                self._close_permit(job_id, handle)
+                raise
+            with self._fds_guard:
+                self._permits[job_id] = handle
+            return AdmissionDecision(True, REASON_OK, job_id, kind)
+
+    # ---------------------------------------------------------------- complete
+
+    def complete(self, job_id: str, outcome: HeavyOutcome, evidence: str) -> bool:
+        """Release a permit ONLY on an authoritative remote outcome.
+
+        ``outcome`` must be COMPLETED or FAILED (both prove the remote task
+        ended) and ``evidence`` a non-empty authoritative string (e.g. the
+        provider task id + status). Empty/missing evidence raises
+        ``ValueError`` and leaves the state untouched (fail-closed): a
+        timeout, a crash or a plain ``worker exit`` is NOT completion.
+        Returns False for an unknown/already-released job.
+        """
+        if not isinstance(outcome, HeavyOutcome):
+            raise ValueError(f"outcome must be a HeavyOutcome, got {outcome!r}")
+        if not isinstance(evidence, str) or not evidence.strip():
+            raise ValueError("authoritative evidence is required to release a permit")
+        with self._mutex():
+            state = self._read_state()
+            rec = state["permits"].get(job_id)
+            if rec is None or rec["state"] not in PERMIT_STATES:
+                return False
+            del state["permits"][job_id]
+            state["seq"] += 1
+            self._write_state(state)
+        self._close_permit(job_id, None)
+        try:
+            os.remove(self._permit_path(job_id))
+        except OSError:
+            pass  # already gone / unlinked by a cross-process complete
+        return True
+
+    # ------------------------------------------------------------ cooperative cancel
+
+    def request_cancel(self, job_id: str) -> bool:
+        """Cooperative cancel: set the flag the worker polls. NO preemption,
+        NO process kill — the slot stays held until the worker exits and
+        reports an authoritative outcome (REQ-05-23, REQ-05-56)."""
+        with self._mutex():
+            state = self._read_state()
+            rec = state["permits"].get(job_id)
+            if rec is None or rec["state"] != "in_flight" or rec.get("cancel_requested"):
+                return False
+            rec["cancel_requested"] = True
+            rec["updated_at"] = time.time()
+            state["seq"] += 1
+            self._write_state(state)
+            return True
+
+    def cancel_requested(self, job_id: str) -> bool:
+        with self._mutex():
+            state = self._read_state()
+            rec = state["permits"].get(job_id)
+            return bool(rec and rec.get("cancel_requested"))
+
+    # --------------------------------------------------- foreground/manual signals
+
+    def signal_foreground(self, op_id: str, phase: str) -> None:
+        """Register the actual per-operation foreground/manual signal
+        (``queued`` or ``active``). The router alone does not coordinate
+        Fish/LLM, so the operation itself must signal (REQ-05-23). Raises
+        ``CoordinatorError`` on a lock/state failure — a lost signal must be
+        noticed, and heavy admission fails closed anyway while state is bad.
+        """
+        self._check_op_id(op_id)
+        if phase not in FOREGROUND_PHASES:
+            raise ValueError(f"phase must be one of {FOREGROUND_PHASES}, got {phase!r}")
+        with self._mutex():
+            state = self._read_state()
+            state["foreground"][op_id] = {"phase": phase, "updated_at": time.time()}
+            state["seq"] += 1
+            self._write_state(state)
+
+    def clear_foreground(self, op_id: str) -> None:
+        """The foreground/manual operation ended; heavy admission may proceed."""
+        self._check_op_id(op_id)
+        with self._mutex():
+            state = self._read_state()
+            if op_id in state["foreground"]:
+                del state["foreground"][op_id]
+                state["seq"] += 1
+                self._write_state(state)
+
+    # ------------------------------------------------------- text latest-only marker
+
+    def set_text_marker(self, payload: Any) -> None:
+        """Overwrite the ONE latest-only text marker (REQ-05-22, AC-05-22a).
+
+        There is no job queue: a repeated prepare replaces the marker, the
+        marker object never grows. ``payload`` must be JSON-serialisable.
+        """
+        try:
+            json.dumps(payload)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"text marker payload is not JSON-serialisable: {exc}") from exc
+        with self._mutex():
+            state = self._read_state()
+            state["text_marker"] = {"payload": payload, "updated_at": time.time()}
+            state["seq"] += 1
+            self._write_state(state)
+
+    def take_text_marker(self) -> Optional[Any]:
+        """Atomically take the latest marker (None when absent). Latest-only:
+        taking clears the single slot; nothing is ever enqueued."""
+        with self._mutex():
+            state = self._read_state()
+            marker = state["text_marker"]
+            if marker is None:
+                return None
+            state["text_marker"] = None
+            state["seq"] += 1
+            self._write_state(state)
+            return marker["payload"]
+
+    # ------------------------------------------------------------------ observability
+
+    def snapshot(self) -> Dict[str, Any]:
+        """A deep copy of the durable state (fail-closed: raises on corrupt
+        state, never silently accepts — the C2 admission.py pattern)."""
+        with self._mutex():
+            state = self._read_state()
+            return json.loads(json.dumps(state))
+
+    # ------------------------------------------------------------------- internals
+
+    @staticmethod
+    def _check_op_id(op_id: str) -> None:
+        if (not isinstance(op_id, str) or not op_id
+                or len(op_id) > _MAX_OP_ID or any(ord(c) < 32 for c in op_id)):
+            raise ValueError(f"invalid foreground op_id: {op_id!r}")
+
+    def _deny(self, reason: str, operation: str, job_id: str, kind: str) -> AdmissionDecision:
+        return AdmissionDecision(False, reason, job_id or "", kind if isinstance(kind, str) else "")
+
+    def _permit_path(self, job_id: str) -> str:
+        return os.path.join(self.state_dir, f"{PERMIT_PREFIX}{job_id}.lock")
+
+    @contextlib.contextmanager
+    def _mutex(self) -> Iterator[None]:
+        """The state mutex: a bounded non-blocking flock retry loop. The mutex
+        is held only for short file I/O, so the admission decision is atomic
+        across processes (flock conflicts between fds of the same process too).
+        """
+        try:
+            handle = self._open_mutex_file()
+        except OSError as exc:
+            raise CoordinatorError(REASON_LOCK_ERROR, f"mutex file failed: {exc}") from exc
+        deadline = time.monotonic() + MUTEX_TIMEOUT_SECONDS
+        while True:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    handle.close()
+                    raise CoordinatorError(
+                        REASON_LOCK_ERROR, f"state mutex busy for {MUTEX_TIMEOUT_SECONDS}s")
+                time.sleep(MUTEX_PAUSE_SECONDS + random.random() * MUTEX_JITTER_SECONDS)
+            except OSError as exc:
+                handle.close()
+                raise CoordinatorError(REASON_LOCK_ERROR, f"mutex flock failed: {exc}") from exc
+        try:
+            yield
+        finally:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            handle.close()
+
+    def _open_mutex_file(self):
+        os.makedirs(self.state_dir, mode=0o700, exist_ok=True)
+        handle = open(os.path.join(self.state_dir, MUTEX_FILE), "a", encoding="utf-8")
+        try:
+            os.chmod(os.path.join(self.state_dir, MUTEX_FILE), 0o600)
+        except OSError:
+            pass  # best effort; the lock works regardless
+        return handle
+
+    def _read_state(self) -> Dict[str, Any]:
+        path = os.path.join(self.state_dir, STATE_FILE)
+        if not os.path.exists(path):
+            return _default_state()
+        try:
+            with open(path, encoding="utf-8") as fh:
+                raw = json.load(fh)
+        except (OSError, ValueError) as exc:
+            raise CoordinatorError(REASON_STATE_ERROR, f"state unreadable: {exc}") from exc
+        if not isinstance(raw, dict) or raw.get("version") != STATE_VERSION:
+            raise CoordinatorError(REASON_STATE_ERROR, "bad state shape/version")
+        permits = raw.get("permits")
+        foreground = raw.get("foreground")
+        marker = raw.get("text_marker")
+        seq = raw.get("seq")
+        if not isinstance(permits, dict) or not isinstance(foreground, dict):
+            raise CoordinatorError(REASON_STATE_ERROR, "permits/foreground must be objects")
+        if marker is not None and not isinstance(marker, dict):
+            raise CoordinatorError(REASON_STATE_ERROR, "text_marker must be an object or null")
+        if not isinstance(seq, int) or isinstance(seq, bool):
+            raise CoordinatorError(REASON_STATE_ERROR, "seq must be an int")
+        for job_id, rec in permits.items():
+            if not isinstance(rec, dict) or rec.get("state") not in PERMIT_STATES:
+                raise CoordinatorError(REASON_STATE_ERROR, f"bad permit record {job_id!r}")
+            if rec.get("kind") not in KINDS:
+                raise CoordinatorError(REASON_STATE_ERROR, f"bad permit kind {job_id!r}")
+        for op_id, fg in foreground.items():
+            if not isinstance(fg, dict) or fg.get("phase") not in FOREGROUND_PHASES:
+                raise CoordinatorError(REASON_STATE_ERROR, f"bad foreground signal {op_id!r}")
+        return {"version": STATE_VERSION, "permits": permits, "foreground": foreground,
+                "text_marker": marker, "seq": seq}
+
+    def _write_state(self, state: Dict[str, Any]) -> None:
+        """Atomic durable write under the mutex: tmp + fsync + os.replace."""
+        try:
+            os.makedirs(self.state_dir, mode=0o700, exist_ok=True)
+            path = os.path.join(self.state_dir, STATE_FILE)
+            tmp = f"{path}.tmp.{os.getpid()}"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(state, fh, ensure_ascii=False, sort_keys=True)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+        except OSError as exc:
+            raise CoordinatorError(REASON_STATE_ERROR, f"state write failed: {exc}") from exc
+        except (TypeError, ValueError) as exc:
+            raise CoordinatorError(REASON_STATE_ERROR, f"state not serialisable: {exc}") from exc
+
+    def _lock_permit(self, job_id: str):
+        """Open the job's permit file and lock it exclusively (None on failure).
+
+        Non-blocking: a fresh job_id has no holder, so BlockingIOError means a
+        filesystem-level problem -> the caller denies (fail-closed).
+        """
+        path = self._permit_path(job_id)
+        try:
+            handle = open(path, "a", encoding="utf-8")
+        except OSError:
+            return None
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            handle.close()
+            return None
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass  # best effort; the lock works regardless
+        return handle
+
+    def _holder_alive(self, job_id: str) -> bool:
+        """Liveness probe of a permit holder — NOT a completion proof.
+
+        flock held (BlockingIOError) -> alive. flock free -> the holder died
+        (or never locked): unknown remote end, the caller quarantines. Probe
+        errors are treated conservatively as alive (never invent a release).
+        """
+        path = self._permit_path(job_id)
+        try:
+            handle = open(path, "a", encoding="utf-8")
+        except OSError:
+            return False  # no permit file at all -> nobody can hold it -> gone
+        try:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True   # someone holds it -> alive
+            except OSError:
+                return True   # probe error -> conservative: alive
+            return False      # we got the lock -> the holder is gone
+        finally:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            handle.close()
+
+    def _close_permit(self, job_id: str, handle) -> None:
+        if handle is None:
+            with self._fds_guard:
+                handle = self._permits.pop(job_id, None)
+            if handle is None:
+                return
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        except (OSError, ValueError):
+            pass
+        try:
+            handle.close()
+        except OSError:
+            pass
