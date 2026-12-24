@@ -44,6 +44,7 @@ from __future__ import annotations
 import enum
 import inspect
 import logging
+import math
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -187,13 +188,20 @@ def acquire_lock_bounded(try_acquire: Callable[[], Any], deadline: AttachDeadlin
     ``lock_deadline_exceeded`` (cancel semantics) is returned -- there is NO unbounded
     wait, NO probing past the bound and no HTTP. An unstarted deadline is refused (it
     could never expire -> unbounded). ``sleeper`` is injectable for deterministic
-    offline tests; default :func:`time.sleep`."""
+    offline tests; default :func:`time.sleep`.
+
+    ``poll_seconds`` must be a FINITE POSITIVE number (NaN/inf/bool/non-number/negative
+    are rejected -> safe default + warning; the raw value is never echoed into the log).
+    Each poll sleep is CLAMPED to the remaining deadline (or skipped when none is left):
+    a 0.1 s poll with a 1 ms budget must NOT sleep 110 ms -- overshoot from the OS
+    scheduler is acceptable, an intentional long wait never is."""
     if not deadline.started:
         return LockAcquireResult(False, "deadline_not_started", 0.0)
     if (isinstance(poll_seconds, bool) or not isinstance(poll_seconds, (int, float))
-            or poll_seconds <= 0):
-        logger.warning("invalid poll_seconds %r; using default %.3f s",
-                       poll_seconds, _DEFAULT_POLL_SECONDS)
+            or not math.isfinite(poll_seconds) or poll_seconds <= 0):
+        logger.warning("invalid poll_seconds (type %s): not a finite positive number; "
+                       "using default %.3f s", type(poll_seconds).__name__,
+                       _DEFAULT_POLL_SECONDS)
         poll_seconds = _DEFAULT_POLL_SECONDS
     while True:
         if deadline.expired():
@@ -213,8 +221,13 @@ def acquire_lock_bounded(try_acquire: Callable[[], Any], deadline: AttachDeadlin
                 return LockAcquireResult(False, "lock_deadline_exceeded",
                                          deadline.elapsed_ms())
             return LockAcquireResult(True, "acquired", deadline.elapsed_ms(), handle)
-        # falsy handle (False/None) or BlockingIOError -> busy; probe again, bounded
-        sleeper(poll_seconds)
+        # falsy handle (False/None) or BlockingIOError -> busy; probe again, bounded.
+        # The sleep is CLAMPED to the remaining deadline: never an intentional long wait
+        # past the bound (a 0.1 s poll with 1 ms left sleeps ~1 ms, not 100 ms).
+        remaining_s = deadline.remaining_ms() / 1000.0
+        if remaining_s > 0:
+            sleeper(min(poll_seconds, remaining_s))
+        # remaining_s <= 0: no sleep at all; the loop-top precheck reports not-acquired
 
 
 # --- bounded stage execution (lock + batch sqlite/read/render) --------------------------------

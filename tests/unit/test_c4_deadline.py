@@ -357,6 +357,104 @@ class TestLockPrecheckTypedHandle:
         assert res.handle is handle                # typed handle carried in the result
 
 
+# --- regression 4 (Astra #12): poll sleeper -- validate finite positive + clamp to remaining ----
+
+class TestPollSleeperValidateClamp:
+    """R4: real-clock timing. The clamp contract is about the INTENTIONAL wait -- the
+    duration REQUESTED from the sleeper (never the full poll past the remaining bound).
+    OS-schedule overshoot on top of that request is acceptable and environment-dependent
+    (measured on this host: even a bare time.sleep(0.0199) overshoots to 46-170 ms), so
+    wall-clock assertions are loose sanity bounds, with a safe lower bound only."""
+
+    @staticmethod
+    def _busy(probes):
+        def busy():
+            probes.append(1)
+            raise BlockingIOError
+        return busy
+
+    def test_astra_repro_poll_0_1_with_1ms_budget_no_long_wait(self):
+        # REGRESSION 4 REPRO: was an intentional sleep(0.1) at a 1 ms budget (~110 ms)
+        probes = []
+        d = AttachDeadline(1).start()              # real clock, 1 ms budget
+        slept = []
+
+        def sleeper(s):
+            slept.append(s)
+            time.sleep(s)
+
+        res = acquire_lock_bounded(self._busy(probes), d, poll_seconds=0.1,
+                                   sleeper=sleeper)
+        assert res.acquired is False and res.reason == "lock_deadline_exceeded"
+        # the intentional wait is clamped to the remaining bound (~1 ms), never 0.1 s:
+        assert all(s <= 0.002 for s in slept)
+        assert len(probes) <= 5                    # bounded probing, not a poll marathon
+
+    def test_poll_clamped_to_remaining_real_clock(self):
+        probes = []
+        d = AttachDeadline(30).start()             # real clock, 30 ms budget
+        slept = []
+
+        def sleeper(s):
+            slept.append(s)
+            time.sleep(s)
+
+        res = acquire_lock_bounded(self._busy(probes), d, poll_seconds=0.5,
+                                   sleeper=sleeper)
+        assert res.acquired is False and res.reason == "lock_deadline_exceeded"
+        # every REQUESTED sleep is clamped to the remaining bound (~30 ms), never 0.5 s
+        assert slept and all(s <= 0.031 for s in slept)
+
+    @pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf"),
+                                       -1, -0.001, True, False, "SECRET-POLL-VALUE",
+                                       None, []])
+    def test_invalid_poll_rejected_default_used_warning_no_echo(self, value, caplog):
+        clock = FakeClock()
+        d = _started(200, clock)
+        state = {"n": 0}
+        slept = []
+
+        def sometimes():
+            state["n"] += 1
+            if state["n"] == 1:
+                raise BlockingIOError              # busy once -> the default poll is used
+            return object()
+
+        def sleeper(s):
+            slept.append(s)
+            clock.advance_ms(s * 1000)
+
+        with caplog.at_level("WARNING"):
+            res = acquire_lock_bounded(sometimes, d, poll_seconds=value, sleeper=sleeper)
+        assert res.acquired is True
+        assert "poll_seconds" in caplog.text
+        assert slept == [mod._DEFAULT_POLL_SECONDS]  # the safe default, not the invalid value
+        if isinstance(value, str):
+            assert value not in caplog.text          # no echo of arbitrary content
+
+    def test_measured_timing_tolerance_real_clock(self):
+        # timing tolerance measured with the real clock: the run WAITS at least the real
+        # bound (lower bound is deterministic -- the loop only returns on expiry here),
+        # never requests an intentional wait longer than the clamped remaining, and the
+        # probe count stays bounded. Upper wall-clock is environment-bound (OS timer
+        # quantization on this host overshoots sleeps by up to ~170 ms -- measured).
+        probes = []
+        slept = []
+        d = AttachDeadline(20).start()
+
+        def sleeper(s):
+            slept.append(s)
+            time.sleep(s)
+
+        res = acquire_lock_bounded(self._busy(probes), d, poll_seconds=0.1,
+                                   sleeper=sleeper)
+        assert res.acquired is False
+        assert res.reason == "lock_deadline_exceeded"
+        assert res.waited_ms >= 15.0               # actually waited ~the 20 ms bound+
+        assert slept and all(s < 0.1 for s in slept)   # never the full 0.1 s poll
+        assert len(probes) <= 20                   # bounded probing
+
+
 # --- no local HTTP: runtime spies + structural source guard ------------------------------------
 
 class TestNoLocalHttp:
