@@ -473,7 +473,7 @@ def attach_at_admission(gate: AdmissionGate, packet: Optional[PreparedPacket], l
       (the C7 refs/CAS store transaction is a separate scope). The retry drops (fail-closed,
       never an attachable FULL) on ANY change: rights (ACL/forget revision
       ``retry_rights_*``), model/route/anchor/cycle/prefix (``retry_authority_changed``),
-      resolved policy (``retry_policy_changed``), an intervenient terminal outcome
+      resolved policy (``retry_policy_changed``), ANY terminal outcome incl. own COMMITTED
       (``retry_terminal_outcome_denied``), or a timeout (``retry_deadline_exceeded``);
       only an unchanged authority + same exact fingerprint + no terminal + no timeout returns
       the SAME controlled result (idempotent, no new dispatch side effects);
@@ -513,9 +513,10 @@ def attach_at_admission(gate: AdmissionGate, packet: Optional[PreparedPacket], l
             # unreachable for snapshots from from_dict (it enforces authority on success
             # bounds); defensive fail-closed for hand-built bindings.
             return AttachResult(AttachStatus.NONE, "retry_authority_missing_fail_closed")
-        if rec.outcome is not None and rec.outcome is not TurnOutcome.COMMITTED:
-            # intervenient terminal outcome (failed/interrupted/cancelled/unknown): the turn is
-            # resolved -- an attachable FULL here would be a new dispatch to a dead turn.
+        if rec.outcome is not None:
+            # ANY terminal outcome (incl. own COMMITTED; complete/cancel/failed/interrupted/
+            # unknown): the turn is resolved -- a retry must never grant a new render/dispatch.
+            # Redelivery of the old result is a separate receipt/read-only path, not attachable.
             return AttachResult(AttachStatus.NONE, "retry_terminal_outcome_denied")
         if not (_revision_valid(live.acl_revision) and _revision_valid(auth.acl_revision)
                 and _revision_valid(live.forget_revision) and _revision_valid(auth.forget_revision)):

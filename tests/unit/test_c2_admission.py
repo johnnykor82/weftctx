@@ -452,9 +452,9 @@ def test_roundtrip_preserves_full_state_and_rules():
     d = _admit(gate2, "uid-N1", 8, predecessor_uid="uid-N2")   # UID reuse rejected
     assert not d.admitted and d.reason == "uid_reused_different_ordinal"
     assert gate2.mark_prepared(5, "fp-again") is False          # prepared-once preserved
-    r2 = _attach(gate2, pkt, live)                              # retry same packet -> same bound
-    assert (r2.status, r2.generation, r2.attached_refs, r2.bound_uid) == \
-           (res.status, res.generation, res.attached_refs, res.bound_uid)
+    r2 = _attach(gate2, pkt, live)       # retry at an ordinal with a terminal COMMITTED outcome
+    assert r2.status is AttachStatus.NONE  # -> DENY (no attachable FULL); redelivery is receipt-only
+    assert r2.reason == "retry_terminal_outcome_denied"
 
 
 def test_corrupt_snapshot_fails_closed():
@@ -545,16 +545,21 @@ def test_retry_after_intervenant_terminal_outcome_denied(initial_status, outcome
     assert gate.to_dict() == snap_after_terminal  # the retry itself changes nothing
 
 
-def test_retry_after_own_committed_still_returns_same_result():
-    # the turn's OWN durable success is not an intervenient hazard: the saved result stays
-    # the controlled record of that commit (idempotent; pinned also by the roundtrip test)
+def test_retry_after_own_committed_denied():
+    # ANY terminal outcome -- including the turn's OWN durable COMMITTED success -- denies a
+    # retry: no attachable FULL, no new render/dispatch. Redelivery of the old result is a
+    # separate receipt/read-only path (ANSWER-1 priority #2), not an attach_at_admission result.
     gate = _committed_gate_n()
     live, pkt, r1 = _bind_success(gate, "full")
     assert gate.complete(6, TurnOutcome.COMMITTED)
     assert gate.committed_head() == (6, "uid-N1")
+    snap_after_terminal = gate.to_dict()
     r2 = _attach(gate, pkt, live)
-    assert (r2.status, r2.reason, r2.generation, r2.attached_refs) == \
-           (r1.status, r1.reason, r1.generation, r1.attached_refs)
+    assert r2.status is AttachStatus.NONE         # DENY, never an attachable FULL
+    assert r2.reason == "retry_terminal_outcome_denied"
+    assert r2.generation is None and r2.attached_refs == ()   # no refs, no CAS generation
+    assert gate.committed_head() == (6, "uid-N1")  # head not regressed
+    assert gate.to_dict() == snap_after_terminal   # the retry itself changes nothing
 
 
 def test_initial_tail_only_fail_retry_never_full():
