@@ -11,7 +11,14 @@ is NOT touched by this module.
 Machine-wide namespace (ADR-C-09): one registered state directory shared
 across profiles and databases — ``$WEFTCTX_HOME/heavy-coordinator``
 (default ``~/.weftctx/heavy-coordinator``, the same convention as
-``inbox.py``), never a per-db folder. Inside it:
+``inbox.py``), never a per-db folder. The GATE to that namespace
+(C3a-2, FIX-1 Regression 2) is a typed injected scope: ``HeavyCoordinator``
+accepts ONLY a ``CoordinatorScope`` produced by ``registered_scope()`` over
+a host-injected ``ScopeAuthority`` (registered root, canonical path, no
+symlinks). A per-profile env (``WEFTCTX_HOME``/``HOME``) or a self-attested
+path string/bool is NOT an authority: missing or unverified scope DISABLES
+heavy fail-closed, and the module performs NO implicit mkdir outside a
+registered root. Inside the namespace:
 
   * ``state.lock``  — flock mutex serialising every state read-modify-write,
     so the admission decision (foreground queued+active, quarantine sweep,
@@ -82,6 +89,7 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "NAMESPACE_DIR_NAME", "HeavyCoordinator", "HeavyOutcome", "AdmissionDecision",
     "CoordinatorError", "coordinator_home",
+    "ScopeAuthority", "CoordinatorScope", "registered_scope",
     "REASON_OK", "REASON_BUSY", "REASON_FOREGROUND", "REASON_QUARANTINED",
     "REASON_LOCK_ERROR", "REASON_STATE_ERROR", "REASON_DISABLED", "REASON_BAD_REQUEST",
 ]
@@ -132,14 +140,92 @@ def _warn_once(operation: str, error: BaseException) -> None:
 
 
 def coordinator_home() -> str:
-    """The registered machine-wide namespace directory (not per-db, not per-profile).
+    """A CANDIDATE machine-wide namespace path (not per-db, not per-profile).
 
     ``$WEFTCTX_HOME/heavy-coordinator``, default ``~/.weftctx/heavy-coordinator``
     (same convention as ``inbox.py``): every WeftCtx process of this user on
     this machine — any profile, any database — coordinates through it.
+
+    C3a-2: this path is only a candidate for the host to REGISTER via
+    ``registered_scope``; by itself (per-profile env included) it is NOT an
+    authority. The coordinator gate is the injected typed scope.
     """
     home = os.environ.get("WEFTCTX_HOME") or os.path.expanduser("~/.weftctx")
     return os.path.join(home, NAMESPACE_DIR_NAME)
+
+
+class ScopeAuthority:
+    """Typed host-injected trust over coordinator namespace paths (C3a-2).
+
+    The host builds an authority from ITS registered configuration; tests
+    inject a mock subclass. ``verify(path)`` answers whether a canonical
+    absolute directory lies inside a registered root for the coordinator
+    namespace. Python cannot cryptographically stop a caller from forging
+    objects — the trust boundary is the same-machine host that injects the
+    authority; what IS enforced here: the coordinator only ever operates
+    inside a ``CoordinatorScope`` produced by ``registered_scope`` over a
+    verified ``ScopeAuthority``, never a self-attested path string/bool.
+    """
+
+    def verify(self, path: str) -> bool:
+        raise NotImplementedError
+
+
+class CoordinatorScope:
+    """The typed registered scope: one canonical, authority-verified namespace
+    directory shared machine-wide by every profile and database.
+
+    Instances are produced ONLY by ``registered_scope`` — the instance itself
+    is the verification (C3a-2).
+    """
+
+    __slots__ = ("state_dir", "authority")
+
+    def __init__(self, state_dir: str, authority: ScopeAuthority):
+        self.state_dir = state_dir
+        self.authority = authority
+
+
+def _canonical_no_symlink(path: str) -> Optional[str]:
+    """Canonical absolute path with no symlink component; None if not."""
+    if not isinstance(path, str) or not path:
+        return None
+    absolute = os.path.abspath(path)
+    if os.path.realpath(absolute) != absolute:
+        return None                      # a symlink resolves somewhere else
+    probe = absolute
+    while True:
+        if os.path.islink(probe):
+            return None
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            return absolute
+        probe = parent
+
+
+def registered_scope(state_dir: str, authority: ScopeAuthority) -> CoordinatorScope:
+    """Explicit registered first-authorization — the ONLY way to obtain a scope.
+
+    Verifies the candidate namespace directory is canonical (no symlinks) and
+    accepted by the injected host authority (a registered root), then creates
+    the namespace directory INSIDE that registered root — the only mkdir this
+    module ever performs (C3a-2: NO implicit mkdir at runtime, and none
+    outside registered roots). Raises ``CoordinatorError`` (reason
+    ``disabled``) on anything missing, unverified or uncreatable — fail-closed.
+    """
+    canonical = _canonical_no_symlink(state_dir)
+    if canonical is None:
+        raise CoordinatorError(
+            REASON_DISABLED, f"scope path is not canonical/no-symlink: {state_dir!r}")
+    if not isinstance(authority, ScopeAuthority) or not authority.verify(canonical):
+        raise CoordinatorError(
+            REASON_DISABLED, f"scope not accepted by the registered authority: {canonical!r}")
+    try:
+        os.makedirs(canonical, mode=0o700, exist_ok=True)
+    except OSError as exc:
+        raise CoordinatorError(
+            REASON_DISABLED, f"namespace not creatable inside registered root: {exc}") from exc
+    return CoordinatorScope(canonical, authority)
 
 
 class CoordinatorError(Exception):
@@ -194,12 +280,21 @@ class HeavyCoordinator:
     coordinator enforces its own typed cap and does NOT rely on C5
     config-validation alone. ``cap == 0`` or missing ``fcntl`` likewise
     DISABLES heavy (every admit denies ``disabled``) — the opposite of
-    ``RerankSlots`` fail-open, on purpose (ADR-C-09). ``state_dir``
-    overrides the registered namespace (tests).
+    ``RerankSlots`` fail-open, on purpose (ADR-C-09).
+
+    ``scope`` (C3a-2) must be a typed injected ``CoordinatorScope`` from
+    ``registered_scope``; ANY other value (None, a plain path string, a
+    bool) is self-attested, NOT an authority -> the coordinator is DISABLED
+    fail-closed (every admit denies ``disabled``, signals raise). The
+    installed production namespace path is unchanged; the host injects it.
     """
 
-    def __init__(self, state_dir: Optional[str] = None, cap: int = 1):
-        self.state_dir = os.path.abspath(state_dir) if state_dir else coordinator_home()
+    def __init__(self, scope: Optional[CoordinatorScope] = None, cap: int = 1):
+        if isinstance(scope, CoordinatorScope):
+            self.state_dir = scope.state_dir
+        else:
+            self.state_dir = None        # missing/unverified authority -> disabled
+        self.scope = scope if isinstance(scope, CoordinatorScope) else None
         # C3a-1: strict typed cap — exactly int 0 or 1, bool excluded.
         # Everything else -> 0 (DISABLED, fail-closed deny of all heavy).
         if type(cap) is int and cap in (0, 1):
@@ -227,6 +322,8 @@ class HeavyCoordinator:
         """
         if fcntl is None:  # pragma: no cover - non-POSIX
             return self._deny(REASON_DISABLED, "fcntl", job_id or "", kind)
+        if self.state_dir is None:   # C3a-2: missing/unverified scope -> disabled
+            return self._deny(REASON_DISABLED, "scope", job_id or "", kind)
         if self.cap <= 0:
             return self._deny(REASON_DISABLED, "cap", job_id or "", kind)
         if kind not in KINDS:
@@ -436,6 +533,8 @@ class HeavyCoordinator:
         is held only for short file I/O, so the admission decision is atomic
         across processes (flock conflicts between fds of the same process too).
         """
+        if self.state_dir is None:   # C3a-2: no registered scope -> fail-closed
+            raise CoordinatorError(REASON_DISABLED, "no registered coordinator scope")
         try:
             handle = self._open_mutex_file()
         except OSError as exc:
@@ -464,7 +563,8 @@ class HeavyCoordinator:
             handle.close()
 
     def _open_mutex_file(self):
-        os.makedirs(self.state_dir, mode=0o700, exist_ok=True)
+        # C3a-2: NO implicit mkdir at runtime — the namespace directory is
+        # created only by registered_scope inside a registered root.
         handle = open(os.path.join(self.state_dir, MUTEX_FILE), "a", encoding="utf-8")
         try:
             os.chmod(os.path.join(self.state_dir, MUTEX_FILE), 0o600)
@@ -507,7 +607,7 @@ class HeavyCoordinator:
     def _write_state(self, state: Dict[str, Any]) -> None:
         """Atomic durable write under the mutex: tmp + fsync + os.replace."""
         try:
-            os.makedirs(self.state_dir, mode=0o700, exist_ok=True)
+            # C3a-2: no implicit mkdir — the directory exists from registration.
             path = os.path.join(self.state_dir, STATE_FILE)
             tmp = f"{path}.tmp.{os.getpid()}"
             with open(tmp, "w", encoding="utf-8") as fh:

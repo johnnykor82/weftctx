@@ -13,6 +13,14 @@ namespace.
 LIVE-GATED (NOT run here, agreed window only): AC-05-23a/c (cap=1 multiprocess
 LIVE + foreground no-regression), AC-05-56a (semaphore=1 live, slot after the
 actual worker end). Offline runs below never substitute those results.
+
+C3a (FIX-1 regressions, Astra No12): strict typed cap {0,1} fail-closed
+(C3a-1); the machine-wide gate is a typed injected registered scope
+independent of per-profile env/DB, no implicit mkdir outside registered
+roots (C3a-2); registered first-init vs LOST durable state, deny/quarantine
+instead of silent default-empty (C3a-3). Scope authority in these tests is
+an injected MOCK (MockRootAuthority) — a pure strict primitive, NOT a claim
+of real host/provider proof.
 """
 import os
 import signal
@@ -26,6 +34,7 @@ import pytest
 from weftctx import coordinator as CM
 from weftctx.coordinator import (
     HeavyCoordinator, HeavyOutcome, CoordinatorError, coordinator_home,
+    ScopeAuthority, CoordinatorScope, registered_scope,
     REASON_BAD_REQUEST, REASON_BUSY, REASON_DISABLED, REASON_FOREGROUND,
     REASON_LOCK_ERROR, REASON_OK, REASON_QUARANTINED, REASON_STATE_ERROR,
 )
@@ -34,18 +43,52 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 EVIDENCE = "provider-task=synthetic;status=finished"
 
 
+class MockRootAuthority(ScopeAuthority):
+    """Test-injected MOCK of the host's registered-root trust (C3a-2).
+
+    Accepts canonical paths inside the given registered roots. This is the
+    injected mock authority the card allows for a pure strict primitive —
+    it is NOT a claim of real provider/host proof.
+    """
+
+    def __init__(self, roots):
+        self.roots = [os.path.realpath(r) for r in roots]
+
+    def verify(self, path):
+        return any(path == r or path.startswith(r + os.sep) for r in self.roots)
+
+
+def _scope(tmp_path, name="ns"):
+    """One explicit registered scope over <tmp_path>/<name> (test dirs are explicit)."""
+    return registered_scope(str(tmp_path / name), MockRootAuthority([str(tmp_path)]))
+
+
 @pytest.fixture()
-def coord(tmp_path):
-    return HeavyCoordinator(str(tmp_path / "ns"))
+def scope(tmp_path):
+    return _scope(tmp_path)
+
+
+@pytest.fixture()
+def coord(scope):
+    return HeavyCoordinator(scope)
 
 
 # --------------------------------------------------------------- child scripts
 
-CHILD_RACE = """
-import sys
-from weftctx.coordinator import HeavyCoordinator, HeavyOutcome
-state_dir, kind, profile, db = sys.argv[1:5]
-coord = HeavyCoordinator(state_dir)
+CHILD_SCOPE_BOOT = """
+import os, sys
+from weftctx.coordinator import (HeavyCoordinator, HeavyOutcome,
+                                 registered_scope, ScopeAuthority)
+class _Roots(ScopeAuthority):
+    def __init__(self, root): self.root = os.path.realpath(root)
+    def verify(self, path):
+        return path == self.root or path.startswith(self.root + os.sep)
+state_dir = sys.argv[1]
+coord = HeavyCoordinator(registered_scope(state_dir, _Roots(os.path.dirname(state_dir))))
+"""
+
+CHILD_RACE = CHILD_SCOPE_BOOT + """
+kind, profile, db = sys.argv[2:5]
 d = coord.admit(kind, profile_id=profile, db_path=db)
 print(("ALLOWED" if d.allowed else "DENIED:" + d.reason), d.job_id, flush=True)
 if d.allowed:
@@ -55,11 +98,8 @@ if d.allowed:
         print("COMPLETED" if ok else "COMPLETE-FAILED", flush=True)
 """
 
-CHILD_ONCE = """
-import sys
-from weftctx.coordinator import HeavyCoordinator, HeavyOutcome
-state_dir, kind, profile, db = sys.argv[1:5]
-coord = HeavyCoordinator(state_dir)
+CHILD_ONCE = CHILD_SCOPE_BOOT + """
+kind, profile, db = sys.argv[2:5]
 d = coord.admit(kind, profile_id=profile, db_path=db)
 if d.allowed:
     ok = coord.complete(d.job_id, HeavyOutcome.COMPLETED, sys.argv[5])
@@ -68,10 +108,7 @@ else:
     print("DENIED:" + d.reason, flush=True)
 """
 
-CHILD_CRASH = """
-import sys, time
-from weftctx.coordinator import HeavyCoordinator
-coord = HeavyCoordinator(sys.argv[1])
+CHILD_CRASH = "import time\n" + CHILD_SCOPE_BOOT + """
 d = coord.admit("text", profile_id="prof-crash", db_path="/stand/crash.db")
 assert d.allowed, d.reason
 print(d.job_id, flush=True)
@@ -152,7 +189,8 @@ def test_cap_one_across_processes_profiles_and_databases(tmp_path):
         assert "ALLOWED-COMPLETED" in stdout
 
         # The completed job left no permit record behind.
-        after = HeavyCoordinator(state_dir).snapshot()
+        after = HeavyCoordinator(
+            registered_scope(state_dir, MockRootAuthority([str(tmp_path)]))).snapshot()
         assert after["permits"] == {}
     finally:
         for child in children:
@@ -177,12 +215,96 @@ def test_cross_profiles_databases_share_one_namespace_in_process(coord):
     assert first.allowed and first.reason == REASON_OK
     # A second coordinator instance, another profile AND another database:
     # same machine-wide namespace -> the cap is shared (not a per-db folder).
-    second = HeavyCoordinator(coord.state_dir)
+    second = HeavyCoordinator(coord.scope)
     denied = second.admit("text", profile_id="prof-2", db_path="/stand/db2/plugin.db")
     assert not denied.allowed and denied.reason == REASON_BUSY
     assert coord.complete(first.job_id, HeavyOutcome.COMPLETED, EVIDENCE)
     assert second.admit("text", profile_id="prof-2",
                         db_path="/stand/db2/plugin.db").allowed
+
+
+# ------- C3a-2 (FIX-1 Regression 2): the gate is ONE canonical registered scope,
+# ------- independent of per-profile env (WEFTCTX_HOME/HOME) and of the database.
+
+
+def test_two_profiles_different_env_share_one_registered_scope(monkeypatch, tmp_path):
+    # The reproduced regression: different per-profile WEFTCTX_HOME used to
+    # mean different coordinator folders -> BOTH profiles allowed. Now the
+    # gate is the injected typed scope: env is irrelevant, state is shared.
+    scope = _scope(tmp_path)
+    monkeypatch.setenv("WEFTCTX_HOME", str(tmp_path / "home-a"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home-a"))
+    first = HeavyCoordinator(scope)
+    monkeypatch.setenv("WEFTCTX_HOME", str(tmp_path / "home-b"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home-b"))
+    second = HeavyCoordinator(scope)
+    # Same canonical namespace regardless of the per-profile env:
+    assert first.state_dir == second.state_dir == scope.state_dir
+    d1 = first.admit("text", profile_id="prof-a", db_path=str(tmp_path / "db-a" / "p.db"))
+    assert d1.allowed and d1.reason == REASON_OK
+    d2 = second.admit("text", profile_id="prof-b", db_path=str(tmp_path / "db-b" / "p.db"))
+    assert not d2.allowed and d2.reason == REASON_BUSY   # machine-wide cap=1 shared
+    assert first.complete(d1.job_id, HeavyOutcome.COMPLETED, EVIDENCE)
+    assert second.admit("text", profile_id="prof-b",
+                        db_path=str(tmp_path / "db-b" / "p.db")).allowed
+
+
+def test_missing_or_self_attested_scope_disables_heavy(tmp_path):
+    # None / plain path string / bool are NOT authorities -> DISABLED, and
+    # NOTHING is created outside registered roots (no implicit mkdir).
+    for bad in (None, str(tmp_path / "ns"), True, False, 1, object()):
+        coordinator = HeavyCoordinator(bad)
+        assert coordinator.state_dir is None
+        decision = coordinator.admit("text", profile_id="prof-1")
+        assert not decision.allowed and decision.reason == REASON_DISABLED
+        with pytest.raises(CoordinatorError) as excinfo:
+            coordinator.signal_foreground("op-1", "active")
+        assert excinfo.value.reason == REASON_DISABLED
+    assert not os.path.exists(tmp_path / "ns")            # no implicit mkdir
+
+
+def test_scope_registration_requires_verified_registered_root(tmp_path):
+    # An authority that does NOT cover the path (mismatched scope) -> deny,
+    # and the namespace directory is NOT created (fail-closed, no mkdir).
+    outside = MockRootAuthority([str(tmp_path / "other-root")])
+    with pytest.raises(CoordinatorError) as excinfo:
+        registered_scope(str(tmp_path / "ns"), outside)
+    assert excinfo.value.reason == REASON_DISABLED
+    assert not os.path.exists(tmp_path / "ns")
+    # No authority at all -> deny.
+    with pytest.raises(CoordinatorError):
+        registered_scope(str(tmp_path / "ns"), None)
+
+
+def test_scope_authority_must_be_typed_not_duck_typed(tmp_path):
+    # A duck-typed look-alike is NOT a ScopeAuthority: the typed injection
+    # is enforced (C3a-2: typed injected trust, not a self-attested value).
+    class DuckAuthority:
+        def verify(self, path):
+            return True
+
+    with pytest.raises(CoordinatorError) as excinfo:
+        registered_scope(str(tmp_path / "ns"), DuckAuthority())
+    assert excinfo.value.reason == REASON_DISABLED
+    assert not os.path.exists(tmp_path / "ns")
+
+
+def test_scope_path_must_be_canonical_no_symlinks(tmp_path):
+    auth = MockRootAuthority([str(tmp_path)])
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real, target_is_directory=True)
+    # Symlinked component -> not canonical -> deny, nothing created.
+    with pytest.raises(CoordinatorError):
+        registered_scope(str(link), auth)
+    with pytest.raises(CoordinatorError):
+        registered_scope(str(link / "ns"), auth)
+    assert not (real / "ns").exists()
+    # The canonical real path itself registers fine (test dirs are explicit).
+    scope = registered_scope(str(real / "ns"), auth)
+    assert isinstance(scope, CoordinatorScope)
+    assert scope.state_dir == str(real / "ns")
 
 
 # ------------------------------------------------- (4) lock errors fail closed
@@ -217,26 +339,30 @@ def test_mutex_timeout_denies_heavy(coord, monkeypatch):
     assert elapsed < 5                            # bounded, never hangs
 
 
-def test_namespace_unavailable_denies_heavy(coord, tmp_path):
-    # The namespace path replaced by a file: it can never be created.
+def test_unregistered_path_is_not_an_authority_and_disables_heavy(tmp_path):
+    # C3a-2: a plain path string is self-attested — NOT a scope. Even when
+    # the path is unusable (a file where the namespace would live), the
+    # coordinator denies `disabled` and touches/creates NOTHING outside
+    # registered roots (no implicit mkdir, no fail-open).
     blocker = tmp_path / "ns"
     blocker.write_text("not a directory", encoding="utf-8")
     blocked = HeavyCoordinator(str(blocker))
     decision = blocked.admit("text", profile_id="prof-1")
-    assert not decision.allowed and decision.reason == REASON_LOCK_ERROR
-    with pytest.raises(CoordinatorError):
+    assert not decision.allowed and decision.reason == REASON_DISABLED
+    with pytest.raises(CoordinatorError) as excinfo:
         blocked.signal_foreground("op-1", "queued")
+    assert excinfo.value.reason == REASON_DISABLED
 
 
 # --------------------------------------------------- (5) corrupt state fails closed
 
 
 def test_corrupt_state_denies_heavy_and_raises_for_signals(tmp_path):
-    state_dir = str(tmp_path / "ns")
-    os.makedirs(state_dir, mode=0o700, exist_ok=True)
+    scope = _scope(tmp_path)
+    state_dir = scope.state_dir
     with open(os.path.join(state_dir, "state.json"), "w", encoding="utf-8") as fh:
         fh.write("{corrupt!!")
-    fresh = HeavyCoordinator(state_dir)
+    fresh = HeavyCoordinator(scope)
     decision = fresh.admit("text", profile_id="prof-2")
     assert not decision.allowed and decision.reason == REASON_STATE_ERROR
     with pytest.raises(CoordinatorError):
@@ -258,7 +384,8 @@ def test_crash_quarantines_the_permit_and_denies_new_heavy(tmp_path):
         child.wait(timeout=10)
         assert child.returncode == -signal.SIGKILL
 
-        coord = HeavyCoordinator(state_dir)
+        coord = HeavyCoordinator(
+            registered_scope(state_dir, MockRootAuthority([str(tmp_path)])))
         # The OS dropped the dead holder's flock — but flock free is NOT proof
         # of the remote task ending: the permit is quarantined and new heavy
         # admission is denied (no false slot release).
@@ -439,7 +566,7 @@ def test_cancellation_is_isolated_and_nothing_global_is_killed(coord, monkeypatc
     object(),             # arbitrary
 ])
 def test_strict_cap_any_value_outside_0_1_disables_fail_closed(tmp_path, bad_cap):
-    strict = HeavyCoordinator(str(tmp_path / "strict"), cap=bad_cap)
+    strict = HeavyCoordinator(_scope(tmp_path), cap=bad_cap)
     assert strict.cap == 0                       # normalised to disabled
     decision = strict.admit("text", profile_id="prof-1", db_path="/stand/x.db")
     assert not decision.allowed
@@ -450,7 +577,7 @@ def test_strict_cap_any_value_outside_0_1_disables_fail_closed(tmp_path, bad_cap
 
 
 def test_strict_cap_one_is_the_only_enabled_value(tmp_path):
-    one = HeavyCoordinator(str(tmp_path / "one"), cap=1)
+    one = HeavyCoordinator(_scope(tmp_path), cap=1)
     assert one.cap == 1
     first = one.admit("text", profile_id="prof-1")
     assert first.allowed and first.reason == REASON_OK
@@ -461,17 +588,17 @@ def test_strict_cap_one_is_the_only_enabled_value(tmp_path):
 
 
 def test_strict_cap_zero_disables(tmp_path):
-    zero = HeavyCoordinator(str(tmp_path / "zero"), cap=0)
+    zero = HeavyCoordinator(_scope(tmp_path), cap=0)
     assert zero.cap == 0
     denied = zero.admit("text", profile_id="prof-1")
     assert not denied.allowed and denied.reason == REASON_DISABLED
 
 
 def test_cap_zero_and_missing_fcntl_disable_heavy_fail_closed(coord, tmp_path, monkeypatch):
-    zero = HeavyCoordinator(str(tmp_path / "zero"), cap=0)
+    zero = HeavyCoordinator(_scope(tmp_path, "zero"), cap=0)
     denied = zero.admit("text", profile_id="prof-1")
     assert not denied.allowed and denied.reason == REASON_DISABLED
-    broken = HeavyCoordinator(str(tmp_path / "broken"), cap="not-a-number")
+    broken = HeavyCoordinator(_scope(tmp_path, "broken"), cap="not-a-number")
     assert broken.cap == 0
     monkeypatch.setattr(CM, "fcntl", None)
     denied2 = broken.admit("text", profile_id="prof-1")
