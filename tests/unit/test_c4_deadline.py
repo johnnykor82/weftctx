@@ -22,7 +22,8 @@ import pytest
 import weftctx.attach_deadline as mod
 from weftctx.attach_deadline import (
     DEFAULT_ATTACH_DEADLINE_MS, FALLBACK_MANDATORY_TAIL, AttachDeadline,
-    BoundedDeadlineExceeded, PrefetchOutcomeKind, acquire_lock_bounded,
+    BoundedDeadlineExceeded, ChunkedRenderResult, LockAcquireResult,
+    PrefetchOutcomeKind, StageRunResult, acquire_lock_bounded,
     bounded_busy_timeout_ms, coerce_deadline_ms, post_assembly_gate, prefetch_gate,
     run_bounded_sqlite_read, run_bounded_stages, run_chunked_render, run_prefetch,
 )
@@ -957,3 +958,61 @@ class TestIdempotentStartDispatchOutsideLatency:
         assert "attach deadline" in caplog.text
         # the raw arbitrary content is NEVER echoed -- only the type name
         assert forbidden not in caplog.text
+
+
+# --- FIX-2 R1' (Astra c4-final-review-P1pdf9): a RETURNED failed typed stage result propagates ---
+
+class TestTypedStageResultPropagates:
+    """R1': a stage that RETURNS a failed typed outcome of this module (instead of
+    raising) must propagate -- the returned result is never ignored: no COMPLETED,
+    no provider eligibility on failure."""
+
+    def test_astra_case1_failed_typed_lock_return_no_dispatch(self):
+        # REGRESSION REPRO: was COMPLETED with dispatch_called == 1 because the returned
+        # LockAcquireResult(False, 'lock_error:mock', ...) was silently ignored
+        spy = []
+        d = _started(200)
+
+        def lock(dl):
+            return LockAcquireResult(False, "lock_error:mock", 0.0, None)
+
+        outcome = run_prefetch(
+            [{"role": "user", "content": "synthetic"}], 10,
+            [("lock", lock)], d, dispatch=lambda: spy.append("dispatch"),
+            mandatory_size_tokens=2, assembled_size_tokens=3)
+        assert outcome.kind is not PrefetchOutcomeKind.COMPLETED
+        assert outcome.kind is PrefetchOutcomeKind.MANDATORY_TAIL
+        assert outcome.dispatched is False and spy == []      # no dispatch on failure
+        assert outcome.fallback == FALLBACK_MANDATORY_TAIL
+        assert "lock_error:mock" in outcome.reason            # typed failure carried
+        assert outcome.mandatory == ({"role": "user", "content": "synthetic"},)
+
+    def test_failed_typed_render_result_stops_remaining_stages(self):
+        clock = FakeClock()
+        d = _started(200, clock)
+        ran = []
+
+        def render(dl):
+            return ChunkedRenderResult(False, (), 0, "deadline_exceeded")
+
+        res = run_bounded_stages(
+            [("render", render), ("lock", lambda dl: ran.append("lock"))], d)
+        assert res.ok is False and res.stopped_at == "render"
+        assert res.reason == "stage_result:render:deadline_exceeded"
+        assert ran == []                                       # later stage NOT attempted
+
+    def test_failed_nested_stage_run_result_propagates(self):
+        d = _started(200)
+        res = run_bounded_stages(
+            [("render", lambda dl: StageRunResult(False, "stage_error:x:ValueError",
+                                                  "x", 1.0))], d)
+        assert res.ok is False
+        assert res.reason == "stage_result:render:stage_error:x:ValueError"
+
+    def test_successful_typed_results_pass_through(self):
+        d = _started(200)
+        res = run_bounded_stages([
+            ("lock", lambda dl: LockAcquireResult(True, "acquired", 1.0, object())),
+            ("render", lambda dl: ChunkedRenderResult(True, ("p",), 1, "completed")),
+        ], d)
+        assert res.ok is True and res.reason == "completed"    # success results are not failures

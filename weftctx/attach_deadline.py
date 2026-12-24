@@ -292,7 +292,10 @@ def run_bounded_stages(stages: Sequence[Tuple[str, Callable[..., Any]]],
     with a typed ``deadline_exceeded:<stage>`` and the remaining stages are NOT
     attempted; a run whose LAST stage consumed the whole budget also stops
     (fail-closed ``deadline_exceeded``). A raising stage is a typed ``stage_error``
-    (never a silent pass). Local steps only -- no HTTP."""
+    (never a silent pass); a stage that RETURNS a failed typed outcome of this module
+    (``LockAcquireResult`` not acquired, ``ChunkedRenderResult`` not completed,
+    ``StageRunResult`` not ok) is a typed ``stage_result:<stage>:<reason>`` failure --
+    the returned result is NEVER ignored. Local steps only -- no HTTP."""
     if not deadline.started:
         return StageRunResult(False, "deadline_not_started", None, 0.0)
     skipped = []
@@ -309,15 +312,37 @@ def run_bounded_stages(stages: Sequence[Tuple[str, Callable[..., Any]]],
             return StageRunResult(False, f"unbounded_stage:{name}", name,
                                   deadline.elapsed_ms(), tuple(skipped))
         try:
-            fn(deadline)
+            returned = fn(deadline)
         except Exception as exc:
             return StageRunResult(False, f"stage_error:{name}:{type(exc).__name__}", name,
                                   deadline.elapsed_ms(), tuple(skipped))
+        failure = _typed_result_failure(name, returned)
+        if failure is not None:
+            # FIX-2 R1': a returned failed typed outcome propagates -- never a silent pass
+            return StageRunResult(False, failure, name, deadline.elapsed_ms(),
+                                  tuple(skipped))
     if deadline.expired():
         # the last stage consumed the whole budget: no work may run past the deadline
         return StageRunResult(False, "deadline_exceeded", None, deadline.elapsed_ms(),
                               tuple(skipped))
     return StageRunResult(True, "completed", None, deadline.elapsed_ms(), tuple(skipped))
+
+
+def _typed_result_failure(name: str, returned: Any) -> Optional[str]:
+    """FIX-2 R1': validate the typed outcomes this module returns for its bounded
+    operations when a stage RETURNS one instead of raising. A failed typed result
+    (``LockAcquireResult`` not acquired / ``ChunkedRenderResult`` not completed /
+    ``StageRunResult`` not ok) is a stage failure -- ``stage_result:<stage>:<reason>``;
+    any other return value passes through (raising stages keep the ``stage_error``
+    path). Required-stage outcomes are all validated: a failure here means NO provider
+    eligibility downstream (run_prefetch degrades to the mandatory tail)."""
+    if isinstance(returned, LockAcquireResult) and not returned.acquired:
+        return f"stage_result:{name}:{returned.reason}"
+    if isinstance(returned, ChunkedRenderResult) and not returned.completed:
+        return f"stage_result:{name}:{returned.reason}"
+    if isinstance(returned, StageRunResult) and not returned.ok:
+        return f"stage_result:{name}:{returned.reason}"
+    return None
 
 
 # --- deadline-aware bounded local operations (real helpers, real bound mechanisms) --------------
