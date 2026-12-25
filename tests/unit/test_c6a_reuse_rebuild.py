@@ -10,6 +10,7 @@ attach (C7 owns the confirmed atomic materialization); no new queue/background j
 no real heavy dispatch; absent/unknown/untrusted metadata -> exact legacy inline.
 """
 import json
+import time
 
 import pytest
 
@@ -19,6 +20,7 @@ from weftctx_plugin.weftctx.core import WeftCore
 from weftctx_plugin.weftctx.prepare_attach import (
     PreparedPacket, SourceMode, SourceSnapshot, TurnContext, prepare,
 )
+from weftctx_plugin.weftctx.prompt_builder import PromptBudgetExceeded
 
 WINDOW = 20_000
 # watermarks tuned to this harness: the FIRST (800-word) call rebuilds (estimate
@@ -454,3 +456,184 @@ def _run_to(chat, host, clock, turns, start=0):
         sent.append(host.call(list(chat)))
         chat.append({"role": "assistant", "content": f"answer {i} " + "ipsum " * 20})
     return sent
+
+
+# --- 6. review fix1: the CONFIGURED deadline bounds try_attach and gates the publish ----
+
+class _SteppingMono:
+    """Deterministic monotonic source: EVERY time.monotonic() call advances by `step`
+    seconds. Injected via monkeypatch so the try_attach operation duration is a known
+    constant (no wall-clock race); AttachDeadline and sawtooth both read time.monotonic."""
+
+    def __init__(self, step=0.05, t0=1000.0):
+        self.t = t0
+        self.step = step
+
+    def __call__(self):
+        self.t += self.step
+        return self.t
+
+
+def test_prefetch_tight_deadline_gates_publish(cleanup, tmp_path, monkeypatch):
+    """Blocker 1 (8d): the coerce-validated configured deadline IS the try_attach
+    budget. With context_prepare_attach_deadline_ms=1 and a stepping clock (50 ms
+    between op_start and op_now), the operation exceeds the budget INSIDE try_attach
+    (TAIL_ONLY), and the expired deadline gates the PUBLISH: the trace is tail-only
+    WITHOUT status/candidate_refs -- a late result is never published."""
+    clock = Clock()
+    host = _host(tmp_path / "q.db", clock, context_prepare_mode_text="prefetch",
+                 context_prepare_attach_deadline_ms=1)
+    cleanup(host)
+    packet = _ready_packet()
+    host.engine._prepared_packet = packet
+    host.engine._trusted_turn_context = _live_for(packet)
+    monkeypatch.setattr(time, "monotonic", _SteppingMono(step=0.05))
+    spy = _spy_gather(host.engine)
+    sent = _run(host, clock, 2)
+    assert spy == []
+    traces = _prefetch_traces(host.engine)
+    assert traces and all(t.get("status") == "none"
+                          and t.get("outcome") == "deadline_exceeded_tail_only"
+                          and "candidate_refs" not in t for t in traces)
+    assert all(t.get("canonical_attached") is False for t in traces)
+    joined = [json.dumps(m, ensure_ascii=False) for prompt in sent for m in prompt]
+    assert not any("[WEFTCTX RECALL]" in j for j in joined)
+    assert not any("[RETRIEVED CONTEXT]" in j for j in joined)
+
+
+def test_prefetch_default_deadline_publishes_under_same_clock(cleanup, tmp_path, monkeypatch):
+    """Control for blocker 1: with the SAME stepping clock (100 ms total operation)
+    but the DEFAULT 200 ms deadline, the operation fits and the FULL candidate
+    decision publishes as before -- the gating above is caused by the CONFIGURED
+    deadline, not by the clock patch itself."""
+    clock = Clock()
+    host = _host(tmp_path / "r.db", clock, context_prepare_mode_text="prefetch")
+    cleanup(host)
+    packet = _ready_packet()
+    host.engine._prepared_packet = packet
+    host.engine._trusted_turn_context = _live_for(packet)
+    monkeypatch.setattr(time, "monotonic", _SteppingMono(step=0.05))
+    spy = _spy_gather(host.engine)
+    _run(host, clock, 2)
+    assert spy == []
+    traces = _prefetch_traces(host.engine)
+    assert traces and any(t.get("status") == "full" and t.get("outcome") == "ok"
+                          and t.get("candidate_refs") == 1 for t in traces)
+
+
+# --- 7. review fix1: tail64 + transitive group closure in the optional fallback ---------
+
+def _long_tool_dialogue(turns=45):
+    """A >64-message dialogue: user/assistant turns with transitive tool groups
+    (assistant call + its tool result, TWO chained groups per tool turn) woven in."""
+    chat = []
+    for i in range(turns):
+        chat.append({"role": "user", "content": f"UM{i:03d} " + "lorem " * 10})
+        if i % 5 == 4:
+            for cid in (f"ca{i:03d}", f"cb{i:03d}"):
+                chat.append({"role": "assistant", "content": "",
+                             "tool_calls": [{"id": cid, "type": "function",
+                                             "function": {"name": "memory",
+                                                          "arguments": "{}"}}]})
+                chat.append({"role": "tool", "tool_call_id": cid,
+                             "content": f"TM{cid} " + "ipsum " * 10})
+        chat.append({"role": "assistant", "content": f"AM{i:03d} " + "dolor " * 10})
+    return chat
+
+
+@pytest.mark.parametrize("mode", ["off", "prefetch"])
+def test_optional_fallback_tail64_group_closure(cleanup, tmp_path, mode):
+    """Blocker 2 (8b): in the optional mandatory-only fallback (off AND prefetch) the
+    rebuild keeps the protected tail (>= the last 64 messages verbatim, contiguous,
+    no duplicates) and every kept group closes transitively: no orphan tool result,
+    the seed never starts on a tool, and the cut lands on a group boundary -- the
+    mandatory part is never truncated for the sake of the tail."""
+    assert len(_long_tool_dialogue()) > 64
+    clock = Clock()
+    # watermarks calibrated to this dialogue (measured: ~21 tokens/message, system+
+    # memory ~600): low leaves a seed budget that comfortably covers the last 64
+    # messages (~1350 tokens) while still cutting the older part of the dialogue.
+    host = _host(tmp_path / f"tail64_{mode}.db", clock, context_prepare_mode_text=mode,
+                 assembly_high_watermark_tokens=2500, assembly_low_watermark_tokens=2400,
+                 assembly_hard_max_tokens=4500)
+    cleanup(host)
+    host.engine._trusted_turn_context = _tc()
+    spy = _spy_gather(host.engine)
+    chat = _long_tool_dialogue()
+    clock.t += 30.0
+    sent = host.call(list(chat))
+    assert spy == []  # NO synchronous optional heavy gather in either mode
+
+    def _same(m, c):  # exact message identity (tool_calls/tool_call_id included)
+        return (m.get("role") == c["role"] and m.get("content") == c.get("content")
+                and [t["id"] for t in (m.get("tool_calls") or [])]
+                == [t["id"] for t in (c.get("tool_calls") or [])]
+                and m.get("tool_call_id") == c.get("tool_call_id"))
+
+    # map every sent message back to its (unique) dialogue occurrence
+    idx = []
+    for m in sent:
+        if not isinstance(m, dict):
+            continue
+        for ci, c in enumerate(chat):
+            if _same(m, c):
+                idx.append(ci)
+                break
+    assert idx, "no dialogue messages survived the fallback"
+    # contiguous tail, strictly increasing, no duplicates
+    assert idx == list(range(idx[0], idx[0] + len(idx)))
+    # protected tail: the LAST 64 messages are all kept verbatim ...
+    assert len(chat) - idx[0] >= 64
+    # ... and a real cut happened (the fallback is not "keep everything")
+    assert idx[0] > 0
+    # the cut never lands on a tool result: the seed starts on a non-tool message
+    assert chat[idx[0]]["role"] != "tool"
+    # transitive group closure: every kept tool result has its assistant call kept
+    kept = set(idx)
+    calls_seen = set()
+    for ci in idx:
+        m = chat[ci]
+        if m["role"] == "assistant" and m.get("tool_calls"):
+            calls_seen.update(tc["id"] for tc in m["tool_calls"])
+        elif m["role"] == "tool":
+            assert m["tool_call_id"] in calls_seen and (ci - 1) in kept, \
+                "orphan tool result: group not closed"
+    # the mandatory part is intact: current user text + memory block, no recall/
+    # retrieved injection (optional retrieval suppressed, tail-only fallback)
+    joined = json.dumps(sent, ensure_ascii=False)
+    assert chat[-2]["content"] in joined          # last user message verbatim
+    assert "[WEFTCTX MEMORY]" in joined
+    assert "[WEFTCTX RECALL]" not in joined
+    assert "[RETRIEVED CONTEXT]" not in joined
+
+
+# --- 8. review fix1: hard_cap typed refusal for the mandatory-only fallback -------------
+
+@pytest.mark.parametrize("mode", ["off", "prefetch"])
+def test_optional_fallback_hard_cap_typed_refusal(cleanup, tmp_path, mode):
+    """Blocker 3 (8c): driving the optional mandatory-only fallback past hard_max
+    raises the TYPED PromptBudgetExceeded BEFORE anything is sent or persisted
+    (the host falls back to its own messages). In optional mode the cap measures the
+    ACTUAL serialized token count of the exact prompt, not the calibrated estimate."""
+    clock = Clock()
+    hard = 600
+    eng = _engine(tmp_path / f"cap_{mode}.db", clock, context_prepare_mode_text=mode,
+                  assembly_high_watermark_tokens=400, assembly_low_watermark_tokens=300,
+                  assembly_hard_max_tokens=hard)
+    host = DummyHost(eng, context_window=WINDOW, system_prompt="OVERHEAD " * 1500)
+    host.start("saw")
+    cleanup(host)
+    eng._trusted_turn_context = _tc()
+    spy = _spy_gather(eng)
+    clock.t += 30.0
+    # mandatory content (system prompt alone >> hard_max) cannot fit even after
+    # truncation: the typed refusal must fire before the request goes out
+    with pytest.raises(PromptBudgetExceeded) as ei:
+        host.call([_big_user(0, words=20)])
+    assert ei.value.budget_tokens == hard
+    assert ei.value.actual_tokens > hard
+    assert host.sent == []          # nothing was sent to the model
+    assert spy == []                # and no heavy gather ran on the way
+    # the core recorded the typed overflow (raised to host -> host-side fallback)
+    assert eng._last_budget_overflow is not None
+    assert eng._last_budget_overflow["budget_tokens"] == hard

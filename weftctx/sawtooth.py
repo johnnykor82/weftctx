@@ -27,7 +27,7 @@ from . import router as _router
 from . import topic as topic_mod
 from .attach_deadline import AttachDeadline
 from .prepare_attach import (
-    MAX_ATTACH_BUDGET_MS, AssemblyMode, PolicyConfig, PreparedPacket, SourceMode,
+    AssemblyMode, PolicyConfig, PreparedPacket, SourceMode,
     TurnContext, resolve_policy, try_attach,
 )
 
@@ -678,24 +678,27 @@ class SawtoothAssembler:
             self._trace_event("c6a_prefetch_decision",
                               {**base, "status": "none", "outcome": "packet_absent_tail_only"})
             return
-        deadline_ms = self._cfg("context_prepare_attach_deadline_ms")
-        deadline = AttachDeadline(
-            deadline_ms if isinstance(deadline_ms, int) and not isinstance(deadline_ms, bool)
-            else MAX_ATTACH_BUDGET_MS).start()
+        # C6a fix (REQ-05-34 8d): ONE configured deadline bounds the WHOLE operation --
+        # the coerce-validated budget (coerce_deadline_ms inside AttachDeadline) IS the
+        # try_attach budget (never the hardcoded cap), and an expired deadline gates the
+        # PUBLISH: a late result is traced tail-only WITHOUT status/candidate_refs.
+        deadline = AttachDeadline(self._cfg("context_prepare_attach_deadline_ms")).start()
         op_start = time.monotonic()
         try:
             result = try_attach(packet, tc, self._prepare_policy_config(), live_tail,
-                                MAX_ATTACH_BUDGET_MS, op_start)
+                                deadline.deadline_ms, op_start)
         except Exception as e:  # the optional consult must never fail the request
             logger.warning(f"sawtooth: prefetch decision failed: {e}")
             self._trace_event("c6a_prefetch_decision",
                               {**base, "status": "none", "outcome": "decision_error_tail_only"})
             return
-        outcome = result.reason
         if deadline.expired():
-            outcome = "deadline_exceeded_tail_only"
+            self._trace_event("c6a_prefetch_decision",
+                              {**base, "status": "none",
+                               "outcome": "deadline_exceeded_tail_only"})
+            return
         self._trace_event("c6a_prefetch_decision",
-                          {**base, "status": result.status.value, "outcome": outcome,
+                          {**base, "status": result.status.value, "outcome": result.reason,
                            "candidate_refs": len(result.attached_refs)})
 
     def _fill_chunks(self, pool, budget: int) -> Tuple[List[str], List[Dict[str, Any]]]:
@@ -813,12 +816,23 @@ class SawtoothAssembler:
         p1, loss = self._memory_block(parts, candidates, seed, r_budget)
         p1_tokens = engine.prompt_builder.count_message_tokens(p1) if p1 else 0
 
-        total = self.calibrated(s_tokens + p1_tokens + t_tokens)
-        if total > marks["hard"]:
-            # Mandatory content (system + newest turns) does not fit even after
-            # truncation: same explicit contract as legacy (adapter falls back).
-            from .prompt_builder import PromptBudgetExceeded
-            raise PromptBudgetExceeded(total, marks["hard"])
+        out = [p0] + list(request_prefix) + ([p1] if p1 else []) + list(seed)
+        if self._optional_mode_active():
+            # C6a fix (REQ-05-34 8c): the optional mandatory-only fallback caps on the
+            # ACTUAL serialized token count of the exact prompt that would be sent --
+            # never the calibrated estimate -- and the typed refusal fires BEFORE
+            # anything is persisted or sent (host falls back to its own messages).
+            actual = sum(engine.prompt_builder.count_message_tokens(m) for m in out)
+            if actual > marks["hard"]:
+                from .prompt_builder import PromptBudgetExceeded
+                raise PromptBudgetExceeded(actual, marks["hard"])
+        else:
+            total = self.calibrated(s_tokens + p1_tokens + t_tokens)
+            if total > marks["hard"]:
+                # Mandatory content (system + newest turns) does not fit even after
+                # truncation: same explicit contract as legacy (adapter falls back).
+                from .prompt_builder import PromptBudgetExceeded
+                raise PromptBudgetExceeded(total, marks["hard"])
         cycle_id = (self.cycle["cycle_id"] + 1) if self.cycle else 0
         snapshot = {"p0": p0, "p1": p1, "anchor_key": seed_keys[0] if seed_keys else "",
                     "seed_keys": seed_keys, "head_hash": head_hash, "base_tokens": s_tokens + p1_tokens,
@@ -833,7 +847,6 @@ class SawtoothAssembler:
         self.overrides = {}
         if pending_truncation is not None:
             self._store_override(pending_truncation[0], "truncated", pending_truncation[1])
-        out = [p0] + list(request_prefix) + ([p1] if p1 else []) + list(seed)
         self.last_sent_estimate = snapshot["base_tokens"] + t_tokens
         elapsed = time.perf_counter() - started
         logger.info("WeftCtx rebuild #%d (%s): seed=%d msgs/%d tok, memory=%d tok, base=%d, %.2fs",
