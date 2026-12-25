@@ -450,6 +450,123 @@ class AdmissionGate:
         return gate
 
 
+# --- C7: the durable layer -- the pure gate backed by the store --------------------------
+
+class StoreBackedGate:
+    """C7: durable atomic admission -- the pure :class:`AdmissionGate` decision
+    logic backed by ``weftctx.store`` transactions (module boundary: the PURE
+    gate is NOT a durable CAS; THIS wrapper is).
+
+    The STORE is authoritative for the CAS: every admit/freeze/bind decision is
+    persisted by the store in ONE BEGIN IMMEDIATE transaction (atomic freeze+
+    bind, :meth:`~weftctx.store.ContextStore.admit_turn`), and the state survives
+    a store reopen (restart). The pure in-memory gate is kept in sync as the
+    decision layer (retry revalidation, queries) -- it is never the other way
+    round. The duck-typed surface (``profile_id``/``host_scope``/``session_id``/
+    ``record``/``admit``/``committed_head``) is exactly what
+    :func:`attach_at_admission` drives, so the pure decision function runs
+    UNCHANGED on top of the durable store. A store/gate divergence fails closed
+    (``store_gate_divergence``); it is never silently accepted.
+
+    :meth:`restore` seeds the gate from the durable position: the monotonic
+    counter (a restarted gate requires the strict +1 successor -- the starting
+    ordinal is never assumed), the committed head, the prepared markers and
+    every frozen bound decision. This is the restart-race safety the pure gate
+    can only serialize, not guarantee."""
+
+    def __init__(self, store: Any, gate: AdmissionGate) -> None:
+        self.store = store
+        self.gate = gate
+
+    @classmethod
+    def restore(cls, store: Any, *, profile_id: str, host_scope: str, session_id: str,
+                max_records: int = _DEFAULT_MAX_RECORDS) -> "StoreBackedGate":
+        """Rebuild the durable gate after a restart: the store snapshot (if any)
+        seeds the pure gate; a fresh store yields a fresh (unseeded) gate."""
+        snap = store.load_admission_state(profile_id=profile_id, host_scope=host_scope,
+                                          session_id=session_id)
+        if snap is not None:
+            return cls(store, AdmissionGate.from_dict(snap))
+        return cls(store, AdmissionGate(profile_id=profile_id, host_scope=host_scope,
+                                        session_id=session_id, max_records=max_records))
+
+    # identity passthrough (the gate is bound to one profile/scope/session)
+
+    @property
+    def profile_id(self) -> str:
+        return self.gate.profile_id
+
+    @property
+    def host_scope(self) -> str:
+        return self.gate.host_scope
+
+    @property
+    def session_id(self) -> str:
+        return self.gate.session_id
+
+    # --- decision-layer queries (pure gate mirror) --------------------------------------
+
+    def record(self, ordinal: int) -> Optional[AdmissionRecord]:
+        return self.gate.record(ordinal)
+
+    def is_admitted(self, ordinal: int) -> bool:
+        return self.gate.is_admitted(ordinal)
+
+    def opportunity(self, ordinal: int) -> Optional[str]:
+        return self.gate.opportunity(ordinal)
+
+    def committed_head(self) -> Optional[Tuple[int, str]]:
+        return self.gate.committed_head()
+
+    @property
+    def last_ordinal(self) -> Optional[int]:
+        return self.gate.last_ordinal
+
+    # --- durable writes (store authoritative; the mirror follows) ------------------------
+
+    def admit(self, *, uid: str, ordinal: int, predecessor_uid: Optional[str],
+              turn_id: str, source_mode: SourceMode,
+              bound: Optional[BoundAttach] = None) -> AdmissionDecision:
+        """Atomic durable admit: the store transaction (freeze + optional bind in
+        ONE transaction) decides; the pure gate mirrors the accepted record as
+        the decision layer. A mirror rejection after a store commit is a
+        divergence -> fail closed (``store_gate_divergence``)."""
+        opportunity = OPPORTUNITY_ATTACHED if bound is not None else OPPORTUNITY_FROZEN
+        admitted, reason = self.store.admit_turn(
+            profile_id=self.profile_id, host_scope=self.host_scope, session_id=self.session_id,
+            ordinal=ordinal, uid=uid, predecessor_uid=predecessor_uid, turn_id=turn_id,
+            source_mode=source_mode.value, opportunity=opportunity,
+            bound=bound.to_dict() if bound is not None else None)
+        if admitted:
+            mirror = self.gate.admit(uid=uid, ordinal=ordinal, predecessor_uid=predecessor_uid,
+                                     turn_id=turn_id, source_mode=source_mode, bound=bound)
+            if not mirror.admitted:
+                return AdmissionDecision(False, "store_gate_divergence",
+                                         self.gate.record(ordinal))
+        return AdmissionDecision(admitted, reason, self.gate.record(ordinal))
+
+    def complete(self, ordinal: int, outcome: TurnOutcome) -> bool:
+        """Terminal-immutable completion: the store transaction (record outcome +
+        committed-head advance together) decides; the mirror follows."""
+        ok = self.store.complete_turn(profile_id=self.profile_id, host_scope=self.host_scope,
+                                      session_id=self.session_id, ordinal=ordinal,
+                                      outcome=outcome.value)
+        if ok:
+            self.gate.complete(ordinal, outcome)
+        return ok
+
+    def mark_prepared(self, ordinal: int, fingerprint: str,
+                      uid: Optional[str] = None) -> bool:
+        """No duplicate prepare: the store (committed head + once) decides;
+        the mirror follows."""
+        ok = self.store.mark_prepared(profile_id=self.profile_id, host_scope=self.host_scope,
+                                      session_id=self.session_id, ordinal=ordinal,
+                                      fingerprint=fingerprint, uid=uid)
+        if ok:
+            self.gate.mark_prepared(ordinal, fingerprint, uid)
+        return ok
+
+
 # --- admission-time attach (freeze-aware; integrates the C1 contract) -------------------
 
 def attach_at_admission(gate: AdmissionGate, packet: Optional[PreparedPacket], live: TurnContext,

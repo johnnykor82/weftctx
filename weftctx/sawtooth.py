@@ -19,6 +19,7 @@ import json
 import logging
 import time
 from collections import OrderedDict
+from dataclasses import replace as _dc_replace
 from enum import IntEnum
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -27,8 +28,8 @@ from . import router as _router
 from . import topic as topic_mod
 from .attach_deadline import AttachDeadline
 from .prepare_attach import (
-    AssemblyMode, PolicyConfig, PreparedPacket, SourceMode,
-    TurnContext, resolve_policy, try_attach,
+    AssemblyMode, AttachStatus, PolicyConfig, PreparedPacket, SourceMode,
+    TurnContext, materialize_override, resolve_policy, try_attach,
 )
 
 logger = logging.getLogger(__name__)
@@ -634,15 +635,18 @@ class SawtoothAssembler:
         second synchronous path and runs no separate experiment). OFF -> the
         optional auto retrieval is suppressed (the mandatory header / tail /
         user+tool groups stay). PREFETCH -> never a synchronous heavy gather:
-        consult the shared C1 prepared-packet decision (candidate only; the
-        canonical attach/materialization is C7) and keep the mandatory-tail safe
-        fallback."""
+        consult the shared C1 prepared-packet decision; C7 applies the packet
+        ONLY on a confirmed durable commit (rendered ephemeral recall block),
+        every other outcome keeps the mandatory-tail safe fallback."""
         decision = getattr(self, "_current_prepare_decision", None)
         mode = decision.mode if decision is not None else AssemblyMode.INLINE
         if mode in (AssemblyMode.INLINE, AssemblyMode.SHADOW):
             return self._turn_recall(prompt, query, marks, now)
         if mode is AssemblyMode.PREFETCH:
-            self._prefetch_consult(query, live_tail)
+            # C7: a CONFIRMED durable apply returns the rendered ephemeral recall
+            # block; every other outcome keeps the mandatory-tail safe fallback ("").
+            applied = self._prefetch_consult(query, live_tail)
+            return applied[0] if applied else ""
         return ""
 
     def _rebuild_retrieve(self, query: str, now: float,
@@ -651,33 +655,42 @@ class SawtoothAssembler:
         shared decision as the reuse site. INLINE/SHADOW -> the exact legacy
         synchronous retrieval. OFF/PREFETCH -> no synchronous heavy gather: the
         rebuild proceeds tail-only (mandatory state/goals/seed/tail preserved;
-        prefetch consults the prepared-packet decision, candidate only)."""
+        prefetch consults the prepared-packet decision). C7: ONLY a CONFIRMED
+        durable apply contributes candidates (the resolved attached refs); every
+        other outcome stays the empty tail-only list."""
         decision = getattr(self, "_current_prepare_decision", None)
         mode = decision.mode if decision is not None else AssemblyMode.INLINE
         if mode in (AssemblyMode.INLINE, AssemblyMode.SHADOW):
             return self._retrieve(query, now)
         if mode is AssemblyMode.PREFETCH:
-            self._prefetch_consult(query, live_tail)
+            applied = self._prefetch_consult(query, live_tail)
+            return list(applied[1]) if applied else []
         return []
 
-    def _prefetch_consult(self, query: str, live_tail: List[Dict[str, Any]]) -> None:
+    def _prefetch_consult(self, query: str, live_tail: List[Dict[str, Any]]):
         """C6a PREFETCH: a bounded typed consult of the shared C1 prepared-packet
         decision (try_attach: successor claim + LIVE policy + operation deadline +
         ACL/forget revisions) for the CURRENT admitted turn -- never a synchronous
-        heavy gather, never a canonical mutation, no global router clock touched.
-        C6a NEVER materializes an override (the confirmed atomic ref/ACL/forget/CAS
-        materialization is C7): the outcome is traced as a candidate decision only
-        and the rendered prompt keeps the mandatory-tail safe fallback (explicit
-        typed reason). Absent packet/context -> typed ``packet_absent_tail_only``;
-        nothing is waited on and nothing attaches late (n->n+2 / tool / retry are
-        rejected by the claim itself)."""
+        heavy gather, no global router clock touched.
+
+        C7 (this is the ONE point where the packet is applied): after a passing
+        FULL/PARTIAL decision the packet is materialized and committed durably
+        (:meth:`_c7_apply` -- batched ref resolution + materialize_override + the
+        store CAS confirmed commit by generation). ONLY a CONFIRMED commit renders
+        the ephemeral block and traces ``canonical_attached: True``; the returned
+        ``(recall_text, candidates)`` feed the reuse/recall and rebuild sites.
+        Deadline/stale/mode-switch/not-ready/not-admitted -> tail-only: the packet
+        is NOT applied, nothing is materialized, no durable commit happens, and
+        the trace stays ``canonical_attached: False``. Absent packet/context ->
+        typed ``packet_absent_tail_only``; nothing attaches late (n->n+2 / tool /
+        retry / post-readiness are rejected by the claim and the admission CAS)."""
         tc = getattr(self.engine, "_trusted_turn_context", None)
         packet = getattr(self.engine, "_prepared_packet", None)
         base = {"session_id": self._session(), "canonical_attached": False}
         if not isinstance(tc, TurnContext) or not isinstance(packet, PreparedPacket):
             self._trace_event("c6a_prefetch_decision",
                               {**base, "status": "none", "outcome": "packet_absent_tail_only"})
-            return
+            return None
         # C6a fix (REQ-05-34 8d): ONE configured deadline bounds the WHOLE operation --
         # the coerce-validated budget (coerce_deadline_ms inside AttachDeadline) IS the
         # try_attach budget (never the hardcoded cap), and an expired deadline gates the
@@ -691,15 +704,106 @@ class SawtoothAssembler:
             logger.warning(f"sawtooth: prefetch decision failed: {e}")
             self._trace_event("c6a_prefetch_decision",
                               {**base, "status": "none", "outcome": "decision_error_tail_only"})
-            return
+            return None
         if deadline.expired():
             self._trace_event("c6a_prefetch_decision",
                               {**base, "status": "none",
                                "outcome": "deadline_exceeded_tail_only"})
-            return
+            return None
+        if result.status in (AttachStatus.FULL, AttachStatus.PARTIAL):
+            # C7: the confirmed application -- batched resolve + materialize + the
+            # durable CAS commit. Only a confirmed commit is canonical_attached.
+            applied, commit_reason = self._c7_apply(result, tc, packet, live_tail)
+            if applied is not None:
+                self._trace_event("c6a_prefetch_decision",
+                                  {**base, "canonical_attached": True,
+                                   "status": result.status.value, "outcome": result.reason,
+                                   "candidate_refs": len(result.attached_refs),
+                                   "generation": result.generation, "commit": commit_reason})
+                return applied
+            # not confirmed (no admission / frozen opportunity / stale generation /
+            # revision change / conflict / unresolved refs): tail-only, the packet is
+            # NOT applied and NO canonical state changed (REQ-05-55a).
+            self._trace_event("c6a_prefetch_decision",
+                              {**base, "status": result.status.value, "outcome": result.reason,
+                               "candidate_refs": len(result.attached_refs),
+                               "commit": commit_reason})
+            return None
         self._trace_event("c6a_prefetch_decision",
                           {**base, "status": result.status.value, "outcome": result.reason,
                            "candidate_refs": len(result.attached_refs)})
+        return None
+
+    def _c7_apply(self, result, tc: TurnContext, packet: PreparedPacket,
+                  live_tail: List[Dict[str, Any]]):
+        """C7 confirmed application of a passing FULL/PARTIAL decision.
+
+        Ordered, fail-closed steps: (1) resolve the validated attached refs with
+        ONE batched store query (AC-05-33a; ids absent from the store -- revoked/
+        deleted -- drop out, making the attach partial, never failing it,
+        AC-05-33b); (2) materialize the override ONLY from the validated+resolved
+        subset (:func:`materialize_override`, B4); (3) the durable CONFIRMED
+        commit -- the store CAS checks the admitted ordinal's frozen bound
+        decision atomically with the materialization (stale generation / frozen
+        opportunity / not admitted / revision change fail closed; the same
+        generation commits idempotently on retry/resume, AC-05-33d); (4) render
+        the EPHEMERAL recall block from the rights-checked refs (AC-05-33f -- the
+        candidate refs are never persisted as canonical content; the rendered
+        turn header is saved by the existing override mechanism).
+
+        Returns ``((recall_text, candidates), commit_reason)`` -- ``recall_text``/
+        ``candidates`` are None unless the commit was CONFIRMED."""
+        store = self.engine.store
+        # 1. batched ref resolution: ONE query for the whole attached subset
+        resolved = store.fetch_events_by_ids(result.attached_refs)
+        live_refs = [eid for eid in result.attached_refs if eid in resolved]
+        if not live_refs:
+            return None, "refs_unresolved_tail_only"
+        # 2. materialize ONLY from the validated + resolved subset
+        adjusted = _dc_replace(result, attached_refs=tuple(live_refs))
+        override = materialize_override(packet, live_tail, adjusted)
+        if override is None:
+            return None, "materialize_rejected_tail_only"
+        # 3. durable confirmed commit (atomic CAS by generation; idempotent retry)
+        ok, reason = store.confirm_generation(
+            profile_id=tc.profile_id, host_scope=tc.host_scope, session_id=tc.session_id,
+            ordinal=tc.admission_ordinal, generation_id=result.generation,
+            bound_uid=result.bound_uid, cycle_id=tc.cycle_id, status=result.status.value,
+            override=override, acl_revision=tc.acl_revision, forget_revision=tc.forget_revision)
+        if not ok:
+            return None, f"commit_{reason}_tail_only"
+        # 4. ephemeral render of the rights-checked refs (never canonical refs)
+        text = self._render_attached_recall(resolved, live_refs)
+        candidates = [self._candidate_for_event(packet, resolved[eid]) for eid in live_refs]
+        return (text, candidates), reason
+
+    def _render_attached_recall(self, resolved: Dict[str, Dict[str, Any]],
+                                live_refs: List[str]) -> str:
+        """The ephemeral recall block of the attached refs (rendered AFTER the
+        rights checks; the block itself is transient prompt content -- the durable
+        artifact is the confirmed generation commit, the candidate refs are never
+        written to canonical storage)."""
+        lines = [f"[{resolved[eid]['type']} id={eid}] {resolved[eid]['content'] or ''}"
+                 for eid in live_refs]
+        return ("[WEFTCTX RECALL] Найдено в памяти по этому сообщению "
+                "(это память, не слова пользователя):\n" + "\n".join(lines))
+
+    def _candidate_for_event(self, packet: PreparedPacket, row: Dict[str, Any]):
+        """A rebuild-site candidate from a resolved attached ref (score from the
+        ref's metadata hint -- never raw hint text, B4)."""
+        score = 0.0
+        for ref in packet.refs:
+            if ref.event_id == row["event_id"]:
+                for k, v in ref.meta:
+                    if k == "score":
+                        try:
+                            score = float(v)
+                        except ValueError:
+                            score = 0.0
+                break
+        return _router.RetrievalCandidate(event_id=row["event_id"], score=score,
+                                          content=row["content"] or "", type=row["type"],
+                                          timestamp=row["timestamp"] or "")
 
     def _fill_chunks(self, pool, budget: int) -> Tuple[List[str], List[Dict[str, Any]]]:
         """Deterministic budgeted rendering of candidates: whole chunks, then one head slice."""

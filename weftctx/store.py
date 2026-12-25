@@ -5,7 +5,7 @@ import hashlib
 import datetime
 import logging
 import re
-from typing import Optional, List, Dict, Any, Tuple
+from typing import Optional, List, Dict, Any, Tuple, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -260,6 +260,65 @@ class ContextStore:
         )
         """)
 
+        # SPEC-WEFTCTX-05 C7: durable admission / freeze / bound / generation CAS.
+        # One row per admitted turn (freeze: the opportunity; bound_json: the
+        # frozen attach decision bound at the INITIAL admission). The admit row
+        # and its bound decision are written in ONE transaction (admit_turn).
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS admission_records (
+            profile_id TEXT NOT NULL,
+            host_scope TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            ordinal INTEGER NOT NULL,
+            uid TEXT NOT NULL,
+            predecessor_uid TEXT NULL,
+            turn_id TEXT NOT NULL,
+            source_mode TEXT NOT NULL,
+            opportunity TEXT NOT NULL,
+            outcome TEXT NULL,
+            bound_json TEXT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (profile_id, host_scope, session_id, ordinal)
+        )
+        """)
+        # Durable gate position: the monotonic ordinal counter (never resets on
+        # restart -- a restored gate requires the strict +1 successor), the
+        # committed head, and the once-per-head prepared markers.
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS admission_meta (
+            profile_id TEXT NOT NULL,
+            host_scope TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            last_ordinal INTEGER NULL,
+            committed_ordinal INTEGER NOT NULL DEFAULT -1,
+            committed_uid TEXT NULL,
+            prepared_json TEXT NOT NULL DEFAULT '{}',
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (profile_id, host_scope, session_id)
+        )
+        """)
+        # Confirmed materialization commits, keyed by the CAS generation token:
+        # the SAME generation commits idempotently (no duplicate rows on
+        # retry/resume); a DIFFERENT payload under one generation is a conflict.
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS admission_generations (
+            profile_id TEXT NOT NULL,
+            host_scope TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            generation_id TEXT NOT NULL,
+            ordinal INTEGER NOT NULL,
+            bound_uid TEXT NOT NULL,
+            cycle_id INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            override_json TEXT NOT NULL,
+            override_sha TEXT NOT NULL,
+            acl_revision INTEGER NOT NULL,
+            forget_revision INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (profile_id, host_scope, session_id, generation_id)
+        )
+        """)
+
         conn.commit()
         # WAL only for databases that never held events: switching a populated
         # database is an explicit, backed-up operation (migrations.enable_wal).
@@ -330,6 +389,344 @@ class ContextStore:
         finally:
             conn.close()
         return {r["message_key"]: json.loads(r["message_json"]) for r in rows}
+
+    # --- SPEC-WEFTCTX-05 C7: durable admission / freeze / bound / generation CAS ---
+    #
+    # The durable atomic CAS behind weftctx.admission.StoreBackedGate. Multi-table
+    # transactions follow the reassign_session pattern (explicit BEGIN IMMEDIATE,
+    # commit at the end, rollback on error). The store is AUTHORITATIVE: the pure
+    # in-memory AdmissionGate is a decision layer kept in sync, never the other
+    # way round. Identity is (profile_id, host_scope, session_id) -- rows never
+    # cross profiles/sessions.
+
+    @staticmethod
+    def _c7_revision_valid(rev: Any) -> bool:
+        """A trustworthy ACL/forget revision: a non-bool int >= 0 (same rule as
+        prepare_attach._revision_valid; duplicated here so the store stays
+        standalone). UNKNOWN/None/str/bool are NOT valid -> fail closed."""
+        return isinstance(rev, int) and not isinstance(rev, bool) and rev >= 0
+
+    def admit_turn(self, *, profile_id: str, host_scope: str, session_id: str,
+                   ordinal: int, uid: str, predecessor_uid: Optional[str],
+                   turn_id: str, source_mode: str, opportunity: str,
+                   bound: Optional[Dict[str, Any]] = None) -> Tuple[bool, str]:
+        """Atomic durable admission: the admit record (freeze: the opportunity)
+        AND its bound packet decision land in ONE BEGIN IMMEDIATE transaction --
+        a restart can never observe a half admission (atomic freeze+bind).
+
+        1:1 ordinal/UID CAS, the same rules as the pure AdmissionGate: a retry
+        of the same ordinal+uid is idempotent (``already_admitted``) but metadata
+        must not drift (``retry_metadata_mismatch``); a different uid at the same
+        ordinal is ``ordinal_uid_conflict``; a uid never reappears at another
+        ordinal (``uid_reused_different_ordinal``); once a durable position
+        exists, the next admission must be the strict +1 successor
+        (``ordinal_not_successor``); the predecessor must equal the uid admitted
+        at ordinal-1 when that record is available (``wrong_predecessor``).
+        Returns ``(admitted, reason)``."""
+        conn = self._get_connection()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            now = datetime.datetime.now(tz=datetime.timezone.utc).isoformat()
+            meta = conn.execute(
+                "SELECT last_ordinal FROM admission_meta WHERE profile_id=? AND host_scope=? AND session_id=?",
+                (profile_id, host_scope, session_id)).fetchone()
+            rec = conn.execute(
+                "SELECT uid, predecessor_uid, turn_id, source_mode FROM admission_records "
+                "WHERE profile_id=? AND host_scope=? AND session_id=? AND ordinal=?",
+                (profile_id, host_scope, session_id, ordinal)).fetchone()
+            if rec is not None:
+                if rec["uid"] == uid:
+                    if (rec["predecessor_uid"] != predecessor_uid or rec["turn_id"] != turn_id
+                            or rec["source_mode"] != source_mode):
+                        conn.rollback()
+                        return False, "retry_metadata_mismatch"
+                    conn.rollback()
+                    return False, "already_admitted"      # idempotent retry; no re-freeze
+                conn.rollback()
+                return False, "ordinal_uid_conflict"
+            seen = conn.execute(
+                "SELECT ordinal FROM admission_records "
+                "WHERE profile_id=? AND host_scope=? AND session_id=? AND uid=?",
+                (profile_id, host_scope, session_id, uid)).fetchone()
+            if seen is not None:
+                conn.rollback()
+                return False, "uid_reused_different_ordinal"
+            last = meta["last_ordinal"] if meta is not None else None
+            if last is not None and ordinal != last + 1:
+                conn.rollback()
+                return False, "ordinal_not_successor"
+            prior = conn.execute(
+                "SELECT uid FROM admission_records "
+                "WHERE profile_id=? AND host_scope=? AND session_id=? AND ordinal=?",
+                (profile_id, host_scope, session_id, ordinal - 1)).fetchone()
+            if prior is not None and prior["uid"] != predecessor_uid:
+                conn.rollback()
+                return False, "wrong_predecessor"
+            conn.execute(
+                "INSERT INTO admission_records (profile_id, host_scope, session_id, ordinal, uid, "
+                "predecessor_uid, turn_id, source_mode, opportunity, outcome, bound_json, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
+                (profile_id, host_scope, session_id, ordinal, uid, predecessor_uid, turn_id,
+                 source_mode, opportunity,
+                 json.dumps(bound, ensure_ascii=False, sort_keys=True) if bound is not None else None,
+                 now))
+            conn.execute(
+                "INSERT INTO admission_meta (profile_id, host_scope, session_id, last_ordinal, "
+                "committed_ordinal, committed_uid, prepared_json, updated_at) "
+                "VALUES (?, ?, ?, ?, -1, NULL, '{}', ?) "
+                "ON CONFLICT(profile_id, host_scope, session_id) DO UPDATE SET "
+                "last_ordinal=excluded.last_ordinal, updated_at=excluded.updated_at",
+                (profile_id, host_scope, session_id, ordinal, now))
+            conn.commit()
+            return True, "admitted"
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def complete_turn(self, *, profile_id: str, host_scope: str, session_id: str,
+                      ordinal: int, outcome: str) -> bool:
+        """Record how an admitted turn resolved -- TERMINAL IMMUTABLE, in one
+        transaction (record outcome + committed-head advance together). The same
+        outcome repeated is idempotent (True); a conflicting outcome is denied
+        (False). Only ``committed`` advances the committed head, and an old
+        completion never regresses it. False for an unknown ordinal."""
+        conn = self._get_connection()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            rec = conn.execute(
+                "SELECT outcome FROM admission_records "
+                "WHERE profile_id=? AND host_scope=? AND session_id=? AND ordinal=?",
+                (profile_id, host_scope, session_id, ordinal)).fetchone()
+            if rec is None:
+                conn.rollback()
+                return False
+            if rec["outcome"] is not None:
+                same = outcome == rec["outcome"]
+                conn.rollback()
+                return same
+            conn.execute(
+                "UPDATE admission_records SET outcome=? "
+                "WHERE profile_id=? AND host_scope=? AND session_id=? AND ordinal=?",
+                (outcome, profile_id, host_scope, session_id, ordinal))
+            if outcome == "committed":
+                meta = conn.execute(
+                    "SELECT committed_ordinal, committed_uid FROM admission_meta "
+                    "WHERE profile_id=? AND host_scope=? AND session_id=?",
+                    (profile_id, host_scope, session_id)).fetchone()
+                if meta is None or ordinal > (meta["committed_ordinal"] if meta else -1):
+                    uid = conn.execute(
+                        "SELECT uid FROM admission_records "
+                        "WHERE profile_id=? AND host_scope=? AND session_id=? AND ordinal=?",
+                        (profile_id, host_scope, session_id, ordinal)).fetchone()["uid"]
+                    now = datetime.datetime.now(tz=datetime.timezone.utc).isoformat()
+                    conn.execute(
+                        "UPDATE admission_meta SET committed_ordinal=?, committed_uid=?, updated_at=? "
+                        "WHERE profile_id=? AND host_scope=? AND session_id=?",
+                        (ordinal, uid, now, profile_id, host_scope, session_id))
+            conn.commit()
+            return True
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def mark_prepared(self, *, profile_id: str, host_scope: str, session_id: str,
+                      ordinal: int, fingerprint: str,
+                      uid: Optional[str] = None) -> bool:
+        """No duplicate prepare: accept ONLY the confirmed committed head
+        (matching UID), once. A noncommitted / cancelled / failed / unknown /
+        stale ordinal gets no job. Atomic with the head read (one transaction)."""
+        conn = self._get_connection()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            meta = conn.execute(
+                "SELECT committed_ordinal, committed_uid, prepared_json FROM admission_meta "
+                "WHERE profile_id=? AND host_scope=? AND session_id=?",
+                (profile_id, host_scope, session_id)).fetchone()
+            if meta is None or meta["committed_ordinal"] != ordinal:
+                conn.rollback()
+                return False                              # not the committed head -> no job
+            if uid is not None and uid != meta["committed_uid"]:
+                conn.rollback()
+                return False                              # UID mismatch -> no job
+            prepared = json.loads(meta["prepared_json"])
+            if str(ordinal) in prepared:
+                conn.rollback()
+                return False                              # already prepared (once)
+            prepared[str(ordinal)] = fingerprint
+            now = datetime.datetime.now(tz=datetime.timezone.utc).isoformat()
+            conn.execute(
+                "UPDATE admission_meta SET prepared_json=?, updated_at=? "
+                "WHERE profile_id=? AND host_scope=? AND session_id=?",
+                (json.dumps(prepared, ensure_ascii=False, sort_keys=True), now,
+                 profile_id, host_scope, session_id))
+            conn.commit()
+            return True
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def load_admission_state(self, *, profile_id: str, host_scope: str,
+                             session_id: str) -> Optional[Dict[str, Any]]:
+        """Restore snapshot for a restarted gate (AdmissionGate.from_dict shape):
+        the durable position (last_ordinal -> seeded +1 CAS), the committed head,
+        the per-head prepared markers and every admission record with its frozen
+        bound decision. None when nothing was ever admitted for this identity."""
+        conn = self._get_connection()
+        try:
+            meta = conn.execute(
+                "SELECT last_ordinal, committed_ordinal, committed_uid, prepared_json "
+                "FROM admission_meta WHERE profile_id=? AND host_scope=? AND session_id=?",
+                (profile_id, host_scope, session_id)).fetchone()
+            if meta is None:
+                return None
+            rows = conn.execute(
+                "SELECT ordinal, uid, predecessor_uid, turn_id, source_mode, opportunity, "
+                "outcome, bound_json FROM admission_records "
+                "WHERE profile_id=? AND host_scope=? AND session_id=? ORDER BY ordinal",
+                (profile_id, host_scope, session_id)).fetchall()
+        finally:
+            conn.close()
+        records, seen_uids = [], {}
+        for r in rows:
+            rd = {"ordinal": r["ordinal"], "uid": r["uid"],
+                  "predecessor_uid": r["predecessor_uid"], "turn_id": r["turn_id"],
+                  "source_mode": r["source_mode"], "opportunity": r["opportunity"],
+                  "outcome": r["outcome"]}
+            if r["bound_json"] is not None:
+                rd["bound"] = json.loads(r["bound_json"])
+            records.append(rd)
+            seen_uids[r["uid"]] = r["ordinal"]
+        return {"profile_id": profile_id, "host_scope": host_scope, "session_id": session_id,
+                "last_ordinal": meta["last_ordinal"],
+                "committed_ordinal": meta["committed_ordinal"],
+                "committed_uid": meta["committed_uid"],
+                "prepared": json.loads(meta["prepared_json"]),
+                "records": records, "seen_uids": seen_uids}
+
+    def confirm_generation(self, *, profile_id: str, host_scope: str, session_id: str,
+                           ordinal: int, generation_id: str, bound_uid: str, cycle_id: int,
+                           status: str, override: Dict[str, Any],
+                           acl_revision: Any, forget_revision: Any) -> Tuple[bool, str]:
+        """Atomic durable CONFIRMED commit (the C7 CAS): the generation check, the
+        revision re-check and the materialization insert are ONE BEGIN IMMEDIATE
+        transaction -- generation/revision are atomic with materialization
+        (AC-05-33d), and a retry/resume re-checks them.
+
+        Fail closed (no canonical write) on: an invalid generation/revision
+        (``revision_invalid``); no admission record for the ordinal
+        (``not_admitted`` -- a late attach after readiness has no admission to
+        commit against); a frozen opportunity (``opportunity_frozen``); a bound
+        decision that was not a success or bound a different generation
+        (``stale_generation`` -- the prepare/attach race never applies a stale
+        generation); bound authority revisions different from the presented ones
+        (``revision_changed``); a different payload already committed under the
+        same generation (``generation_conflict``). The SAME generation with the
+        SAME payload commits idempotently (``already_committed``, no duplicate
+        row). Otherwise the row is inserted and ``(True, "committed")`` returned.
+        """
+        if not isinstance(generation_id, str) or not generation_id:
+            return False, "revision_invalid"
+        if not (self._c7_revision_valid(acl_revision) and self._c7_revision_valid(forget_revision)):
+            return False, "revision_invalid"
+        override_json = json.dumps(override, ensure_ascii=False, sort_keys=True)
+        override_sha = hashlib.sha256(override_json.encode("utf-8")).hexdigest()
+        conn = self._get_connection()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            rec = conn.execute(
+                "SELECT uid, outcome, bound_json FROM admission_records "
+                "WHERE profile_id=? AND host_scope=? AND session_id=? AND ordinal=?",
+                (profile_id, host_scope, session_id, ordinal)).fetchone()
+            if rec is None:
+                conn.rollback()
+                return False, "not_admitted"
+            if rec["bound_json"] is None:
+                conn.rollback()
+                return False, "opportunity_frozen"
+            bound = json.loads(rec["bound_json"])
+            if bound.get("status") not in ("full", "partial"):
+                conn.rollback()
+                return False, "stale_generation"          # the bound decision failed
+            if bound.get("generation") != generation_id:
+                conn.rollback()
+                return False, "stale_generation"          # a stale generation never applies
+            authority = bound.get("authority")
+            if authority is not None:
+                if (authority.get("acl_revision") != acl_revision
+                        or authority.get("forget_revision") != forget_revision):
+                    conn.rollback()
+                    return False, "revision_changed"
+            existing = conn.execute(
+                "SELECT override_sha FROM admission_generations "
+                "WHERE profile_id=? AND host_scope=? AND session_id=? AND generation_id=?",
+                (profile_id, host_scope, session_id, generation_id)).fetchone()
+            if existing is not None:
+                same = existing["override_sha"] == override_sha
+                conn.rollback()
+                return (True, "already_committed") if same else (False, "generation_conflict")
+            now = datetime.datetime.now(tz=datetime.timezone.utc).isoformat()
+            conn.execute(
+                "INSERT INTO admission_generations (profile_id, host_scope, session_id, "
+                "generation_id, ordinal, bound_uid, cycle_id, status, override_json, "
+                "override_sha, acl_revision, forget_revision, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (profile_id, host_scope, session_id, generation_id, ordinal, bound_uid,
+                 cycle_id, status, override_json, override_sha, acl_revision, forget_revision, now))
+            conn.commit()
+            return True, "committed"
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def load_generation(self, *, profile_id: str, host_scope: str, session_id: str,
+                        generation_id: str) -> Optional[Dict[str, Any]]:
+        """The confirmed materialization committed under a CAS generation
+        (None when nothing was committed). Used by retry/resume re-validation."""
+        conn = self._get_connection()
+        try:
+            row = conn.execute(
+                "SELECT generation_id, ordinal, bound_uid, cycle_id, status, override_json, "
+                "acl_revision, forget_revision, created_at FROM admission_generations "
+                "WHERE profile_id=? AND host_scope=? AND session_id=? AND generation_id=?",
+                (profile_id, host_scope, session_id, generation_id)).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            return None
+        return {"generation_id": row["generation_id"], "ordinal": row["ordinal"],
+                "bound_uid": row["bound_uid"], "cycle_id": row["cycle_id"],
+                "status": row["status"], "override": json.loads(row["override_json"]),
+                "acl_revision": row["acl_revision"], "forget_revision": row["forget_revision"],
+                "created_at": row["created_at"]}
+
+    def fetch_events_by_ids(self, event_ids: Sequence) -> Dict[str, Dict[str, Any]]:
+        """Batched ref resolution (AC-05-33a): the cached event ids resolve with
+        ONE batch SELECT -- never N per-id queries. Ids that are absent (revoked/
+        deleted) are simply missing from the result (the caller drops them ->
+        partial attach, the attach itself never fails on them, AC-05-33b)."""
+        ids = [str(e) for e in dict.fromkeys(event_ids or ()) if e]
+        if not ids:
+            return {}
+        placeholders = ",".join("?" * len(ids))
+        conn = self._get_connection()
+        try:
+            rows = conn.execute(
+                f"SELECT id, session_id, segment_id, timestamp, type, role, content "
+                f"FROM events WHERE id IN ({placeholders})", ids).fetchall()
+        finally:
+            conn.close()
+        return {r["id"]: {"event_id": r["id"], "session_id": r["session_id"],
+                          "segment_id": r["segment_id"], "timestamp": r["timestamp"],
+                          "type": r["type"], "role": r["role"], "content": r["content"]}
+                for r in rows}
 
     # --- Session Methods ---
 
