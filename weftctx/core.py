@@ -1,13 +1,15 @@
 import copy
+import dataclasses
 import datetime
 import json
 import logging
 import os
 import threading
+import time
 import uuid
 from functools import wraps
 from collections import deque
-from typing import Dict, List, Any, Optional
+from typing import Dict, List, Any, Optional, Tuple
 
 MEMORY_ACCESS_HINT_SHORT = """[MEMORY ACCESS]
 Memory tools доступны: list_segments, context_search(query, segment='all', \
@@ -73,6 +75,8 @@ from . import prompt_builder
 from . import observability
 from . import composition
 from . import sawtooth
+from . import admission
+from . import prepare_attach
 from . import config as config_module
 from . import store
 from . import tools
@@ -90,6 +94,16 @@ logger = logging.getLogger(__name__)
 
 PLUGIN_DIR = config_module.PLUGIN_DIR
 DEFAULT_DB_PATH = os.path.join(PLUGIN_DIR, "db", "plugin.db")
+
+# C10 producer constants. The admission gate identity is the engine's OWN
+# authoritative runtime identity (agent + native-hook runtime + session) --
+# never derived from message text, profile, or env (REQ-05-50).
+_C10_HOST_SCOPE = "native"
+# Ref cap of the background prepare-job packet (metadata-only candidate refs).
+_C10_PREPARE_REF_LIMIT = 8
+# Host turn statuses understood by the durable-success mapping (REQ-05-21/53);
+# anything else is UNKNOWN -> no job.
+_C10_TURN_STATUSES = frozenset({"completed", "failed", "interrupted", "cancelled"})
 
 # One LIMITED-mode warning per process: a host creates several cores (plugin,
 # worker, one per MCP server) and the message is about the installation, not
@@ -238,6 +252,17 @@ class WeftCore:
         self._active_turn_start_index = None
         self._active_turn_event_ids = set()
         self._last_native_turn_uid = None
+        # C10 producer state. `_trusted_turn_context` / `_prepared_packet` are
+        # read by sawtooth._prefetch_consult; they are set ONLY from trusted host
+        # admission metadata at the admission boundary (_capture_trusted_turn) and
+        # ONLY from a real prepare() result (_run_prepare_job). Absent/unknown ->
+        # None (legacy inline; the consult reports packet_absent_tail_only).
+        self._trusted_turn_context: Optional[prepare_attach.TurnContext] = None
+        self._prepared_packet: Optional[prepare_attach.PreparedPacket] = None
+        # (TurnContext, query) of the last ADMITTED trusted turn, consumed once by
+        # its on_turn_complete outcome (committed -> prepare-job). No cross-turn flag.
+        self._trusted_turn: Optional[Tuple[prepare_attach.TurnContext, str]] = None
+        self._prepare_job_ordinal: Optional[int] = None
         # A5: cached session_id from on_session_start, used by compress() if
         # hermes_logging._session_context is unavailable.
         self._pending_session_id: Optional[str] = None
@@ -1048,7 +1073,8 @@ class WeftCore:
         self._active_turn_start_index = None
         self._active_turn_event_ids.clear()
 
-    def _bind_native_turn(self, messages, incoming_message) -> None:
+    def _bind_native_turn(self, messages, incoming_message,
+                          trusted_admission: Optional[Dict[str, Any]] = None) -> None:
         """Use the host's original incoming message, not synthetic user rows."""
         if not isinstance(incoming_message, dict) or incoming_message.get("role") != "user":
             self._clear_active_turn()
@@ -1088,6 +1114,221 @@ class WeftCore:
             self._active_turn_key = copy.deepcopy(key)
         # Compaction may shift the same host incoming message in its buffer.
         self._active_turn_start_index = position
+        # C10 producer capture point: the admission boundary of a native user
+        # turn (before any host-side `_voice_turn_pending` consumption).
+        self._capture_trusted_turn(incoming_message, trusted_admission)
+
+    # --- C10 producer: trusted admission capture + background prepare-job -------
+
+    def _clear_trusted_state(self) -> None:
+        """Drop the trusted per-turn state (session reset/end lifecycle). The
+        prepared packet dies with the session -- a restarted session never
+        resurrects a late packet (REQ-05-21: no late attach)."""
+        self._trusted_turn_context = None
+        self._prepared_packet = None
+        self._trusted_turn = None
+        self._prepare_job_ordinal = None
+
+    @staticmethod
+    def _trusted_admission_metadata(trusted_admission: Optional[Dict[str, Any]]):
+        """Validate the host's bound-admission metadata -> ``(SourceMode, turn_id)``
+        or None (untrusted).
+
+        The ONLY trust source is the host's admission metadata (the effective
+        source-mode tri-state proved from the bound admission source + the stable
+        host turn id). Absent / not a mapping / unknown source_mode / missing
+        turn_id -> None -> legacy inline. Trust is NEVER inferred from message
+        text, profile, or env (REQ-05-50, ADR-C-01)."""
+        if not isinstance(trusted_admission, dict):
+            return None
+        mode = prepare_attach.SourceMode.parse(trusted_admission.get("source_mode"))
+        if mode not in (prepare_attach.SourceMode.EXPLICIT_TEXT,
+                        prepare_attach.SourceMode.VOICE):
+            return None
+        turn_id = trusted_admission.get("turn_id")
+        if not isinstance(turn_id, str) or not turn_id:
+            return None
+        return mode, turn_id
+
+    def _capture_trusted_turn(self, incoming_message: Dict[str, Any],
+                              trusted_admission: Optional[Dict[str, Any]]) -> None:
+        """C10 producer: set `self._trusted_turn_context` ONLY from trusted host
+        admission metadata; anything absent/unknown clears it (legacy inline --
+        sawtooth._prefetch_consult then reports `packet_absent_tail_only`).
+
+        On a trusted explicit PREFETCH admission the durable admission CAS is
+        driven here (`attach_at_admission`: freeze + bind in ONE store
+        transaction), so the C1/C2 invariants (1:1 ordinal/uid, strict +1
+        successor, never n->n+2, no late attach, packet source == committed
+        head) are enforced by the store, not by this code. A CAS refusal fails
+        closed: no context is set (legacy inline), the reason is logged.
+
+        ABSENT metadata (None -- a legacy host, or an offline test injecting the
+        context directly) leaves `_trusted_turn_context`/`_prepared_packet`
+        untouched: the producer only ever acts on an explicit C10 contract.
+        That is safe in production because a packet can only exist for the
+        NEXT successor ordinal, so a stale context can never claim it
+        (``not_immediate_successor``). Explicit-but-invalid metadata (unknown
+        source_mode / missing turn_id) is a trusted tri-state answer of
+        "unknown": it CLEARS the context (legacy inline, no stale cross-turn
+        flag, REQ-05-50)."""
+        if trusted_admission is None:
+            return
+        self._trusted_turn_context = None
+        self._trusted_turn = None
+        meta = self._trusted_admission_metadata(trusted_admission)
+        uid = incoming_message.get("message_uid") if isinstance(incoming_message, dict) else None
+        if meta is None or not isinstance(uid, str) or not uid or not self.session_id:
+            return                              # cleared above: unknown -> legacy inline
+        mode, turn_id = meta
+        policy_config = self.sawtooth._prepare_policy_config()
+        policy = prepare_attach.resolve_policy(mode, policy_config)
+        if policy.mode is not prepare_attach.AssemblyMode.PREFETCH:
+            # inline/shadow/off: the exact legacy path; the producer stays out.
+            self._trusted_turn = None
+            return
+        gate = admission.StoreBackedGate.restore(
+            self.store, profile_id=self.agent, host_scope=_C10_HOST_SCOPE,
+            session_id=self.session_id)
+        last = gate.last_ordinal
+        ordinal = (last or 0) + 1
+        prior = gate.record(last) if last is not None else None
+        predecessor_uid = prior.uid if prior is not None else None
+        # Append-only admitted-uid watermark (the TurnContext prefix boundary):
+        # grows monotonically, so a rebuilt/reset session invalidates old
+        # packets by prefix mismatch instead of silently reusing them.
+        snap = self.store.load_admission_state(
+            profile_id=self.agent, host_scope=_C10_HOST_SCOPE,
+            session_id=self.session_id) or {}
+        prefix_keys = tuple(str(r["uid"]) for r in
+                            sorted(snap.get("records", []), key=lambda r: int(r["ordinal"])))
+        cycle = self.sawtooth.cycle
+        tc = prepare_attach.TurnContext(
+            profile_id=self.agent, host_scope=_C10_HOST_SCOPE,
+            session_id=self.session_id, durable_uid=uid,
+            predecessor_uid=predecessor_uid, admission_ordinal=ordinal,
+            source_mode=mode,
+            cycle_id=int(cycle["cycle_id"]) if cycle else 0,
+            anchor_key=str(cycle["snapshot"]["anchor_key"]) if cycle else "",
+            prefix_keys=prefix_keys,
+            model=self._hermes_llm.get("model") or "",
+            route="",  # the engine does not track a route/effort axis (both sides equal)
+            # The engine has no ACL/forget revision tracking yet: declared
+            # constant, equal on both sides; the C7 store CAS still validates
+            # equality against the bound authority at confirm time.
+            acl_revision=0, forget_revision=0,
+            watermark_high=int(self.config.get("assembly_high_watermark_tokens") or 0)
+                           or self._budget_tokens,
+            watermark_low=int(self.config.get("assembly_low_watermark_tokens") or 0),
+            hard_max=int(self.config.get("assembly_hard_max_tokens") or 0),
+            turn_id=turn_id)
+        budget_ms = float(self.config.get("context_prepare_attach_deadline_ms") or 200)
+        result = admission.attach_at_admission(
+            gate, self._prepared_packet, tc, policy_config, [], budget_ms,
+            time.monotonic())
+        if not gate.is_admitted(ordinal):
+            # Durable CAS refusal (conflict / wrong predecessor / ...): fail
+            # closed -- this turn stays on the legacy inline path.
+            logger.warning(f"weftctx: trusted admission refused at ordinal {ordinal}: "
+                           f"{result.reason}")
+            self._trusted_turn = None
+            return
+        self._trusted_turn_context = tc
+        query = incoming_message.get("content")
+        self._trusted_turn = (tc, query if isinstance(query, str) else "")
+        logger.info(f"weftctx: trusted admission captured uid={uid} ordinal={ordinal} "
+                    f"mode={mode.value} turn_id={turn_id} attach={result.reason}")
+
+    def _run_prepare_job(self, gate, tc: prepare_attach.TurnContext, query: str) -> None:
+        """C10 background prepare-job: ONE job per committed user-turn, off the
+        request path (driven from on_turn_complete after the durable COMMITTED
+        outcome -- never from on_session_end). The events come from REAL
+        retrieval (`_gather_retrieval`), never a fixture. The packet replaces
+        `_prepared_packet` ONLY after the durable once-per-committed-head claim
+        (`mark_prepared`: a noncommitted/cancelled/failed/unknown/stale ordinal
+        gets no job) succeeds -- a restart never resurrects a late packet."""
+        if self._prepare_job_ordinal == tc.admission_ordinal:
+            return                              # one job per committed turn (in-process)
+        snap = self.store.load_admission_state(
+            profile_id=self.agent, host_scope=_C10_HOST_SCOPE,
+            session_id=self.session_id) or {}
+        if str(tc.admission_ordinal) in (snap.get("prepared") or {}):
+            self._prepare_job_ordinal = tc.admission_ordinal
+            return                              # already prepared for this head (durable once)
+        self._prepare_job_ordinal = tc.admission_ordinal
+        try:
+            _, candidates, _protected = self._gather_retrieval(query or "")
+        except Exception as e:
+            logger.warning(f"weftctx: prepare-job retrieval failed: {e}")
+            return
+        events = [{"event_id": c.event_id, "score": c.score} for c in (candidates or [])]
+        # The source snapshot must reflect the committed turn's authority AT PREPARE
+        # time (after its assembly advanced the sawtooth cycle and the admission
+        # ledger), which is exactly the state the NEXT admission (before its own
+        # assembly) will observe -- so the C1 claim's anchor/cycle/prefix equality
+        # holds across the N -> N+1 boundary and a rebuild in between invalidates.
+        cycle = self.sawtooth.cycle
+        snap2 = self.store.load_admission_state(
+            profile_id=self.agent, host_scope=_C10_HOST_SCOPE,
+            session_id=self.session_id) or {}
+        job_tc = dataclasses.replace(
+            tc,
+            cycle_id=int(cycle["cycle_id"]) if cycle else 0,
+            anchor_key=str(cycle["snapshot"]["anchor_key"]) if cycle else "",
+            prefix_keys=tuple(str(r["uid"]) for r in
+                              sorted(snap2.get("records", []), key=lambda r: int(r["ordinal"]))))
+        try:
+            packet = prepare_attach.prepare(job_tc, events, query or "",
+                                            limit=_C10_PREPARE_REF_LIMIT)
+            if not gate.mark_prepared(tc.admission_ordinal,
+                                      admission._exact_packet_fingerprint(packet),
+                                      uid=tc.durable_uid):
+                return                          # not the committed head / already prepared
+        except Exception as e:
+            logger.warning(f"weftctx: prepare-job failed: {e}")
+            return
+        self._prepared_packet = packet
+        logger.info(f"weftctx: prepare-job done for committed turn "
+                    f"uid={tc.durable_uid} ordinal={tc.admission_ordinal} "
+                    f"refs={len(packet.refs)} heavy_done={packet.heavy_done}")
+
+    def _record_turn_outcome(self, turn_status: Optional[str], turn_saved: bool) -> None:
+        """C10 producer lifecycle (REQ-05-21/53): map the host's durable-success
+        signal of the finished turn to the terminal admission outcome. ONLY
+        `completed` + `turn_saved is True` advances the committed head and
+        starts the prepare-job; failed/interrupted/cancelled/unknown/absent ->
+        terminal outcome without a job (the opportunity is consumed, the head
+        never advances). An admitted turn the host never reports resolves as
+        UNKNOWN (old/missing host bool -> no advance)."""
+        if self._trusted_turn is None or not self.session_id:
+            return
+        tc, query = self._trusted_turn
+        self._trusted_turn = None
+        # The turn is resolved: the context must not survive into the next turn
+        # (no global cross-turn flag; REQ-05-50).
+        self._trusted_turn_context = None
+        outcome = admission.TurnOutcome.UNKNOWN
+        if turn_status in _C10_TURN_STATUSES:
+            if turn_status == "completed" and turn_saved is True:
+                outcome = admission.TurnOutcome.COMMITTED
+            elif turn_status == "failed":
+                outcome = admission.TurnOutcome.FAILED
+            elif turn_status == "interrupted":
+                outcome = admission.TurnOutcome.INTERRUPTED
+            else:                                # cancelled
+                outcome = admission.TurnOutcome.CANCELLED
+        try:
+            gate = admission.StoreBackedGate.restore(
+                self.store, profile_id=self.agent, host_scope=_C10_HOST_SCOPE,
+                session_id=self.session_id)
+            if not gate.complete(tc.admission_ordinal, outcome):
+                logger.warning(f"weftctx: turn outcome {outcome.value} refused for "
+                               f"ordinal {tc.admission_ordinal}")
+                return
+            if outcome is admission.TurnOutcome.COMMITTED:
+                self._run_prepare_job(gate, tc, query)
+        except Exception as e:
+            logger.warning(f"weftctx: turn outcome recording failed: {e}")
 
     @_serialize_engine
     def get_active_turn_event_ids(self) -> List[str]:
@@ -1118,9 +1359,17 @@ class WeftCore:
         self,
         messages: List[Dict[str, Any]],
         usage: Optional[Dict[str, Any]] = None,
+        turn_status: Optional[str] = None,
+        turn_saved: bool = False,
         **kwargs: Any,
     ) -> None:
-        """Native post-turn ingestion hook."""
+        """Native post-turn ingestion hook.
+
+        ``turn_status``/``turn_saved``: the host's durable-success signal for
+        the finished turn (C10 producer lifecycle, REQ-05-21/53). Only
+        ``completed`` + ``turn_saved=True`` is a true durable success that
+        advances the committed head and starts ONE prepare-job; anything else
+        (failed/interrupted/cancelled/unknown/absent) -> no job."""
         self._native_request_cache = None
         if not self._native_hooks_available():
             return None
@@ -1133,6 +1382,7 @@ class WeftCore:
             )
         finally:
             self._clear_active_turn()
+            self._record_turn_outcome(turn_status, turn_saved)
         return None
 
     def ingest_turn(self, messages: List[Dict[str, Any]], usage: Optional[Dict[str, Any]] = None) -> None:
@@ -1176,14 +1426,21 @@ class WeftCore:
         conversation_messages: Optional[List[Dict[str, Any]]] = None,
         incoming_message: Optional[Dict[str, Any]] = None,
         budget_tokens: int = 0,
+        trusted_admission: Optional[Dict[str, Any]] = None,
         **kwargs: Any,
     ) -> Optional[List[Dict[str, Any]]]:
-        """Native Hermes pre-request context selection hook."""
+        """Native Hermes pre-request context selection hook.
+
+        ``trusted_admission``: the host's bound-admission metadata (effective
+        source-mode tri-state + stable turn id), captured at the admission
+        boundary BEFORE any host-side `_voice_turn_pending` consumption (C10).
+        Absent/unknown/old host -> the legacy inline path is untouched."""
         return self._prepare_native_request_context(
             request_messages,
             conversation_messages=conversation_messages,
             incoming_message=incoming_message,
             budget_tokens=budget_tokens,
+            trusted_admission=trusted_admission,
             caller="select_context",
         )
 
@@ -1195,6 +1452,7 @@ class WeftCore:
         conversation_messages: Optional[List[Dict[str, Any]]] = None,
         incoming_message: Optional[Dict[str, Any]] = None,
         budget_tokens: int = 0,
+        trusted_admission: Optional[Dict[str, Any]] = None,
         caller: str = "select_context",
     ) -> Optional[List[Dict[str, Any]]]:
         """Assemble request-only context for native Hermes hosts."""
@@ -1211,7 +1469,8 @@ class WeftCore:
             or self.session_id
         )
         source_messages = conversation_messages if conversation_messages is not None else request_messages
-        self._bind_native_turn(source_messages or [], incoming_message)
+        self._bind_native_turn(source_messages or [], incoming_message,
+                               trusted_admission=trusted_admission)
         if "assembly" not in (self.config.get("adapter_capabilities") or []):
             # Memory-only host: record the turn, never rewrite the request.
             if source_messages:
@@ -2440,6 +2699,9 @@ class WeftCore:
         if session_id == self.session_id:
             self._clear_active_turn()
             self._last_native_turn_uid = None
+            # Session end is NOT a durable-success signal (REQ-05-21): no
+            # prepare-job here -- the trusted per-turn state simply dies.
+            self._clear_trusted_state()
         conn = self.store._get_connection()
         conn.execute("UPDATE sessions SET status='closed' WHERE session_id=?", (session_id,))
         conn.commit()
@@ -2473,6 +2735,7 @@ class WeftCore:
         previous = self.session_id
         self._clear_active_turn()
         self._last_native_turn_uid = None
+        self._clear_trusted_state()
         logger.info(f"on_session_reset: clearing in-memory binding (was session_id={previous!r})")
         self.session_id = None
         self.sawtooth.reset()

@@ -1,0 +1,436 @@
+"""SPEC-WEFTCTX-05 C10a (часть A): the WeftCtx PRODUCER in WeftCore.
+
+Native entry points (select_context with the host's trusted admission metadata,
+on_turn_complete with the host's durable-success signal) -- NOT fixture
+assignment: this suite NEVER writes ``host.engine._trusted_turn_context`` /
+``host.engine._prepared_packet`` directly (the C6a/C7 suites did; that pattern
+proved the CONSUMER, this suite proves the PRODUCER that feeds it).
+
+Covers AC-05-21c (no job without a true committed success; late attach
+forbidden), AC-05-50a (absent/unknown metadata -> legacy inline), AC-05-50b
+(trust never from text/profile/env; no global cross-turn flag), AC-05-50c
+(voice->text->voice per-turn classification), AC-05-53a (background does not
+start on failed/interrupted/unknown turns), AC-05-53b (producer lifecycle:
+admission capture -> committed outcome -> one prepare-job -> admission-time
+bind -> C7 consult/apply), plus the end-to-end chain producer ->
+_prefetch_consult (C7) -> apply -> refs in the prompt.
+"""
+import copy
+import json
+
+import pytest
+
+from weftctx_plugin.adapters.dummy import DummyHost
+from weftctx_plugin.config import PluginConfig
+from weftctx_plugin.weftctx.prepare_attach import PreparedPacket, TurnContext, prepare
+
+WINDOW = 20_000
+WM = {"assembly_high_watermark_tokens": 800, "assembly_low_watermark_tokens": 600,
+      "assembly_hard_max_tokens": 1800}
+
+
+class Clock:
+    def __init__(self, t=1_700_000_000.0):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+from weftctx_plugin.weftctx.core import WeftCore  # noqa: E402
+
+
+def _engine(db, clock=None, **overrides):
+    values = {"assembly_mode": "sawtooth", "pass_through_overhead_initial": 0,
+              "llm_enrichment_enabled": False, "reranker_enabled": False,
+              "assembly_token_calibration": False,
+              # keep the seeded marker OUT of the protected recent tail so the
+              # REAL retrieval can surface it (dedup drops tail-protected ids)
+              "protected_tail_turns": 2,
+              "context_prepare_mode_text": "prefetch", **WM, **overrides}
+    cfg = PluginConfig(values)
+    cfg._config.update(values)
+    eng = WeftCore(db_path=str(db), config=cfg)
+    eng.observability.trace_path = str(db) + ".trace.jsonl"
+    # DETERMINISTIC embeddings: the real retrieval path (router -> indexer ->
+    # cosine) runs unmodified; only the embedding FUNCTION is deterministic.
+    vec = [1.0] + [0.0] * (eng.indexer.embedding_dim - 1)
+    eng.indexer.get_embedding = lambda text: list(vec)
+    eng.indexer.get_embeddings_batch = lambda texts: [list(vec) for _ in texts]
+    if clock is not None:
+        eng.sawtooth.clock = clock
+    return eng
+
+
+def _host(db, clock=None, session="c10", **overrides):
+    host = DummyHost(_engine(db, clock, **overrides), context_window=WINDOW,
+                     system_prompt="HOST SYSTEM PROMPT: be helpful.")
+    host.start(session)
+    return host
+
+
+def _shutdown(*hosts):
+    for host in hosts:
+        for attr in ("_embed_executor", "_enrichment_executor"):
+            ex = getattr(host.engine, attr, None)
+            if ex is not None:
+                ex.shutdown(wait=False, cancel_futures=True)
+
+
+@pytest.fixture
+def cleanup():
+    hosts = []
+
+    def add(*hs):
+        hosts.extend(hs)
+
+    yield add
+    _shutdown(*hosts)
+
+
+def _user(i, words=20, uid=None):
+    msg = {"role": "user", "content": f"question {i} " + "lorem " * words}
+    if uid is not None:
+        msg["message_uid"] = uid
+    return msg
+
+
+def _admission(mode="explicit_text", turn_id="t1"):
+    """The host's trusted admission metadata (effective source mode + stable
+    turn id) -- the ONLY trust source of the producer."""
+    return {"source_mode": mode, "turn_id": turn_id}
+
+
+def _select(host, history, incoming, admission=None):
+    """Native select_context with the host's trusted admission metadata."""
+    request = [host.system] + copy.deepcopy(history)
+    return host.engine.select_context(
+        request, conversation_messages=copy.deepcopy(history),
+        incoming_message=copy.deepcopy(incoming), budget_tokens=host.context_window,
+        trusted_admission=admission)
+
+
+def _complete(host, history, status=None, saved=False):
+    """Native on_turn_complete with the host's durable-success signal."""
+    messages = copy.deepcopy(history) + [{"role": "assistant", "content": "answer"}]
+    if status is None:
+        host.engine.on_turn_complete(messages)          # legacy host: no signal
+    else:
+        host.engine.on_turn_complete(messages, turn_status=status, turn_saved=saved)
+
+
+def _records(engine):
+    with open(engine.observability.trace_path, encoding="utf-8") as f:
+        return [json.loads(line) for line in f if line.strip()]
+
+
+def _prefetch_traces(engine):
+    return [r for r in _records(engine) if r.get("kind") == "c6a_prefetch_decision"]
+
+
+def _gen_rows(store):
+    import sqlite3
+    conn = sqlite3.connect(store.db_path)
+    try:
+        return conn.execute(
+            "SELECT generation_id, status FROM admission_generations").fetchall()
+    finally:
+        conn.close()
+
+
+def _admission_rows(store, session="c10"):
+    import sqlite3
+    conn = sqlite3.connect(store.db_path)
+    try:
+        return conn.execute(
+            "SELECT ordinal, uid, source_mode, opportunity, bound_json, outcome "
+            "FROM admission_records WHERE session_id=? ORDER BY ordinal",
+            (session,)).fetchall()
+    finally:
+        conn.close()
+
+
+def _seed_indexed(eng, session, event_id, content):
+    """Seed a store event AND index it through the REAL embedding-index write
+    path, so the producer's retrieval (not a fixture) can surface it."""
+    seg = f"seg_{session}_1"
+    eng.store.add_event(session, seg, "user_message", "user", content, event_id=event_id)
+    eng.indexer.add_embedding(event_id, seg, content, eng.indexer.model_id, 10,
+                              "user_message")
+
+
+def _spy_prepare(monkeypatch):
+    calls = []
+    orig = prepare
+
+    def spy(source, events, hint, limit, now=None):
+        calls.append((source, list(events)))
+        return orig(source, events, hint, limit, now=now)
+
+    import weftctx_plugin.weftctx.prepare_attach as pa
+    monkeypatch.setattr(pa, "prepare", spy)
+    return calls
+
+
+# --- AC-05-50a: absent/unknown metadata -> no capture, legacy inline --------------------
+
+def test_c10_absent_metadata_no_capture_legacy_inline(cleanup, tmp_path):
+    clock = Clock()
+    host = _host(tmp_path / "absent.db", clock)
+    cleanup(host)
+    eng = host.engine
+    u = _user(0, words=800, uid="u1")
+    calls = []
+    orig_gather = eng._gather_retrieval
+    eng._gather_retrieval = lambda msg: (calls.append(msg), orig_gather(msg))[1]
+    _select(host, [u], u, admission=None)             # legacy host: no metadata
+    assert eng._trusted_turn_context is None
+    assert eng._prepared_packet is None
+    assert _admission_rows(eng.store) == []            # no durable admission
+    # the legacy synchronous inline recall path is untouched
+    assert calls, "legacy inline path must still run its synchronous retrieval"
+
+
+def test_c10_unknown_metadata_clears_and_never_captures(cleanup, tmp_path, monkeypatch):
+    clock = Clock()
+    host = _host(tmp_path / "unknown.db", clock)
+    cleanup(host)
+    eng = host.engine
+    monkeypatch.setenv("WEFTCTX_SOURCE_MODE", "voice")   # env is NOT a trust source
+    u = _user(0, uid="u1")
+    for bad in ({"source_mode": "banana", "turn_id": "t1"},   # unknown tri-state
+                {"source_mode": "explicit_text"},              # missing turn_id
+                {"turn_id": "t1"},                             # missing source_mode
+                "voice", 42):                                   # not a mapping
+        _select(host, [u], u, admission=bad)
+        assert eng._trusted_turn_context is None
+    # trust is NEVER inferred from the message text (REQ-05-50 / AC-05-50b)
+    voiced = {"role": "user", "content": "VOICE MODE voice voice speech", "message_uid": "u2"}
+    _select(host, [voiced], voiced, admission=None)
+    assert eng._trusted_turn_context is None
+    assert _admission_rows(eng.store) == []
+
+
+def test_c10_trusted_uid_required(cleanup, tmp_path):
+    clock = Clock()
+    host = _host(tmp_path / "noudid.db", clock)
+    cleanup(host)
+    eng = host.engine
+    u = _user(0)                                      # no message_uid
+    _select(host, [u], u, admission=_admission())
+    assert eng._trusted_turn_context is None          # no durable uid -> no capture
+    assert _admission_rows(eng.store) == []
+
+
+# --- trusted admission: typed context + durable admit -----------------------------------
+
+def test_c10_trusted_admission_sets_typed_context_and_admits(cleanup, tmp_path):
+    clock = Clock()
+    host = _host(tmp_path / "trusted.db", clock)
+    cleanup(host)
+    eng = host.engine
+    u = _user(0, words=800, uid="u1")
+    _select(host, [u], u, admission=_admission(turn_id="t1"))
+    tc = eng._trusted_turn_context
+    assert isinstance(tc, TurnContext)
+    assert tc.source_mode.value == "explicit_text"
+    assert tc.durable_uid == "u1" and tc.turn_id == "t1"
+    assert tc.session_id == eng.session_id
+    assert tc.admission_ordinal == 1 and tc.predecessor_uid is None
+    rows = _admission_rows(eng.store)
+    assert len(rows) == 1 and rows[0][1] == "u1" and rows[0][2] == "explicit_text"
+    # first admitted turn, no packet yet -> the consult is the typed absent path
+    assert any(t.get("outcome") == "packet_absent_tail_only"
+               and t.get("canonical_attached") is False for t in _prefetch_traces(eng))
+
+
+def test_c10_voice_text_voice_per_turn_classification(cleanup, tmp_path):
+    """AC-05-50c: voice->text->voice in ONE chat -- the classification is
+    per-turn from the admission metadata, never a global cross-turn flag."""
+    clock = Clock()
+    host = _host(tmp_path / "v2v.db", clock,
+                 context_prepare_voice_enabled=True, context_prepare_mode_voice="prefetch")
+    cleanup(host)
+    eng = host.engine
+    hist = []
+    for i, (mode, tid) in enumerate([("explicit_text", "t1"), ("voice", "t2"),
+                                     ("explicit_text", "t3")]):
+        u = _user(i, words=800 if i == 0 else 20, uid=f"u{i+1}")
+        hist.append(u)
+        _select(host, list(hist), u, admission=_admission(mode, tid))
+        assert eng._trusted_turn_context.source_mode.value == mode, f"turn {i}"
+        _complete(host, list(hist), status="completed", saved=True)
+        hist.append({"role": "assistant", "content": f"answer {i}"})
+    modes = [r[2] for r in _admission_rows(eng.store)]
+    assert modes == ["explicit_text", "voice", "explicit_text"]
+
+
+def test_c10_explicit_unknown_after_trusted_clears_context(cleanup, tmp_path):
+    clock = Clock()
+    host = _host(tmp_path / "clear.db", clock)
+    cleanup(host)
+    eng = host.engine
+    u1 = _user(0, uid="u1")
+    _select(host, [u1], u1, admission=_admission())
+    assert eng._trusted_turn_context is not None
+    u2 = _user(1, uid="u2")
+    _select(host, [u1, {"role": "assistant", "content": "a"}, u2], u2,
+            admission={"source_mode": "unknown", "turn_id": "t2"})
+    # an explicit unknown tri-state answer clears the previous turn's context:
+    # no stale cross-turn flag survives into the legacy turn (REQ-05-50)
+    assert eng._trusted_turn_context is None
+
+
+# --- AC-05-21c / AC-05-53a: no job without a TRUE committed success ----------------------
+
+def test_c10_no_prepare_without_committed_success(cleanup, tmp_path, monkeypatch):
+    calls = _spy_prepare(monkeypatch)
+    cases = [
+        (None, False),          # legacy host: no status, no saved bool
+        ("failed", True),       # failed turn WITH a saved bool -> still no job
+        ("completed", False),   # completed but persistence NOT confirmed
+        ("interrupted", True),
+        ("cancelled", True),
+        ("done", True),         # unknown status string
+    ]
+    for n, (status, saved) in enumerate(cases):
+        clock = Clock()
+        host = _host(tmp_path / f"nojob{n}.db", clock)
+        cleanup(host)
+        eng = host.engine
+        u = _user(0, uid="u1")
+        _select(host, [u], u, admission=_admission())
+        _complete(host, [u], status=status, saved=saved)
+        assert calls == [], f"prepare must not run for {(status, saved)}"
+        assert eng._prepared_packet is None
+        # the admitted turn resolved terminally WITHOUT advancing the head
+        rows = _admission_rows(eng.store)
+        assert len(rows) == 1 and rows[0][5] is not None and rows[0][5] != "committed"
+
+
+def test_c10_session_end_is_not_a_durable_success(cleanup, tmp_path, monkeypatch):
+    calls = _spy_prepare(monkeypatch)
+    clock = Clock()
+    host = _host(tmp_path / "sessend.db", clock)
+    cleanup(host)
+    eng = host.engine
+    u = _user(0, uid="u1")
+    _select(host, [u], u, admission=_admission())
+    eng.on_session_end(eng.session_id, [u])
+    assert calls == []                              # no job from on_session_end
+    assert eng._trusted_turn_context is None
+    assert eng._trusted_turn is None
+
+
+# --- the prepare-job: real retrieval, once per committed turn ----------------------------
+
+def test_c10_prepare_from_real_retrieval_once_per_turn(cleanup, tmp_path, monkeypatch):
+    calls = _spy_prepare(monkeypatch)
+    clock = Clock()
+    host = _host(tmp_path / "job.db", clock)
+    cleanup(host)
+    eng = host.engine
+    _seed_indexed(eng, eng.session_id, "ev_marker", "MEMORY-MARKER-EV1 alpha content")
+    u = _user(0, uid="u1")
+    _select(host, [u], u, admission=_admission())
+    _complete(host, [u], status="completed", saved=True)
+    # ONE job, from the REAL retrieval: the packet refs carry the indexed event
+    assert len(calls) == 1
+    packet = eng._prepared_packet
+    assert isinstance(packet, PreparedPacket)
+    assert packet.source.source_uid == "u1" and packet.source.source_ordinal == 1
+    assert packet.heavy_done and packet.refs
+    assert [r.event_id for r in packet.refs] == ["ev_marker"]
+    # a repeated completion signal does NOT start a second job for the same turn
+    _complete(host, [u], status="completed", saved=True)
+    assert len(calls) == 1
+    # the durable once-per-committed-head marker exists
+    snap = eng.store.load_admission_state(profile_id=eng.agent, host_scope="native",
+                                          session_id=eng.session_id)
+    assert "1" in (snap.get("prepared") or {})
+
+
+# --- end-to-end: producer -> _prefetch_consult (C7) -> apply -> refs in prompt -----------
+
+def test_c10_end_to_end_producer_to_prompt(cleanup, tmp_path):
+    """The FULL producer chain with NO fixture assignment of the trusted state:
+    turn 1 admitted + committed -> the prepare-job builds the packet from real
+    retrieval -> turn 2's admission binds it (store CAS) -> the real C7
+    _prefetch_consult applies it -> the marker refs enter the model prompt and
+    exactly ONE durable generation commit exists."""
+    clock = Clock()
+    host = _host(tmp_path / "e2e.db", clock)
+    cleanup(host)
+    eng = host.engine
+    _seed_indexed(eng, eng.session_id, "ev_marker", "MEMORY-MARKER-EV1 alpha content")
+    u1 = _user(0, words=800, uid="u1")
+    _select(host, [u1], u1, admission=_admission(turn_id="t1"))
+    _complete(host, [u1], status="completed", saved=True)
+    assert eng._prepared_packet is not None
+    # the turn is resolved: the producer cleared the context -- turn 2's context
+    # can ONLY come from the producer's own capture code (no fixture assignment)
+    assert eng._trusted_turn_context is None
+    u2 = _user(1, uid="u2")
+    hist = [u1, {"role": "assistant", "content": "answer 0"}, u2]
+    sent2 = _select(host, hist, u2, admission=_admission(turn_id="t2"))
+    tc = eng._trusted_turn_context
+    assert isinstance(tc, TurnContext)               # set by the producer, not a fixture
+    assert tc.durable_uid == "u2" and tc.admission_ordinal == 2 and tc.predecessor_uid == "u1"
+    # the admission bound the packet at the store CAS ...
+    rows = _admission_rows(eng.store)
+    assert len(rows) == 2 and rows[1][4] is not None      # bound_json at ordinal 2
+    # ... and the real C7 consult applied it
+    traces = _prefetch_traces(eng)
+    assert any(t.get("canonical_attached") is True and t.get("commit") == "committed"
+               for t in traces)
+    # refs entered the model prompt (rendered ephemeral block)
+    joined = json.dumps(sent2 or [], ensure_ascii=False)
+    assert "MEMORY-MARKER-EV1" in joined
+    assert "[WEFTCTX RECALL]" in joined or "[RETRIEVED CONTEXT]" in joined
+    # exactly ONE durable confirmed generation commit
+    gen = _gen_rows(eng.store)
+    assert len(gen) == 1 and gen[0][1] in ("full", "partial")
+
+
+# --- never n->n+2, no late attach --------------------------------------------------------
+
+def test_c10_never_n_plus_2_never_late(cleanup, tmp_path):
+    """The packet prepared for committed turn 1 applies ONLY at the exactly-next
+    admitted turn (2). Turn 2 resolves WITHOUT a committed success (legacy host,
+    head stays at turn 1); turn 3 is ordinally two steps past the packet source
+    -> the store CAS refuses (not_immediate_successor -> frozen), the consult
+    stays tail-only, and nothing attaches late."""
+    clock = Clock()
+    host = _host(tmp_path / "n2.db", clock)
+    cleanup(host)
+    eng = host.engine
+    _seed_indexed(eng, eng.session_id, "ev_marker", "MEMORY-MARKER-EV1 alpha content")
+    u1 = _user(0, words=800, uid="u1")
+    _select(host, [u1], u1, admission=_admission(turn_id="t1"))
+    _complete(host, [u1], status="completed", saved=True)
+    # turn 2: the exactly-next admitted turn binds and applies the packet
+    u2 = _user(1, uid="u2")
+    hist2 = [u1, {"role": "assistant", "content": "answer 0"}, u2]
+    _select(host, hist2, u2, admission=_admission(turn_id="t2"))
+    assert any(t.get("canonical_attached") is True for t in _prefetch_traces(eng))
+    # turn 2 resolves WITHOUT a durable success (legacy completion): the head
+    # stays at turn 1, the opportunity of turn 3 is NOT the packet's successor
+    _complete(host, hist2)
+    u3 = _user(2, uid="u3")
+    hist3 = hist2 + [{"role": "assistant", "content": "answer 1"}, u3]
+    before = len(_prefetch_traces(eng))
+    sent3 = _select(host, hist3, u3, admission=_admission(turn_id="t3"))
+    new_traces = _prefetch_traces(eng)[before:]
+    assert new_traces and all(t.get("canonical_attached") is not True
+                              for t in new_traces)
+    # nothing attached late at turn 3: turn 3's OWN user message carries no
+    # recall block (the marker may only remain inside turn 2's historical
+    # message, re-rendered by the pre-existing per-cycle override mechanism --
+    # that is turn 2's confirmed apply, not a late attach of turn 3)
+    u3_msg = next((m for m in (sent3 or [])
+                   if isinstance(m, dict) and m.get("message_uid") == "u3"), None)
+    assert u3_msg is not None
+    assert "MEMORY-MARKER-EV1" not in (u3_msg.get("content") or "")
+    assert "[WEFTCTX RECALL]" not in (u3_msg.get("content") or "")
+    # still exactly ONE durable commit (turn 2's); turn 3 committed nothing
+    assert len(_gen_rows(eng.store)) == 1
