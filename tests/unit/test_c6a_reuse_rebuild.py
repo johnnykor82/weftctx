@@ -21,6 +21,7 @@ from weftctx_plugin.weftctx.prepare_attach import (
     PreparedPacket, SourceMode, SourceSnapshot, TurnContext, prepare,
 )
 from weftctx_plugin.weftctx.prompt_builder import PromptBudgetExceeded
+from weftctx_plugin.weftctx.sawtooth import IdentityFormat, message_key
 
 WINDOW = 20_000
 # watermarks tuned to this harness: the FIRST (800-word) call rebuilds (estimate
@@ -637,3 +638,257 @@ def test_optional_fallback_hard_cap_typed_refusal(cleanup, tmp_path, mode):
     # the core recorded the typed overflow (raised to host -> host-side fallback)
     assert eng._last_budget_overflow is not None
     assert eng._last_budget_overflow["budget_tokens"] == hard
+
+
+# --- 9. coverage fix1 (C6 full review): drift / idle / resume rebuild in PREFETCH -------
+
+def _grow_to_savings_window(host, clock, state):
+    """Grow the chat one turn at a time until a reuse turn sits inside the idle/
+    resume savings window (effective > L + margin). Returns the chat and index."""
+    while True:
+        i = state["i"]
+        state["chat"].append(_big_user(i, words=800 if i == 0 else 20))
+        clock.t += 30.0
+        host.call(list(state["chat"]))
+        state["chat"].append({"role": "assistant", "content": f"answer {i} " + "ipsum " * 20})
+        state["i"] = i + 1
+        last = [r for r in _records(host.engine) if r.get("kind") == "call"][-1]
+        if last["call_mode"] == "sawtooth_reuse" and last.get("effective_tokens", 0) > 640:
+            return state["chat"], i
+        assert state["i"] <= 25, "savings window not reached"
+
+
+def _assert_tail_only_rebuild(rec, engine, sent, consults_before, current_user_frag):
+    """Shared assertions for a trigger-driven prefetch rebuild: the rebuild went
+    through _rebuild -> _rebuild_retrieve (exactly one NEW prefetch consult on that
+    call, typed tail-only), no synchronous heavy gather, mandatory tail-only content
+    (memory block + current user, no recall/retrieved injection)."""
+    assert rec["call_mode"] == "sawtooth_rebuild"
+    traces = _prefetch_traces(engine)
+    assert len(traces) == consults_before + 1      # the rebuild site consulted prefetch
+    assert all(t.get("outcome") == "packet_absent_tail_only" for t in traces)
+    assert all(t.get("canonical_attached") is False for t in traces)
+    joined = json.dumps(sent, ensure_ascii=False)
+    assert "[WEFTCTX MEMORY]" in joined            # mandatory memory block
+    assert "[WEFTCTX RECALL]" not in joined        # optional recall suppressed
+    assert "[RETRIEVED CONTEXT]" not in joined     # tail-only fallback
+    assert current_user_frag in joined             # current user preserved
+
+
+def test_prefetch_drift_rebuild_tail_only(cleanup, tmp_path):
+    """Blocker 1 (drift): a host-side rewrite of a message inside the frozen cycle
+    window forces a rebuild in prefetch mode (legacy trigger, prefetch routing):
+    the rebuild goes through _rebuild -> _rebuild_retrieve, NO synchronous heavy
+    gather runs, and the fallback keeps the mandatory tail-only content."""
+    clock = Clock()
+    host = _host(tmp_path / "drift.db", clock, context_prepare_mode_text="prefetch")
+    cleanup(host)
+    host.engine._trusted_turn_context = _tc()
+    spy = _spy_gather(host.engine)
+    chat = []
+    for i in range(4):
+        chat.append(_big_user(i, words=800 if i == 0 else 20))
+        clock.t += 30.0
+        host.call(list(chat))
+        chat.append({"role": "assistant", "content": f"answer {i} " + "ipsum " * 20})
+    # rewrite a message that is already inside the frozen (sent) window
+    sent_keys = set(host.engine.sawtooth.cycle["progress"]["sent_keys"])
+    keys = [message_key(m, None, IdentityFormat.LEGACY) for m in chat]
+    frozen = [i for i, k in enumerate(keys) if k in sent_keys]
+    assert frozen, "no frozen window to drift"
+    idx = frozen[len(frozen) // 2]
+    edited = [dict(m) for m in chat]
+    edited[idx]["content"] = "REWRITTEN BY HOST " + edited[idx]["content"]
+    edited.append({"role": "user", "content": "next question " + "lorem " * 20})
+    clock.t += 30.0
+    consults_before = len(_prefetch_traces(host.engine))
+    sent = host.call(edited)
+    rec = [r for r in _records(host.engine) if r.get("kind") == "call"][-1]
+    assert rec["reason"] == "host_drift"
+    assert spy == []  # NO synchronous heavy gather anywhere (reuse + rebuild)
+    _assert_tail_only_rebuild(rec, host.engine, sent, consults_before, "next question")
+
+
+def test_prefetch_idle_rebuild_tail_only(cleanup, tmp_path):
+    """Blocker 1 (idle): a cache-cold pause with savings forces the idle rebuild in
+    prefetch mode (legacy trigger, prefetch routing): _rebuild -> _rebuild_retrieve,
+    no synchronous heavy gather, mandatory tail-only fallback."""
+    clock = Clock()
+    host = _host(tmp_path / "idle.db", clock, context_prepare_mode_text="prefetch",
+                 assembly_cache_cold_after_seconds=600, assembly_idle_min_savings_ratio=0.0)
+    cleanup(host)
+    host.engine._trusted_turn_context = _tc()
+    spy = _spy_gather(host.engine)
+    chat, i = _grow_to_savings_window(host, clock, {"chat": [], "i": 0})
+    clock.t += 660.0  # cache-cold pause (> assembly_cache_cold_after_seconds)
+    chat.append(_big_user(i, words=20))
+    clock.t += 30.0
+    consults_before = len(_prefetch_traces(host.engine))
+    sent = host.call(list(chat))
+    rec = [r for r in _records(host.engine) if r.get("kind") == "call"][-1]
+    assert rec["reason"] == "idle"
+    assert spy == []  # NO synchronous heavy gather anywhere
+    _assert_tail_only_rebuild(rec, host.engine, sent, consults_before, f"question {i} ")
+
+
+def test_prefetch_resume_cold_rebuild_tail_only(cleanup, tmp_path):
+    """Blocker 1 (resume): restarting on the same DB after a long pause resumes the
+    session cold and forces the resume rebuild in prefetch mode (legacy trigger,
+    prefetch routing): _rebuild -> _rebuild_retrieve, no synchronous heavy gather,
+    mandatory tail-only fallback."""
+    clock = Clock()
+    knobs = {"assembly_cache_cold_after_seconds": 3600, "assembly_idle_min_savings_ratio": 0.0}
+    db = tmp_path / "resume.db"
+    h1 = _host(db, clock, context_prepare_mode_text="prefetch", **knobs)
+    cleanup(h1)
+    h1.engine._trusted_turn_context = _tc()
+    spy1 = _spy_gather(h1.engine)
+    chat, i = _grow_to_savings_window(h1, clock, {"chat": [], "i": 0})
+    _shutdown(h1)
+    clock.t += 7200  # long pause: the cache is cold on resume
+    h2 = _host(db, clock, context_prepare_mode_text="prefetch", **knobs)
+    cleanup(h2)
+    h2.engine._trusted_turn_context = _tc(session="saw")
+    spy2 = _spy_gather(h2.engine)
+    chat.append(_big_user(i, words=20))
+    clock.t += 30.0
+    consults_before = len(_prefetch_traces(h2.engine))
+    sent = h2.call(list(chat))
+    rec = [r for r in _records(h2.engine) if r.get("kind") == "call"][-1]
+    assert rec["reason"] == "resume_cold"
+    assert spy1 == [] and spy2 == []  # NO synchronous heavy gather on either side
+    _assert_tail_only_rebuild(rec, h2.engine, sent, consults_before, f"question {i} ")
+
+
+# --- 10. coverage fix1 (C6 full review): topic shift in PREFETCH -------------------------
+
+_TOPIC_KNOBS = {"topic_early_rebuild": "threshold", "topic_switch_min_tokens": 1,
+                "assembly_min_steps_between_rebuilds": 0}
+
+
+def _fake_topic_embedding(text):
+    """Deterministic topic embeddings (two clean topic axes + per-message noise), as
+    in the legacy topic suite -- only the DEFAULT-mode control needs them."""
+    vec = [0.0] * 64
+    for axis, word in ((0, "fishing"), (1, "microcontroller")):
+        if word in (text or "").lower():
+            vec[axis] = 1.0
+    if not any(vec):
+        vec[2] = 1.0
+    vec[10 + sum(map(ord, text or "")) % 50] += 0.15
+    return vec
+
+
+def _topic_shift_dialogue():
+    """A long fishing conversation that switches to microcontrollers -- the shape the
+    legacy early-rebuild test builds (topic gate: run 3 + window 3 substantive user
+    turns off the centroid of the previous window)."""
+    chat = [_big_user(0, words=800)]
+    chat[-1]["content"] = "Q0 fishing " + "lorem " * 800
+    for i in range(1, 9):
+        chat.append({"role": "assistant", "content": f"A{i} fishing " + "det " * 20})
+        chat.append({"role": "user", "content": f"Q{i} fishing " + "det " * 20})
+    for i in range(9, 15):
+        chat.append({"role": "assistant", "content": f"A{i} microcontrollers " + "det " * 20})
+        chat.append({"role": "user", "content": f"Q{i} microcontrollers " + "det " * 20})
+    return chat
+
+
+def test_prefetch_topic_switch_suppressed_tail_only(cleanup, tmp_path):
+    """Blocker 2: a topic switch in prefetch mode runs NO synchronous topic-embedding
+    work (the topic.switched / topic.plan gates `not self._optional_mode_active()`
+    hold -- the spies stay empty), the topic-switch early rebuild is suppressed (no
+    "topic" rebuild reason anywhere), and the fallback stays tail-only with the
+    mandatory part intact."""
+    clock = Clock()
+    host = _host(tmp_path / "topic_pf.db", clock, context_prepare_mode_text="prefetch",
+                 **_TOPIC_KNOBS)
+    cleanup(host)
+    host.engine._trusted_turn_context = _tc()
+    spy = _spy_gather(host.engine)
+    tracker = host.engine.sawtooth.topic
+    topic_calls = []
+    orig_switched, orig_plan = tracker.switched, tracker.plan
+    tracker.switched = lambda *a, **k: (topic_calls.append("switched"), orig_switched(*a, **k))[1]
+    tracker.plan = lambda *a, **k: (topic_calls.append("plan"), orig_plan(*a, **k))[1]
+    chat = _topic_shift_dialogue()
+    sent = None
+    for i in range(1, len(chat)):
+        clock.t += 10.0
+        sent = host.call(chat[: i + 1])
+    reasons = [r.get("reason") for r in _records(host.engine) if r.get("kind") == "call"]
+    assert "topic" not in reasons              # topic-switch early rebuild suppressed
+    assert topic_calls == []                   # no synchronous topic-embedding work
+    assert spy == []                           # no synchronous heavy gather
+    traces = _prefetch_traces(host.engine)
+    assert traces and all(t.get("outcome") == "packet_absent_tail_only" for t in traces)
+    assert all(t.get("canonical_attached") is False for t in traces)
+    joined = json.dumps(sent, ensure_ascii=False)
+    assert "[WEFTCTX MEMORY]" in joined        # mandatory part intact
+    assert "Q14 microcontrollers" in joined    # current user preserved
+    assert "[WEFTCTX RECALL]" not in joined and "[RETRIEVED CONTEXT]" not in joined
+
+
+def test_topic_switch_early_rebuild_fires_in_default_mode(cleanup, tmp_path):
+    """Control for blocker 2: the SAME topic-switch dialogue in the default (inline)
+    mode DOES fire the topic-switch early rebuild -- the suppression above is caused
+    by the optional-mode gate, not by a trigger that never armed."""
+    clock = Clock()
+    host = _host(tmp_path / "topic_ctl.db", clock, **_TOPIC_KNOBS)
+    cleanup(host)
+    host.engine.indexer.get_embeddings_batch = \
+        lambda texts: [_fake_topic_embedding(t) for t in texts]
+    chat = _topic_shift_dialogue()
+    for i in range(1, len(chat)):
+        clock.t += 10.0
+        host.call(chat[: i + 1])
+    reasons = [r.get("reason") for r in _records(host.engine) if r.get("kind") == "call"]
+    assert "topic" in reasons
+
+
+# --- 11. coverage fix1 (C6 full review): retry / resume in PREFETCH ----------------------
+
+def test_prefetch_retry_same_ordinal_uid_idempotent_no_catchup(cleanup, tmp_path):
+    """Blocker 3: retry/resume of an admitted turn in prefetch. The retried turn keeps
+    the SAME ordinal+UID+predecessor (idempotent admission); the re-presented turn --
+    with its durable uid bound at admission, a new admitted occurrence -- consults
+    again and the claim succeeds again by ordinal+predecessor: no heavy gather, no
+    duplicate/canonical (re-)application (candidate-only throughout). After the
+    attempt's terminal outcome (cancelled/failed), the NEXT admitted turn (ordinal +2,
+    predecessor = the failed attempt) must NOT catch up the stale packet."""
+    clock = Clock()
+    host = _host(tmp_path / "retry.db", clock, context_prepare_mode_text="prefetch")
+    cleanup(host)
+    packet = _ready_packet()  # prepared for committed turn ordinal 1 (uid u0)
+    host.engine._prepared_packet = packet
+    host.engine._trusted_turn_context = _live_for(packet)  # ordinal 2, uid u_next, pred u0
+    spy = _spy_gather(host.engine)
+    # attempt 1: rebuild-site consult -- claim by ordinal+predecessor
+    chat = [_big_user(0, words=800)]
+    clock.t += 30.0
+    sent1 = host.call(list(chat))
+    # RETRY of the same admitted turn: same ordinal+UID+predecessor, the turn
+    # re-presented with its bound durable uid (new admitted occurrence) -- the claim
+    # is made again from the UNCHANGED ordinal+predecessor.
+    clock.t += 30.0
+    retry = [_big_user(0, words=800, uid="u_next")]
+    sent2 = host.call(retry)
+    # the attempt ends cancelled/failed; the NEXT admitted turn (ordinal 3,
+    # predecessor = the failed attempt) must never catch up the stale packet.
+    clock.t += 30.0
+    chat2 = retry + [{"role": "assistant", "content": "ok " + "ipsum " * 10},
+                     _big_user(1, words=20, uid="u_late")]
+    host.engine._trusted_turn_context = _tc(uid="u_late", ordinal=3, pred="u_next")
+    sent3 = host.call(chat2)
+    assert spy == []  # NO synchronous heavy gather on attempt / retry / catch-up
+    traces = _prefetch_traces(host.engine)
+    assert [t.get("outcome") for t in traces] == ["ok", "ok", "not_immediate_successor"]
+    assert traces[0].get("status") == "full" and traces[1].get("status") == "full"
+    assert all(t.get("canonical_attached") is False for t in traces)
+    # no duplicate / canonical (re-)application: nothing materialized (C7 owns that)
+    for ov in host.engine.sawtooth.overrides.values():
+        assert "generation_id" not in ov and "durable_uid" not in ov
+    joined = [json.dumps(m, ensure_ascii=False) for p in (sent1, sent2, sent3) for m in p]
+    assert not any("[WEFTCTX RECALL]" in j for j in joined)
+    assert not any("[RETRIEVED CONTEXT]" in j for j in joined)
+    assert any("[WEFTCTX MEMORY]" in j for j in joined)  # mandatory part intact
