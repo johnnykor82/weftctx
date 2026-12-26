@@ -263,6 +263,25 @@ class WeftCore:
         # its on_turn_complete outcome (committed -> prepare-job). No cross-turn flag.
         self._trusted_turn: Optional[Tuple[prepare_attach.TurnContext, str]] = None
         self._prepare_job_ordinal: Optional[int] = None
+        # Minimal scheme (owner decision 2026-12-26): the prepare-job runs on a
+        # dedicated background executor so on_turn_complete NEVER holds the
+        # lifecycle lock during retrieval (WeftCtx must not delay the core/LLM:
+        # the next select_context must not queue behind the job).
+        self._prepare_executor = _ThreadPoolExecutor(max_workers=1,
+                                                    thread_name_prefix="weft-prepare")
+        self._prepare_future: Optional[Any] = None
+        # Monotonic generation: bumped on EVERY trusted admission and on session
+        # reset/end. An in-flight prepare-job whose generation no longer matches
+        # is discarded -- its result is never published and never mark_prepared
+        # (a new admission invalidates the unfinished build; the old head stays
+        # uncovered for the new build).
+        self._prepare_generation = 0
+        # In-memory window (maxlen=3) of recent admitted user queries
+        # (ordinal, query). When a build is cancelled/skipped, the NEXT build
+        # covers the last UNCOVERED turns -- bounded, never the whole session.
+        # The text is not recoverable after a restart (the events table carries
+        # no admission uid): such turns are skipped, never guessed.
+        self._recent_user_queries: deque = deque(maxlen=3)
         # A5: cached session_id from on_session_start, used by compress() if
         # hermes_logging._session_context is unavailable.
         self._pending_session_id: Optional[str] = None
@@ -1128,6 +1147,11 @@ class WeftCore:
         self._prepared_packet = None
         self._trusted_turn = None
         self._prepare_job_ordinal = None
+        # The session's trusted state died: an in-flight prepare-job is
+        # superseded (generation bump) and the query window is dropped.
+        self._prepare_generation += 1
+        self._prepare_future = None
+        self._recent_user_queries.clear()
 
     @staticmethod
     def _trusted_admission_metadata(trusted_admission: Optional[Dict[str, Any]]):
@@ -1235,18 +1259,32 @@ class WeftCore:
             return
         self._trusted_turn_context = tc
         query = incoming_message.get("content")
-        self._trusted_turn = (tc, query if isinstance(query, str) else "")
+        query_text = query if isinstance(query, str) else ""
+        self._trusted_turn = (tc, query_text)
+        # Minimal scheme: a new admission supersedes any in-flight prepare-job
+        # (its result would be discarded) and records the query in the bounded
+        # uncovered-turn window used by the next build.
+        self._prepare_generation += 1
+        self._recent_user_queries.append((ordinal, query_text))
         logger.info(f"weftctx: trusted admission captured uid={uid} ordinal={ordinal} "
                     f"mode={mode.value} turn_id={turn_id} attach={result.reason}")
 
-    def _run_prepare_job(self, gate, tc: prepare_attach.TurnContext, query: str) -> None:
+    def _run_prepare_job(self, gate, tc: prepare_attach.TurnContext, query: str,
+                          generation: int) -> None:
         """C10 background prepare-job: ONE job per committed user-turn, off the
         request path (driven from on_turn_complete after the durable COMMITTED
         outcome -- never from on_session_end). The events come from REAL
-        retrieval (`_gather_retrieval`), never a fixture. The packet replaces
-        `_prepared_packet` ONLY after the durable once-per-committed-head claim
-        (`mark_prepared`: a noncommitted/cancelled/failed/unknown/stale ordinal
-        gets no job) succeeds -- a restart never resurrects a late packet."""
+        retrieval (`_gather_retrieval`), never a fixture.
+
+        Minimal scheme (owner decision 2026-12-26): the retrieval runs WITHOUT
+        `_lifecycle_lock` (this executes on the background executor), while the
+        final durable claim + publish happen under the lock WITH a generation
+        re-check -- a new admission (or a session reset/end) during the run
+        discards this result (no mark_prepared, no publish; the old head stays
+        uncovered for the new build). The packet replaces `_prepared_packet`
+        ONLY after the durable once-per-committed-head claim (`mark_prepared`:
+        a noncommitted/cancelled/failed/unknown/stale ordinal gets no job)
+        succeeds -- a restart never resurrects a late packet."""
         if self._prepare_job_ordinal == tc.admission_ordinal:
             return                              # one job per committed turn (in-process)
         snap = self.store.load_admission_state(
@@ -1256,10 +1294,17 @@ class WeftCore:
             self._prepare_job_ordinal = tc.admission_ordinal
             return                              # already prepared for this head (durable once)
         self._prepare_job_ordinal = tc.admission_ordinal
+        # Minimal scheme: account for the last UNCOVERED turns (cancelled/skipped
+        # builds) -- a bounded window, never the whole session.
+        query_text = self._combined_job_query(tc.admission_ordinal, query or "")
         try:
-            _, candidates, _protected = self._gather_retrieval(query or "")
+            _, candidates, _protected = self._gather_retrieval(query_text)
         except Exception as e:
             logger.warning(f"weftctx: prepare-job retrieval failed: {e}")
+            return
+        if generation != self._prepare_generation:
+            logger.info(f"weftctx: prepare-job for ordinal {tc.admission_ordinal} "
+                        f"superseded during retrieval -- result discarded")
             return
         events = [{"event_id": c.event_id, "score": c.score} for c in (candidates or [])]
         # The source snapshot must reflect the committed turn's authority AT PREPARE
@@ -1278,16 +1323,27 @@ class WeftCore:
             prefix_keys=tuple(str(r["uid"]) for r in
                               sorted(snap2.get("records", []), key=lambda r: int(r["ordinal"]))))
         try:
-            packet = prepare_attach.prepare(job_tc, events, query or "",
+            packet = prepare_attach.prepare(job_tc, events, query_text,
                                             limit=_C10_PREPARE_REF_LIMIT)
-            if not gate.mark_prepared(tc.admission_ordinal,
-                                      admission._exact_packet_fingerprint(packet),
-                                      uid=tc.durable_uid):
-                return                          # not the committed head / already prepared
         except Exception as e:
             logger.warning(f"weftctx: prepare-job failed: {e}")
             return
-        self._prepared_packet = packet
+        # Durable claim + publish under the lock, with the generation re-check:
+        # an admission that landed after the retrieval discards this result.
+        with self._lifecycle_lock:
+            if generation != self._prepare_generation:
+                logger.info(f"weftctx: prepare-job for ordinal {tc.admission_ordinal} "
+                            f"superseded before publish -- result discarded")
+                return
+            try:
+                if not gate.mark_prepared(tc.admission_ordinal,
+                                          admission._exact_packet_fingerprint(packet),
+                                          uid=tc.durable_uid):
+                    return                      # not the committed head / already prepared
+            except Exception as e:
+                logger.warning(f"weftctx: prepare-job failed: {e}")
+                return
+            self._prepared_packet = packet
         logger.info(f"weftctx: prepare-job done for committed turn "
                     f"uid={tc.durable_uid} ordinal={tc.admission_ordinal} "
                     f"refs={len(packet.refs)} heavy_done={packet.heavy_done}")
@@ -1326,9 +1382,75 @@ class WeftCore:
                                f"ordinal {tc.admission_ordinal}")
                 return
             if outcome is admission.TurnOutcome.COMMITTED:
-                self._run_prepare_job(gate, tc, query)
+                self._submit_prepare_job(gate, tc, query)
         except Exception as e:
             logger.warning(f"weftctx: turn outcome recording failed: {e}")
+
+    def _submit_prepare_job(self, gate, tc: prepare_attach.TurnContext, query: str) -> None:
+        """Minimal scheme (owner decision 2026-12-26): the prepare-job runs OFF
+        the request path -- submitted to the dedicated background executor so
+        `on_turn_complete` does not hold `_lifecycle_lock` during retrieval and
+        the next `select_context` never queues behind the job (WeftCtx must not
+        delay the core/LLM). The generation is captured at submit time: a new
+        admission (or a session reset/end) before the publish discards the
+        result. The durable once-per-committed-head claim still decides."""
+        generation = self._prepare_generation
+        try:
+            self._prepare_future = self._prepare_executor.submit(
+                self._run_prepare_job, gate, tc, query, generation)
+        except Exception as e:
+            # Executor unavailable (teardown) -- fall back to inline so the
+            # trigger window is not silently dropped (same semantics as the
+            # enrichment executor fallback).
+            logger.warning(f"weftctx: prepare-job submit failed, running inline: {e}")
+            self._run_prepare_job(gate, tc, query, generation)
+
+    def wait_for_prepare_job(self, timeout: float = 10.0) -> bool:
+        """Block until the background prepare-job slot is idle (test/ops
+        barrier). True when the last submitted job finished within `timeout`."""
+        fut = self._prepare_future
+        if fut is None:
+            return True
+        try:
+            fut.result(timeout=timeout)
+            return True
+        except Exception as e:
+            logger.warning(f"weftctx: prepare-job barrier failed: {e}")
+            return False
+
+    def _combined_job_query(self, ordinal: int, query: str) -> str:
+        """Minimal scheme: when previous builds were cancelled/skipped, their
+        committed heads stay UNCOVERED (absent from the durable prepared map).
+        The next build accounts for the LAST uncovered turns -- a bounded
+        window, never the whole session. Their text comes ONLY from the
+        in-memory admission query window (maxlen=3): turns evicted from the
+        window or preceding a restart have no recoverable text and are skipped
+        (never guessed). Total window: at most 2 uncovered + the current query."""
+        parts: List[str] = []
+        try:
+            snap = self.store.load_admission_state(
+                profile_id=self.agent, host_scope=_C10_HOST_SCOPE,
+                session_id=self.session_id) or {}
+            prepared = snap.get("prepared") or {}
+            texts: Dict[int, str] = {}
+            for rec in snap.get("records", []):
+                o = int(rec.get("ordinal") or 0)
+                if o <= 0 or o >= ordinal or rec.get("outcome") != "committed":
+                    continue
+                if str(o) in prepared:
+                    continue
+                for qo, qt in reversed(self._recent_user_queries):
+                    if qo == o:
+                        texts[o] = qt
+                        break
+        except Exception as e:
+            logger.warning(f"weftctx: uncovered-query lookup failed: {e}")
+        for o in sorted(texts)[-2:]:
+            if texts[o]:
+                parts.append(texts[o])
+        if query:
+            parts.append(query)
+        return "\n".join(parts)
 
     @_serialize_engine
     def get_active_turn_event_ids(self) -> List[str]:

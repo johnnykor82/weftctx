@@ -334,6 +334,8 @@ def test_c10_prepare_from_real_retrieval_once_per_turn(cleanup, tmp_path, monkey
     u = _user(0, uid="u1")
     _select(host, [u], u, admission=_admission())
     _complete(host, [u], status="completed", saved=True)
+    # the prepare-job runs on the background executor: barrier before asserting
+    assert eng.wait_for_prepare_job(timeout=10)
     # ONE job, from the REAL retrieval: the packet refs carry the indexed event
     assert len(calls) == 1
     packet = eng._prepared_packet
@@ -366,6 +368,8 @@ def test_c10_end_to_end_producer_to_prompt(cleanup, tmp_path):
     u1 = _user(0, words=800, uid="u1")
     _select(host, [u1], u1, admission=_admission(turn_id="t1"))
     _complete(host, [u1], status="completed", saved=True)
+    # the prepare-job runs on the background executor: barrier before asserting
+    assert eng.wait_for_prepare_job(timeout=10)
     assert eng._prepared_packet is not None
     # the turn is resolved: the producer cleared the context -- turn 2's context
     # can ONLY come from the producer's own capture code (no fixture assignment)
@@ -408,6 +412,8 @@ def test_c10_never_n_plus_2_never_late(cleanup, tmp_path):
     u1 = _user(0, words=800, uid="u1")
     _select(host, [u1], u1, admission=_admission(turn_id="t1"))
     _complete(host, [u1], status="completed", saved=True)
+    # the prepare-job runs on the background executor: barrier before asserting
+    assert eng.wait_for_prepare_job(timeout=10)
     # turn 2: the exactly-next admitted turn binds and applies the packet
     u2 = _user(1, uid="u2")
     hist2 = [u1, {"role": "assistant", "content": "answer 0"}, u2]

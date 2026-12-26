@@ -65,6 +65,21 @@ TAIL_ONLY_FALLBACK_HINT = ("[WEFTCTX FALLBACK] Автоподгрузка пам
                            "а используй инструменты памяти вручную: context_search(query, "
                            "segment='all', session='all').")
 
+# Minimal scheme (owner decision 2026-12-26): the PREFETCH recall block is
+# assembled from the PREVIOUS user turn -- the packet is prepared after the
+# previous turn's answer and attached at the NEXT turn (n+1 lag). The note
+# makes that lag honest to the agent and mandates the memory search when the
+# packet lacks data for the current request. PREFETCH-only: it is rendered
+# EXCLUSIVELY by the confirmed packet apply (_render_attached_recall, reached
+# only through _c7_apply) -- inline/shadow/off bytes stay exactly as before
+# (C-8 invariance) and the partial-RRF rung (fresh query of the CURRENT turn)
+# never carries it. Written once per turn through the write-once override
+# mechanism, so reuse passes/retries never duplicate it.
+PREFETCH_STALENESS_NOTE = ("[WEFTCTX] Контекст собран по предыдущей реплике "
+                           "пользователя (пакет отстаёт на 1 ход, n+1). Если для "
+                           "текущего запроса данных недостаточно — обязательно "
+                           "используй поиск по памяти.")
+
 # SPEC-WEFTCTX-05 C-9b (REQ-05-32, AC-05-32a): the bounded partial RRF rung
 # behind ``context_prepare_partial_rrf`` (default False -- unreachable while
 # false). When the deep prepared packet did NOT assemble, ONE cheap synchronous
@@ -892,8 +907,12 @@ class SawtoothAssembler:
         written to canonical storage)."""
         lines = [f"[{resolved[eid]['type']} id={eid}] {resolved[eid]['content'] or ''}"
                  for eid in live_refs]
-        return ("[WEFTCTX RECALL] Найдено в памяти по этому сообщению "
-                "(это память, не слова пользователя):\n" + "\n".join(lines))
+        # Minimal scheme (owner decision 2026-12-26): the attached recall is
+        # built from the PREVIOUS turn's query -- the note carries the one-turn
+        # (n+1) lag and the search mandate. Reached ONLY by the confirmed packet
+        # apply (_c7_apply): never inline/shadow/off, never the partial-RRF rung.
+        return (PREFETCH_STALENESS_NOTE + "\n[WEFTCTX RECALL] Найдено в памяти по этому "
+                "сообщению (это память, не слова пользователя):\n" + "\n".join(lines))
 
     def _candidate_for_event(self, packet: PreparedPacket, row: Dict[str, Any]):
         """A rebuild-site candidate from a resolved attached ref (score from the
