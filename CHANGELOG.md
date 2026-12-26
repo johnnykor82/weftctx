@@ -1,5 +1,189 @@
 # Changelog
 
+## 0.9.0 — 2026-12-26
+
+First release of the prepare→attach memory-pipeline stage: a full
+prepare→try_attach memory pipeline with selectable modes, tail-state context
+layout, and identity-key stabilization against transport-only identifiers.
+All new behavior is off by default — defaults reproduce the previous 0.8.3
+behavior (inline retrieval), confirmed by a byte-identical golden baseline.
+The release is additive: new modules, three new SQLite tables, and optional
+API parameters; there are no destructive migrations.
+
+### Added
+
+- Typed prepare→try_attach contract (`weftctx/prepare_attach.py`): a memory
+  packet is prepared against the previously committed admission record and can
+  be claimed only by its immediate next admitted turn; late attach is rejected
+  as stale, a same-turn retry is idempotent, and the attach budget is
+  hard-capped at 200 ms.
+- Durable admission (`weftctx/admission.py`, `weftctx/store.py`): strict 1:1
+  ordinal↔UID mapping, opportunity freeze on first admission, a terminal
+  outcome written once and immutable (COMMITTED / FAILED / INTERRUPTED /
+  CANCELLED / UNKNOWN), non-regressing head, bounded state with pruning of old
+  records.
+- Durable CAS packet application: batch reference resolution in a single store
+  query (missing or revoked references drop out — the attach becomes PARTIAL
+  instead of failing), materialize override only from the validated and
+  resolved subset, atomic `confirm_generation` commit with generation-CAS
+  (stale generation, frozen opportunity, or ACL/forget-revision change — fail
+  closed).
+- Shared heavy-work coordinator (`weftctx/coordinator.py`): machine-wide
+  namespace, concurrency cap in {0, 1} (fail-closed on any other value), flock
+  mutex around every state read-modify-write, unforgeable coordinator scope
+  (registered root + host identity only), durable bootstrap/recovery with
+  quarantine on lost state.
+- Monotonic hard deadline (`weftctx/attach_deadline.py`): covers
+  lock + SQLite + render end to end; bounded typed stages with enforced final
+  limits; the fallback is a mandatory tail (current user/tool pairs are never
+  silently lost); mandatory work above the hard cap fails explicitly before
+  dispatch, decided by token count rather than message count.
+- Host-side producer (`weftctx/core.py`): the turn context is captured only
+  from trusted host admission metadata at the admission boundary (never from
+  message text, profile, or environment); a background prepare-job starts
+  after a durable-COMMITTED turn; lifecycle signals `turn_status` /
+  `turn_saved` (`completed` + `turn_saved=True` is the only path to a
+  prepare-job).
+- Minimal prefetch scheme: the prepare-job runs on a dedicated background
+  executor outside the request path, so it never holds the lifecycle lock
+  during retrieval and the next `select_context` never queues behind it; a
+  visible one-turn staleness note (`PREFETCH_STALENESS_NOTE`, n+1 lag) is
+  rendered exactly once per prompt on confirmed apply; on cancel or skip, the
+  next job covers the latest uncovered turns within a bounded window.
+- Unified reuse/rebuild routing (`weftctx/sawtooth.py`): one policy decision
+  shared by both optional-retrieval sites; no synchronous heavy topic
+  embedding in optional modes (off/prefetch); the fallback hard cap is
+  computed from the actual serialized token count; refusals are typed and
+  happen before dispatch.
+- Visible tail-only fallback: a static `TAIL_ONLY_FALLBACK_HINT` in the turn
+  header and the memory block shows the agent that automatic loading did not
+  happen and suggests a manual `context_search`; the hint is absent on
+  confirmed deep/full attach and in inline/shadow/off modes.
+- Optional partial hybrid-search fallback (`context_prepare.partial_rrf`,
+  default off): a bounded tier (top-K=8, one unranked `search_hybrid` over the
+  current session and segment) used only when the deep packet could not be
+  built; it never becomes canonical state.
+- Complete prefetch→inline rollback: with tail-state layout enabled, the
+  rollback performs exactly one legitimate `layout_format_migration` rebuild;
+  synchronous retrieval is restored; old sent_keys/overrides stay immutable.
+- Tail-state layout (`layout.tail_state`, default false): TAIL_STATE_V1
+  renders live execution-state deltas append-only at the user-turn boundary;
+  the state block in the prompt is explicitly marked as a historical snapshot
+  at rebuild time; the user's raw text stays last; the turn header is
+  write-once per turn UID. The tail-state header triggers only on the
+  currently admitted native occurrence with a trusted UID and only on the
+  native request path (generic hosts and legacy compress keep the old
+  behavior).
+- Pure cycle-validity check (`validate_cycle_prefix`): a side-effect-free
+  function reused by the prepare→attach contract — prefix-changing
+  mutation/branch/forget/compact fails closed.
+- Per-cycle epoch markers: cycle snapshots now carry `layout_format`
+  (OLD / TAIL_STATE_V1) and `key_scheme` (LEGACY / HERMES_NATIVE); a format
+  transition (toggle, upgrade, rollback) yields exactly one legitimate rebuild;
+  affected cycles do not migrate in place.
+- New configuration keys (all defaults preserve the 0.8.3 behavior):
+  `layout.tail_state` (bool, default false), `context_prepare.mode_text`
+  (inline | shadow | prefetch | off, default inline),
+  `context_prepare.mode_voice` (default off), `context_prepare.voice_enabled`
+  (default false), `context_prepare.mnemosyne_skip_voice` (default false),
+  `context_prepare.partial_rrf` (default off),
+  `context_prepare.heavy_speculative` (default off),
+  `context_prepare.attach_deadline_ms` (default 200, valid range [1, 200]),
+  `context_prepare.cap` (default 1, valid values {0, 1}). Unknown or invalid
+  values fall back to the default with a warning (no crash); rejected values
+  are never logged because the config may contain API keys. Old configs
+  without these keys resolve to the defaults.
+- Test coverage: 24 new unit-test files (admission, coordinator, deadline,
+  prepare/attach contract, tail-state layout, cycle validation, fixture
+  generator, identity-key projection and scoping) plus a golden baseline
+  fixture; existing tests are unchanged.
+
+### Changed
+
+- `context_prepare.mode_text` semantics: `inline` (default) — synchronous
+  retrieval, byte-identical to 0.8.3; `shadow` — currently routed identically
+  to inline (same canonical bytes; no separate experimental branch);
+  `prefetch` — the prepare→try_attach pipeline: the packet is prepared after
+  the previous turn's answer (n+1 lag, announced by a visible staleness note
+  on confirmed apply), degrades to tail-only with a visible hint, and never
+  blocks the request path; `off` — suppresses only optional automatic or
+  background memory delivery (mandatory history/safety, manual search,
+  write/archival, and third-party providers are unaffected).
+- Voice policy: with `voice_enabled=false` (default), `mode_voice` is ignored
+  and voice behaves as legacy inline. Voice-policy acceptance is not part of
+  this release; the voice keys are config-only.
+- Heavy work stays disabled in production until the coordinator is bound to a
+  registered root and host identity.
+
+### Fixed
+
+- False `host_drift` rebuilds caused by transport-only identifiers: a replay
+  differing only in `platform_message_id` / `message_id` no longer changes the
+  message identity key. The projection applies only to the trusted Hermes
+  native adapter on the native request path with a trusted non-empty UID;
+  generic hosts and legacy compress keep the legacy key semantics. Storage,
+  dedup, rendering, and the model input still receive the full message, and
+  real semantic drift (content/role/tool ids/args/results) is not masked. This
+  is the only behavioral fix relative to 0.8.3.
+- Hardening of the new pipeline found during development review (strict
+  ACL-equality and materialize validation, deny-retry after any terminal
+  outcome including own COMMITTED, races/atomicity/lost-signal fail-closed,
+  deadline recheck after every render chunk, token-count-based hard cap) —
+  fixes to new code, not 0.8.3 bugs.
+
+### Compatibility
+
+- Three new SQLite tables (`admission_records`, `admission_meta`,
+  `admission_generations`) are created with `CREATE TABLE IF NOT EXISTS`;
+  existing databases extend on first use. No destructive migrations.
+- Cycle snapshots gain additive `key_scheme` / `layout_format` markers; a
+  missing marker on an old cycle resolves to LEGACY / OLD. Format transitions
+  (upgrade, toggle, rollback) cause exactly one legitimate rebuild; history is
+  not rewritten.
+- Public API extensions are optional parameters: `select_context` and
+  `prepare_request_messages` accept `trusted_admission`; `on_turn_complete`
+  accepts `turn_status` / `turn_saved`; `sawtooth.select` accepts
+  `native_request_path`. Hosts that do not pass them stay on the unchanged
+  legacy path.
+- Defaults are byte-identical to 0.8.3, confirmed by golden tests against a
+  baseline fixture under `tests/fixtures/`.
+
+### Testing
+
+- `pytest tests/unit -q` — 1864 passed.
+- `pytest tests -q --ignore=tests/unit` (integration/conformance/diagnostic/
+  scenarios) — 82 passed.
+- Isolated smoke runs (temporary databases, deterministic embeddings, no
+  production data or network): inline invariants plus a full prefetch
+  lifecycle (background prepare-job → prepared packet → next-turn select →
+  exactly one n+1 staleness note → canonical-attach trace) — pass.
+- Local install smoke: install from the source tree; installed module hashes
+  match the source tree; import and CLI help succeed.
+
+### Known limitations
+
+- Live p95 attach measurements are not part of this release; the speculative
+  heavy path (`context_prepare.heavy_speculative`) stays off until a separate
+  live gate is accepted.
+- The Hindsight capacity / real-quality gate is not accepted and not measured
+  in this release.
+- `context_prepare.partial_rrf=false` by default until its own gold gate.
+- Voice is not enabled (`voice_enabled=false` default); voice-policy
+  acceptance is not part of this release.
+- Policy-text/converge work is not part of this release range.
+- The heavy coordinator stays disabled in production until bound to a
+  registered root and host identity; the cap accepts only {0, 1} — stricter
+  values require a separate gate.
+- Prefetch has an intentional n+1 lag: the packet is prepared after the
+  previous turn's answer and attached on the next turn; the lag is announced
+  by a visible staleness note.
+- Host-side wiring lives in a separate repository (the agent host): this
+  package provides the engine-side contract (`trusted_admission`,
+  `turn_status`, `turn_saved`); without the host side, prefetch does not
+  activate in production.
+- Prefetch is not enabled by default: existing installs stay on inline until
+  explicitly configured.
+
 ## 0.8.3 — 2026-12-22
 
 ### Режимы отправки частей реранкеру (`dispatch_mode`)
