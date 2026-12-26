@@ -487,6 +487,47 @@ def test_rebuild_boundary_ready_packet_invalidated_strict(cleanup, tmp_path):
     assert _gen_rows(store) == []                  # NO durable commit
 
 
+def test_rebuild_site_confirmed_apply_carries_n_plus_1_note(cleanup, tmp_path):
+    """The packet is CONSUMED at the rebuild site (the locked-in C-7 behaviour
+    the owner decision keeps: a rebuild inside turn N+1 after the admission
+    captured the pre-rebuild cycle still applies the packet). The refs then go
+    into the P1 memory block WITHOUT the reuse header -- so the n+1 staleness
+    note must be visible there too, exactly once in the final prompt."""
+    clock = Clock()
+    host = _host(tmp_path / "rebuildnote.db", clock)
+    cleanup(host)
+    store = host.engine.store
+    sid = host.engine.session_id
+    _seed_indexed(host.engine, sid, "ev1", "MEMORY-MARKER-EV1 alpha content")
+    gate = StoreBackedGate.restore(store, profile_id=PROF, host_scope=SCOPE, session_id=sid)
+    assert gate.admit(uid="u0", ordinal=1, predecessor_uid=None, turn_id="t1",
+                      source_mode=SourceMode.EXPLICIT_TEXT).admitted
+    assert gate.complete(1, TurnOutcome.COMMITTED)
+    src = _tc(session=sid, uid="u0", ordinal=1)
+    packet = prepare(src, [{"event_id": "ev1", "message_key": "mk1", "score": 0.9}],
+                     "hint", limit=5)
+    live = _tc(session=sid, uid="u_next", ordinal=2, pred="u0",
+               prefix_keys=src.prefix_keys + ("k2",))
+    res = attach_at_admission(gate, packet, live, _config(), [], 200, time.monotonic())
+    assert res.status is AttachStatus.FULL and res.generation
+    host.engine._trusted_turn_context = live
+    host.engine._prepared_packet = packet
+    u = _user(0, words=800, uid="u_next")
+    sent = _select(host, [u], u, admission=None)   # first call -> rebuild site
+    traces = _prefetch_traces(host.engine)
+    assert any(t.get("canonical_attached") is True and t.get("commit") == "committed"
+               for t in traces)
+    joined = _joined(sent or [])
+    assert "MEMORY-MARKER-EV1" in joined           # the packet refs rendered (P1)
+    # the n+1 note: verbatim, EXACTLY ONCE, with the locked semantics
+    assert joined.count(PREFETCH_STALENESS_NOTE) == 1
+    for phrase in ("предыдущей реплике", "отстаёт на 1 ход", "n+1", "используй поиск"):
+        assert phrase in joined, phrase
+    # a deep/full attach never carries the tail-only fallback hint
+    assert TAIL_ONLY_FALLBACK_HINT not in joined
+    assert len(_gen_rows(store)) == 1
+
+
 # --- (g) ACL/forget accepted risk: deleted events never resurrect -------------------------
 
 def test_deleted_event_drops_from_attach_partial(cleanup, tmp_path):
