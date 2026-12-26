@@ -52,6 +52,19 @@ segment='all', session='all', agent='all'); если пусто — перефо
 MEMORY_HEADER = ("[WEFTCTX MEMORY] Снимок памяти на момент сборки контекста — "
                  "не реплика пользователя. Более свежие изменения — в строках [WEFTCTX TURN …].")
 
+# SPEC-WEFTCTX-05 C-9a (REQ-05-32, AC-05-32a): the ONE static, turn-independent
+# visible hint for the PREFETCH tail-only fallback — shown to the agent in the
+# turn header when the prepared packet could NOT be attached (every typed
+# tail-only outcome), ABSENT on a confirmed deep/full attach and never present
+# in inline/shadow/off (their bytes stay exactly as before). Static text: no
+# turn/data dependence, written once per turn via the write-once override
+# mechanism, so reuse passes/retries never duplicate it.
+TAIL_ONLY_FALLBACK_HINT = ("[WEFTCTX FALLBACK] Автоподгрузка памяти в этом ходе не "
+                           "сработала (tail-only fallback): в контексте только свежая "
+                           "часть диалога. Если контекста не хватает — не переспрашивай, "
+                           "а используй инструменты памяти вручную: context_search(query, "
+                           "segment='all', session='all').")
+
 
 # SPEC-WEFTCTX-05 A-1: identity-key projection allowlist — proven transport-only
 # delivery-bookkeeping fields excluded from the identity hash so a message's key is
@@ -636,17 +649,20 @@ class SawtoothAssembler:
         optional auto retrieval is suppressed (the mandatory header / tail /
         user+tool groups stay). PREFETCH -> never a synchronous heavy gather:
         consult the shared C1 prepared-packet decision; C7 applies the packet
-        ONLY on a confirmed durable commit (rendered ephemeral recall block),
-        every other outcome keeps the mandatory-tail safe fallback."""
+        ONLY on a confirmed durable commit (rendered ephemeral recall block);
+        every other (tail-only) outcome surfaces the ONE static fallback hint
+        (C-9a) in the turn header and keeps the mandatory-tail safe fallback."""
         decision = getattr(self, "_current_prepare_decision", None)
         mode = decision.mode if decision is not None else AssemblyMode.INLINE
         if mode in (AssemblyMode.INLINE, AssemblyMode.SHADOW):
             return self._turn_recall(prompt, query, marks, now)
         if mode is AssemblyMode.PREFETCH:
             # C7: a CONFIRMED durable apply returns the rendered ephemeral recall
-            # block; every other outcome keeps the mandatory-tail safe fallback ("").
+            # block. C-9a (REQ-05-32): every typed tail-only outcome instead
+            # returns the static visible hint, so the agent KNOWS retrieval was
+            # degraded and can fall back to the manual memory tools.
             applied = self._prefetch_consult(query, live_tail)
-            return applied[0] if applied else ""
+            return applied[0] if applied else TAIL_ONLY_FALLBACK_HINT
         return ""
 
     def _rebuild_retrieve(self, query: str, now: float,
