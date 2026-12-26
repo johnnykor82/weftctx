@@ -14,8 +14,12 @@ reimplemented). One explicit ladder table (AC-05-32a):
 3. tail-only rung — prefetch + every typed tail-only outcome (packet absent /
                    deadline exceeded / decision error / not ready): the ONE
                    static hint (TAIL_ONLY_FALLBACK_HINT) is visible to the agent
-                   in the assembled prompt, exactly once, idempotent on reuse
-                   passes; no synchronous heavy gather.
+                   in the assembled prompt on BOTH optional-retrieval sites —
+                   the rebuild site carries it in the frozen memory block (P1),
+                   the reuse site adds the turn-header copy only while the
+                   prompt does not carry it yet (at most ONE copy per assembled
+                   prompt) — idempotent on reuse passes; no synchronous heavy
+                   gather.
 4. none rung     — off: no consult, no hint, auto retrieval suppressed, manual
                    memory tools keep working.
 
@@ -29,6 +33,7 @@ helper tests. The production-side ``_trusted_turn_context`` / ``_prepared_packet
 stay injected mocks exactly like the C6a/C7 suites (the producer is the open C10
 gate).
 """
+import dataclasses
 import json
 import time
 
@@ -42,6 +47,7 @@ from test_c6a_reuse_rebuild import (
     _live_for,
     _prefetch_traces,
     _ready_packet,
+    _records,
     _shutdown,
     _spy_gather,
     _SteppingMono,
@@ -118,17 +124,44 @@ def test_ladder_rung1_deep_attach_renders_recall_no_hint(cleanup, tmp_path):
     assert "MEMORY-MARKER-EV1" in joined_all        # the attached ref rendered
     assert "[WEFTCTX RECALL]" in joined_all         # the ephemeral recall block
     assert HINT not in joined_all                   # deep/full attach: NO hint
+    assert HINT not in _joined(sent[0])             # the deep REBUILD prompt: NO hint
 
 
 # --- rung 3: tail-only — the static hint is visible, once, idempotent ---------------------
 
+def test_ladder_rung3_rebuild_first_turn_shows_hint_once(cleanup, tmp_path):
+    """REVIEW fix1: the FIRST turn of a session is the rebuild. Prefetch with NO
+    packet: the rebuild-site tail-only fallback surfaces the ONE static hint in
+    the assembled prompt EXACTLY ONCE (frozen memory block P1) — the agent
+    learns about the degradation already on the first turn, not only at the
+    next reuse header. No recall/retrieved block, no synchronous heavy gather."""
+    clock = Clock()
+    host = _host(tmp_path / "c9_rebuild.db", clock, context_prepare_mode_text="prefetch")
+    cleanup(host)
+    host.engine._trusted_turn_context = _tc()
+    spy = _spy_gather(host.engine)
+    clock.t += 30.0
+    sent = host.call([_big_user(0, words=800)])     # first call -> rebuild
+    assert spy == []
+    recs = [r for r in _records(host.engine) if r.get("kind") == "call"]
+    assert recs and recs[-1]["call_mode"] == "sawtooth_rebuild"
+    traces = _prefetch_traces(host.engine)
+    assert traces and all(t.get("outcome") == "packet_absent_tail_only"
+                          and t.get("canonical_attached") is False for t in traces)
+    joined = _joined(sent)
+    assert joined.count(HINT) == 1                  # visible on the rebuild, exactly once
+    assert "[WEFTCTX MEMORY]" in joined             # mandatory memory block intact
+    for marker in PROF_HINT_FREE:
+        assert marker not in joined
+
+
 def test_ladder_rung3_tail_only_hint_visible_once_and_idempotent(cleanup, tmp_path):
     """Prefetch with NO packet: every consult is the typed packet_absent_tail_only
     fallback; the ONE static hint is visible to the agent in the assembled prompt
-    exactly once (in the reuse turn header), no recall/retrieved block, no
-    synchronous heavy gather -- and re-sending the SAME conversation (a reuse
-    pass / retry) re-sends identical bytes with the hint still exactly once
-    (no duplication)."""
+    exactly once (the rebuild-site P1 copy; the reuse header adds none while the
+    prompt already carries it), no recall/retrieved block, no synchronous heavy
+    gather -- and re-sending the SAME conversation (a reuse pass / retry) re-sends
+    identical bytes with the hint still exactly once (no duplication)."""
     clock = Clock()
     host = _host(tmp_path / "c9_tail.db", clock, context_prepare_mode_text="prefetch")
     cleanup(host)
@@ -149,6 +182,42 @@ def test_ladder_rung3_tail_only_hint_visible_once_and_idempotent(cleanup, tmp_pa
     sent_again = host.call(list(chat[:-1]))
     assert _joined(sent_again) == _joined(sent[-1])
     assert _joined(sent_again).count(HINT) == 1
+
+
+def test_ladder_reuse_header_hint_when_p1_carries_none(cleanup, tmp_path):
+    """REVIEW fix1 (both sites, one copy): a cycle whose rebuild was a CONFIRMED
+    deep attach carries NO hint in the frozen P1; when a LATER reuse consult
+    fails closed (rights change) that reuse tail-only outcome surfaces the hint
+    as the turn-header copy -- exactly once, and still never twice in the same
+    prompt."""
+    clock = Clock()
+    host = _host(tmp_path / "c9_deep_then_tail.db", clock, context_prepare_mode_text="prefetch")
+    cleanup(host)
+    store = host.engine.store
+    _seed_event(store, host.engine.session_id, "ev1", "MEMORY-MARKER-EV1 alpha content")
+    gate = _admit_committed(host)
+    src = _tc(uid="u0", ordinal=1)
+    packet = prepare(src, [{"event_id": "ev1", "message_key": "mk1", "score": 0.9}],
+                     "hint", limit=5)
+    live, _res = _bind_next(host, gate, packet)
+    host.engine._trusted_turn_context = live
+    host.engine._prepared_packet = packet
+    chat = [_big_user(0, words=800)]
+    clock.t += 30.0
+    sent0 = host.call(list(chat))                    # rebuild: deep attach, commit
+    chat.append({"role": "assistant", "content": "answer 0 " + "ipsum " * 20})
+    assert HINT not in _joined(sent0)                # deep rebuild: no hint in P1
+    # a rights change after the bind: the NEXT reuse consult fails closed
+    host.engine._trusted_turn_context = dataclasses.replace(live, forget_revision=5)
+    chat.append(_big_user(1, words=20))
+    clock.t += 30.0
+    sent1 = host.call(list(chat))                    # reuse: tail-only -> header copy
+    traces = _prefetch_traces(host.engine)
+    assert any(t.get("canonical_attached") is False
+               and t.get("outcome") == "acl_forget_revision_changed_fail_closed"
+               for t in traces)
+    assert HINT in _joined(sent1)
+    assert _joined(sent1).count(HINT) == 1           # header copy, still exactly once
 
 
 def test_ladder_rung3_deadline_exceeded_still_shows_hint(cleanup, tmp_path, monkeypatch):

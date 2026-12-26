@@ -651,7 +651,10 @@ class SawtoothAssembler:
         consult the shared C1 prepared-packet decision; C7 applies the packet
         ONLY on a confirmed durable commit (rendered ephemeral recall block);
         every other (tail-only) outcome surfaces the ONE static fallback hint
-        (C-9a) in the turn header and keeps the mandatory-tail safe fallback."""
+        (C-9a) and keeps the mandatory-tail safe fallback. The hint is carried
+        at most ONCE per assembled prompt: the rebuild-site copy in the frozen
+        P1 (or an earlier turn header) already carries it, so the header copy is
+        added only while the prompt does not have it yet."""
         decision = getattr(self, "_current_prepare_decision", None)
         mode = decision.mode if decision is not None else AssemblyMode.INLINE
         if mode in (AssemblyMode.INLINE, AssemblyMode.SHADOW):
@@ -659,10 +662,14 @@ class SawtoothAssembler:
         if mode is AssemblyMode.PREFETCH:
             # C7: a CONFIRMED durable apply returns the rendered ephemeral recall
             # block. C-9a (REQ-05-32): every typed tail-only outcome instead
-            # returns the static visible hint, so the agent KNOWS retrieval was
+            # surfaces the static visible hint, so the agent KNOWS retrieval was
             # degraded and can fall back to the manual memory tools.
             applied = self._prefetch_consult(query, live_tail)
-            return applied[0] if applied else TAIL_ONLY_FALLBACK_HINT
+            if applied:
+                return applied[0]
+            prompt_text = "".join(m["content"] for m in prompt
+                                  if isinstance(m.get("content"), str))
+            return "" if TAIL_ONLY_FALLBACK_HINT in prompt_text else TAIL_ONLY_FALLBACK_HINT
         return ""
 
     def _rebuild_retrieve(self, query: str, now: float,
@@ -902,6 +909,14 @@ class SawtoothAssembler:
         parts = self._memory_parts()
         candidates = self._rebuild_retrieve(current_user_message, now,
                                             host_messages[current_start:])
+        # C-9a fix1 (REQ-05-32): the rebuild site of the tail-only fallback
+        # surfaces the SAME static visible hint in the memory block (P1) -- in
+        # PREFETCH an empty candidate list IS the tail-only outcome (a confirmed
+        # apply always returns non-empty refs), so a deep/full attach never
+        # carries the hint, and OFF/INLINE/SHADOW never reach this branch.
+        decision = getattr(self, "_current_prepare_decision", None)
+        if decision is not None and decision.mode is AssemblyMode.PREFETCH and not candidates:
+            parts = parts + [TAIL_ONLY_FALLBACK_HINT]
         tok = engine.prompt_builder.tokenizer
         current_events = engine._tail_event_keys(host_messages[current_start:])
         provisional = self._fill_chunks([c for c in candidates if (c.type, c.content or "") not in current_events],
