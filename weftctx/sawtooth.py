@@ -83,6 +83,12 @@ PREFETCH_STALENESS_NOTE = ("[WEFTCTX] Контекст собран по пре�
                            "текущего запроса данных недостаточно — обязательно "
                            "используй поиск по памяти.")
 
+# WEFTCTX-08 REQ-08-01.5: the ONE [WEFTCTX RECALL] header -- the same bytes for
+# the inline `_turn_recall` and the background prefetch build (the prefetch
+# block prepends PREFETCH_STALENESS_NOTE to this same header + lines).
+RECALL_HEADER = ("[WEFTCTX RECALL] Найдено в памяти по этому сообщению "
+                 "(это память, не слова пользователя):")
+
 
 # SPEC-WEFTCTX-05 A-1: identity-key projection allowlist — proven transport-only
 # delivery-bookkeeping fields excluded from the identity hash so a message's key is
@@ -675,17 +681,45 @@ class SawtoothAssembler:
 
     def _turn_recall(self, prompt: List[Dict[str, Any]], query: str, marks: Dict[str, int], now: float) -> str:
         """Fresh retrieval for a new user turn, written once into its turn header (append-only,
-        so the cached prefix is untouched). Skips events already present in the prompt."""
-        budget = self._turn_recall_budget(marks)
-        if budget <= 0 or not query:
-            return ""
-        engine = self.engine
-        engine.context_router.reference_time = _dt.datetime.fromtimestamp(now or self.clock(), _dt.timezone.utc)
+        so the cached prefix is untouched). Skips events already present in the prompt.
+        WEFTCTX-08: a thin wrapper over the ONE recall operation (`_recall_operation`) --
+        the inline site and the background prefetch build run the SAME pipeline."""
         try:
-            candidates = self._with_tail_dropped(*engine._gather_retrieval(query))
+            return self._recall_operation(query, prompt, marks, now)[0]
         except Exception as e:
             logger.warning(f"sawtooth: turn recall failed: {e}")
             return ""
+
+    def _recall_operation(self, query: str, prompt: List[Dict[str, Any]],
+                          marks: Dict[str, int], now: float, *,
+                          skip_tail_dedup: bool = False):
+        """WEFTCTX-08 REQ-08-01: the ONE recall pipeline -- gather -> prompt-present
+        filter -> same-text dedup -> tool cap -> recall-budget fill -> render -- over
+        the CURRENT user message. Called by the inline `_turn_recall` (synchronous,
+        turn N) and by the background prefetch build (core `_run_recall_build`,
+        started at the capture of turn N, applied at N+1): same operations, same
+        input, same bytes -- only the ORDER relative to the LLM answer differs.
+
+        Returns ``(block_text, lines, events)``: ``block_text`` the rendered
+        [WEFTCTX RECALL] block ("" when nothing fits), ``lines`` the budget
+        survivors as ``(event_id, rendered_line)`` pairs (the prefetch packet
+        artifact -- no ref-count limit, bounded only by the budget), ``events``
+        the survivors as ``{event_id, score}`` dicts (the packet refs source).
+
+        `skip_tail_dedup` (the speculative gather only): the shared retrieval's
+        protected-tail exclusion is stale at admission -- the exclusion is
+        re-applied at publish time (core `_publish_prepared`)."""
+        budget = self._turn_recall_budget(marks)
+        if budget <= 0 or not query:
+            return "", (), []
+        engine = self.engine
+        engine.context_router.reference_time = _dt.datetime.fromtimestamp(now or self.clock(), _dt.timezone.utc)
+        try:
+            if skip_tail_dedup:
+                candidates = self._with_tail_dropped(
+                    *engine._gather_retrieval(query, skip_tail_dedup=True))
+            else:
+                candidates = self._with_tail_dropped(*engine._gather_retrieval(query))
         finally:
             engine.context_router.reference_time = None
         present = engine._tail_event_keys(prompt)
@@ -706,11 +740,12 @@ class SawtoothAssembler:
         # -- stay untouched). With the default limit 0 the pool is unchanged.
         pool = [_dc_replace(c, content=self._truncate_tool_content(c.type, c.content, c.event_id))
                 for c in pool]
-        chunks = self._fill_chunks(pool, budget)[0]
+        chunks, _lost, pairs = self._fill_chunks(pool, budget, with_pairs=True)
         if not chunks:
-            return ""
-        return ("[WEFTCTX RECALL] Найдено в памяти по этому сообщению (это память, не слова пользователя):\n"
-                + "\n".join(chunks))
+            return "", (), []
+        lines = tuple((c.event_id, text) for c, text in zip(pairs, chunks))
+        events = [{"event_id": c.event_id, "score": c.score} for c in pairs]
+        return RECALL_HEADER + "\n" + "\n".join(chunks), lines, events
 
     # --- C6a: shared prepare-policy routing (both optional-retrieval sites) --------------
 
@@ -782,12 +817,14 @@ class SawtoothAssembler:
             # C7: a CONFIRMED durable apply returns the rendered ephemeral recall
             # block. C-9a (REQ-05-32): every typed tail-only outcome instead
             # surfaces the static visible hint, so the agent KNOWS retrieval was
-            # degraded and can fall back to the manual memory tools.
-            applied = self._prefetch_consult(query, live_tail)
-            if applied:
-                return applied[0]
+            # degraded and can fall back to the manual memory tools. WEFTCTX-08:
+            # the N+1 apply re-filters the assembled block against THIS prompt --
+            # the full prompt text is passed to the consult for that filter.
             prompt_text = "".join(m["content"] for m in prompt
                                   if isinstance(m.get("content"), str))
+            applied = self._prefetch_consult(query, live_tail, prompt_text)
+            if applied:
+                return applied[0]
             return "" if TAIL_ONLY_FALLBACK_HINT in prompt_text else TAIL_ONLY_FALLBACK_HINT
         return ""
 
@@ -814,7 +851,8 @@ class SawtoothAssembler:
             return list(applied[1]), applied[0] is not None
         return [], False
 
-    def _prefetch_consult(self, query: str, live_tail: List[Dict[str, Any]]):
+    def _prefetch_consult(self, query: str, live_tail: List[Dict[str, Any]],
+                          prompt_text: str = ""):
         """C6a PREFETCH: a bounded typed consult of the shared C1 prepared-packet
         decision (try_attach: successor claim + LIVE policy + operation deadline +
         ACL/forget revisions) for the CURRENT admitted turn -- never a synchronous
@@ -860,7 +898,8 @@ class SawtoothAssembler:
         if result.status in (AttachStatus.FULL, AttachStatus.PARTIAL):
             # C7: the confirmed application -- batched resolve + materialize + the
             # durable CAS commit. Only a confirmed commit is canonical_attached.
-            applied, commit_reason = self._c7_apply(result, tc, packet, live_tail)
+            applied, commit_reason = self._c7_apply(result, tc, packet, live_tail,
+                                                    prompt_text)
             if applied is not None:
                 self._trace_event("c6a_prefetch_decision",
                                   {**base, "canonical_attached": True,
@@ -882,7 +921,7 @@ class SawtoothAssembler:
         return None
 
     def _c7_apply(self, result, tc: TurnContext, packet: PreparedPacket,
-                  live_tail: List[Dict[str, Any]]):
+                  live_tail: List[Dict[str, Any]], prompt_text: str = ""):
         """C7 confirmed application of a passing FULL/PARTIAL decision.
 
         Ordered, fail-closed steps: (1) resolve the validated attached refs with
@@ -919,29 +958,45 @@ class SawtoothAssembler:
             override=override, acl_revision=tc.acl_revision, forget_revision=tc.forget_revision)
         if not ok:
             return None, f"commit_{reason}_tail_only"
-        # 4. ephemeral render of the rights-checked refs (never canonical refs)
-        text = self._render_attached_recall(resolved, live_refs)
+        # 4. ephemeral render of the assembled block (never canonical refs)
+        text = self._render_attached_recall(packet, live_refs, prompt_text)
         candidates = [self._candidate_for_event(packet, resolved[eid]) for eid in live_refs]
         return (text, candidates), reason
 
-    def _render_attached_recall(self, resolved: Dict[str, Dict[str, Any]],
-                                live_refs: List[str]) -> str:
-        """The ephemeral recall block of the attached refs (rendered AFTER the
+    def _render_attached_recall(self, packet: PreparedPacket, live_refs: List[str],
+                                prompt_text: str = "") -> str:
+        """The ephemeral recall block of the CONFIRMED apply (rendered AFTER the
         rights checks; the block itself is transient prompt content -- the durable
         artifact is the confirmed generation commit, the candidate refs are never
-        written to canonical storage)."""
-        # WEFTCTX-06 REQ-06-03: the same tool-cap helper -- with the default limit 0
-        # the line content is unchanged (byte-identical).
-        lines = [f"[{resolved[eid]['type']} id={eid}] "
-                 + self._truncate_tool_content(resolved[eid]["type"],
-                                               resolved[eid]["content"], eid)
-                 for eid in live_refs]
+        written to canonical storage).
+
+        WEFTCTX-08 REQ-08-01.5/02: the block IS the packet's assembled result --
+        ``recall_lines``: the SAME budgeted, tool-capped render the inline
+        `_turn_recall` produces for the previous user message (the unbudgeted
+        attached render is gone). Applied at N+1 with the one-turn staleness
+        note; a line is NOT shown again when its event no longer resolves
+        (rights -- absent from ``live_refs``) or is ALREADY in the N+1 prompt
+        (an earlier insert / retrieved block, matched by its `id=<event_id>]`
+        marker, or the same text under ``recall_dedup_same_text``). Returns ""
+        when nothing is left to show."""
+        live = set(live_refs)
+        lines = [line for eid, line in packet.recall_lines
+                 if eid in live and f"id={eid}]" not in prompt_text]
+        if self._cfg("recall_dedup_same_text") and lines:
+            prompt_key = _router.text_key(prompt_text)
+            def _shown(line):
+                content = line.split("] ", 1)[1] if "] " in line else line
+                k = _router.text_key(content)
+                return len(k) >= 80 and k in prompt_key  # short texts match by accident
+            lines = [l for l in lines if not _shown(l)]
+        if not lines:
+            return ""
         # Minimal scheme (owner decision 2026-12-26): the attached recall is
         # built from the PREVIOUS turn's query -- the note carries the one-turn
         # (n+1) lag and the search mandate. Reached ONLY by the confirmed packet
-        # apply (_c7_apply): never inline/shadow/off, never the partial-RRF rung.
-        return (PREFETCH_STALENESS_NOTE + "\n[WEFTCTX RECALL] Найдено в памяти по этому "
-                "сообщению (это память, не слова пользователя):\n" + "\n".join(lines))
+        # apply (_c7_apply): never inline/shadow/off.
+        return (PREFETCH_STALENESS_NOTE + "\n" + RECALL_HEADER + "\n"
+                + "\n".join(lines))
 
     def _candidate_for_event(self, packet: PreparedPacket, row: Dict[str, Any]):
         """A rebuild-site candidate from a resolved attached ref (score from the
@@ -960,11 +1015,15 @@ class SawtoothAssembler:
                                           content=row["content"] or "", type=row["type"],
                                           timestamp=row["timestamp"] or "")
 
-    def _fill_chunks(self, pool, budget: int) -> Tuple[List[str], List[Dict[str, Any]]]:
-        """Deterministic budgeted rendering of candidates: whole chunks, then one head slice."""
+    def _fill_chunks(self, pool, budget: int, with_pairs: bool = False):
+        """Deterministic budgeted rendering of candidates: whole chunks, then one head slice.
+        WEFTCTX-08: ``with_pairs=True`` additionally returns the consumed candidates
+        (aligned 1:1 with ``chunks``) -- the recall operation needs the event ids of
+        the budget survivors; the default two-tuple return is unchanged for the
+        other callers."""
         engine = self.engine
         pool = sorted(pool, key=lambda c: (-c.score, c.event_id))
-        chunks, used, lost = [], 0, []
+        chunks, used, lost, pairs = [], 0, [], []
         min_partial = int(engine.config.get("retrieved_min_partial_tokens") or 0)
         tok = engine.prompt_builder.tokenizer
         for cand in pool:
@@ -974,6 +1033,7 @@ class SawtoothAssembler:
             if used + cost <= budget:
                 chunks.append(text)
                 used += cost
+                pairs.append(cand)
                 continue
             room = budget - used
             if room >= min_partial:
@@ -983,13 +1043,18 @@ class SawtoothAssembler:
                 if sliced:
                     chunks.append(header + sliced)
                     used += tok(header + sliced)
+                    pairs.append(cand)
                     continue
             lost.append({"event_id": cand.event_id, "reason": "retrieved_budget"})
+        if with_pairs:
+            return chunks, lost, pairs
         return chunks, lost
 
     def _truncate_tool_content(self, ctype: str, content: Optional[str], event_id: str) -> str:
-        """WEFTCTX-06 REQ-06-03: the ONE tool-cap helper for both actual
-        `[WEFTCTX RECALL]` render sites (`_turn_recall`, `_render_attached_recall`).
+        """WEFTCTX-06 REQ-06-03: the ONE tool-cap helper for the `[WEFTCTX RECALL]`
+        pipeline (`_recall_operation` -- shared by the inline `_turn_recall` and the
+        background prefetch build; WEFTCTX-08: the N+1 attached render uses the
+        already-capped assembled lines and never re-caps).
 
         Caps ONLY tool candidates (`tool_call`/`tool_output`) at
         `context_tool_output_max_chars` characters: first N chars, then one note

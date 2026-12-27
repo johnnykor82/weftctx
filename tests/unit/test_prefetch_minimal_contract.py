@@ -6,8 +6,8 @@ The owner's minimal scheme for PREFETCH:
     path -- WeftCtx must never delay the core/LLM);
   - it is handed over immediately on the NEXT turn (n+1);
   - if the packet is not ready, do NOT wait: the old build is cancelled and a
-    new one is built for the new turn, accounting for the last UNCOVERED turns
-    (a bounded window -- never the whole session);
+    new one is built for the new turn (WEFTCTX-08: the query is the CURRENT
+    message only -- the uncovered-turn catch-up window is removed);
   - the attached recall block must be HONEST about the one-turn lag (n+1 note)
     and must tell the agent to use memory search when data is insufficient;
   - inline (flag off) stays byte-for-byte the legacy behaviour (C-8).
@@ -21,9 +21,8 @@ Covers:
   (d) cancellation/rebuild: a new admission invalidates the in-flight job --
       the old result is never published (no overwrite, no N+2 packet) and the
       new build runs for the new turn;
-  (e) the new build uses the last uncovered turns (bounded window of 3, in
-     -memory admission query queue; text lost on restart is skipped, not
-      guessed);
+  (e) WEFTCTX-08: the build query is the CURRENT message only (the combined
+     uncovered-turn window is removed from the route);
   (f) rebuild boundary: the strict cycle/anchor mechanism is preserved -- a
       rebuild between prepare and the next admission invalidates the ready
       packet (tail-only, no durable commit). NOTE: a rebuild INSIDE turn N+1
@@ -269,7 +268,9 @@ def test_inline_mode_recall_has_no_staleness_note(cleanup, tmp_path):
     # the producer never engaged in inline mode
     assert eng._trusted_turn_context is None
     assert eng._prepared_packet is None
-    assert len(eng._recent_user_queries) == 0
+    # WEFTCTX-08: the combined-query machinery is gone from the route entirely
+    assert not hasattr(eng, "_recent_user_queries")
+    assert not hasattr(eng, "_combined_job_query")
     u2 = _user(1, uid="u2")
     hist2 = [u1, {"role": "assistant", "content": "answer 0"}, u2]
     sent2 = _select(host, hist2, u2, admission=_admission(turn_id="t2"))
@@ -371,21 +372,23 @@ def test_new_admission_cancels_inflight_job_no_overwrite(cleanup, tmp_path):
     packet = eng._prepared_packet
     assert isinstance(packet, PreparedPacket)
     assert packet.source.source_ordinal == 2 and packet.source.source_uid == "u2"
-    # job 2's retrieval query accounts for the uncovered turn 1 (+ current turn 2)
-    assert "question 0" in calls[-1] and "question 1" in calls[-1]
+    # WEFTCTX-08: job 2's retrieval query is the CURRENT message of turn 2 ONLY
+    # (the combined uncovered-turn catch-up query is removed from the route)
+    assert "question 1" in calls[-1] and "question 0" not in calls[-1]
     # tail-only happened at turn 2 (packet absent at its admission)
     assert any(t.get("outcome") == "packet_absent_tail_only"
                for t in _prefetch_traces(eng))
 
 
-# --- (e) the new build uses the last uncovered turns (bounded window) ---------------------
+# --- (e) WEFTCTX-08: the build query is the CURRENT message ONLY --------------------
 
-def test_rebuild_covers_last_uncovered_turns_bounded_window(cleanup, tmp_path):
-    """Three turns commit while every job is cancelled by the next admission.
-    The third build's query = the last uncovered turns (1+2) + current (3) --
-    a bounded window of 3, NOT the whole session. The window cap also evicts
-    older text (4 turns: turn 1's text is no longer recoverable and is skipped,
-    never guessed)."""
+def test_build_query_is_current_message_only(cleanup, tmp_path):
+    """WEFTCTX-08 REQ-08-01.2: the combined uncovered-turn catch-up query is
+    REMOVED from the route -- every build's retrieval query is exactly the
+    CURRENT turn's user message. Three turns commit while every job is
+    cancelled by the next admission: each job's query carries only its own
+    turn's text, never an earlier turn's (an uncovered turn is simply not
+    covered -- its text is never re-queried, never guessed)."""
     clock = Clock()
     host = _host(tmp_path / "window.db", clock)
     cleanup(host)
@@ -401,27 +404,15 @@ def test_rebuild_covers_last_uncovered_turns_bounded_window(cleanup, tmp_path):
         hist.append({"role": "assistant", "content": f"answer {i}"})
     ev.set()
     assert eng.wait_for_prepare_job(timeout=15)
-    # job 1: only its own query (no prior turns)
-    assert "question 0" in calls[0] and "question 1" not in calls[0]
-    # job 2: uncovered turn 1 + current turn 2
-    assert "question 0" in calls[1] and "question 1" in calls[1]
-    assert "question 2" not in calls[1]
-    # job 3: uncovered turns 1+2 + current turn 3 (window of 3, capped)
-    assert all(f"question {i}" in calls[2] for i in range(3))
+    # every job's query = its OWN message only (no uncovered-turn catch-up)
+    assert len(calls) == 3
+    for i, call in enumerate(calls):
+        assert f"question {i}" in call
+        for j in range(3):
+            if j != i:
+                assert f"question {j}" not in call
     packet = eng._prepared_packet
     assert packet is not None and packet.source.source_ordinal == 3
-
-    # window cap: turn 4 commits; turn 3 is already covered (its job published)
-    # and turn 1's text was evicted from the 3-entry queue -- the 4th build
-    # covers turn 2 (last uncovered with recoverable text) + turn 4 (current)
-    # and silently skips the unrecoverable turn 1 (never guessed).
-    hist.append(_user(3, uid="u4"))
-    _select(host, list(hist), hist[-1], admission=_admission(turn_id="t4"))
-    _complete(host, list(hist), status="completed", saved=True)
-    assert eng.wait_for_prepare_job(timeout=15)
-    assert "question 0" not in calls[-1]     # evicted text: skipped, not guessed
-    assert "question 2" not in calls[-1]     # covered turn: not re-included
-    assert "question 1" in calls[-1] and "question 3" in calls[-1]
 
 
 # --- (f) rebuild boundary: the strict cycle/anchor mechanism is preserved -----------------

@@ -200,11 +200,19 @@ class CandidateRef:
 @dataclass(frozen=True)
 class PreparedPacket:
     """Immutable candidate packet produced by ``prepare`` (refs-only, no canonical effect).
-    The CAS generation is NOT here -- it is bound at a successful successor claim (B1)."""
+    The CAS generation is NOT here -- it is bound at a successful successor claim (B1).
+
+    WEFTCTX-08 REQ-08-01/02: ``recall_lines`` carries the FULL result of the inline
+    recall operation the background prefetch build runs for the previous user message
+    -- the budgeted, tool-capped rendered block lines as ``(event_id, rendered_line)``
+    pairs (no ref-count limit; bounded only by the recall budget). The N+1 apply
+    renders EXACTLY these lines (with the staleness note); there is no unbudgeted
+    attached render."""
     source: SourceSnapshot
     refs: Tuple[CandidateRef, ...]
     heavy_done: bool            # heavy prepare (extraction/sort/topic-embeddings) completed
     created_at: float
+    recall_lines: Tuple[Tuple[str, str], ...] = ()
 
 
 class AttachStatus(enum.Enum):
@@ -326,17 +334,19 @@ def _packet_fingerprint(packet: "PreparedPacket") -> str:
 # --- candidate refs (refs-only; heavy retrieval is C6) ---------------------------------
 
 def build_candidate_refs(events: Sequence[Dict[str, Any]], hint: str,
-                         limit: int) -> Tuple[CandidateRef, ...]:
+                         limit: Optional[int] = None) -> Tuple[CandidateRef, ...]:
     """Project retrieved events into metadata-only candidate refs (no canonical content).
 
     B4: the hint is stored as a HASH prefix, never raw text -- a hint may contain a user
     snippet. An event whose id cannot be resolved is marked ``missing`` (drives PARTIAL,
-    never a silent drop)."""
+    never a silent drop). WEFTCTX-08: ``limit=None`` (the route default) projects ALL
+    events -- the old ``_C10_PREPARE_REF_LIMIT = 8`` cap is gone from the route; an
+    explicit ``limit`` stays available for the pure-contract tests."""
     hint_tag: Tuple[Tuple[str, str], ...] = ()
     if hint:
         hint_tag = (("hint_sha", hashlib.sha256(hint.encode("utf-8")).hexdigest()[:12]),)
     refs = []
-    for ev in events[: max(0, limit)]:
+    for ev in (events if limit is None else events[: max(0, limit)]):
         event_id = str(ev.get("event_id") or "")
         message_key = str(ev.get("message_key") or "")
         missing = not event_id
@@ -517,14 +527,19 @@ def materialize_override(packet: PreparedPacket, live_tail: Sequence[Dict[str, A
 # --- contract entry points (thin; C6/C7 supply retrieval + store state) ----------------
 
 def prepare(source: "TurnContext", events: Sequence[Dict[str, Any]], hint: str,
-            limit: int, now: Optional[float] = None) -> PreparedPacket:
+            limit: Optional[int] = None, recall_lines: Sequence[Tuple[str, str]] = (),
+            now: Optional[float] = None) -> PreparedPacket:
     """Build the ref-only candidate packet for the *previous committed* admission ``source``
     (no canonical mutation, no future UID). C6 supplies ``events`` from real retrieval (heavy
     work runs here, isolated, off the request path). The CAS generation is bound later, at a
-    successful successor claim (B1)."""
+    successful successor claim (B1).
+
+    WEFTCTX-08: ``recall_lines`` carries the FULL assembled recall block result (the inline
+    operation's budgeted/tool-capped rendered lines) -- the packet artifact applied at N+1."""
     if now is None:
         now = time.monotonic()
     refs = build_candidate_refs(events, hint, limit)
     heavy_done = bool(events)
     return PreparedPacket(source=SourceSnapshot.from_context(source), refs=refs,
-                          heavy_done=heavy_done, created_at=now)
+                          heavy_done=heavy_done, created_at=now,
+                          recall_lines=tuple(recall_lines))

@@ -167,9 +167,9 @@ def _spy_prepare(monkeypatch):
     calls = []
     orig = prepare
 
-    def spy(source, events, hint, limit, now=None):
+    def spy(source, events, hint, limit=None, recall_lines=(), now=None):
         calls.append((source, list(events)))
-        return orig(source, events, hint, limit, now=now)
+        return orig(source, events, hint, limit, recall_lines=recall_lines, now=now)
 
     import weftctx_plugin.weftctx.prepare_attach as pa
     monkeypatch.setattr(pa, "prepare", spy)

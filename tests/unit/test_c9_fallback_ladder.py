@@ -96,8 +96,9 @@ def _joined(prompt):
 def test_ladder_rung1_deep_attach_renders_recall_no_hint(cleanup, tmp_path):
     """The FULLY admitted flow (as in test_c7_apply): committed head -> packet
     bound at the NEXT admission -> the real sawtooth path applies it. The refs
-    enter the prompt as the rendered recall and the fallback hint is ABSENT —
-    a valid packet attached means no degradation to announce."""
+    enter the prompt (rendered) and the fallback hint is ABSENT — a valid packet
+    attached means no degradation to announce. (WEFTCTX-08: the recall render
+    itself is covered producer-driven; see the inline note below.)"""
     clock = Clock()
     host = _host(tmp_path / "c9_deep.db", clock, context_prepare_mode_text="prefetch")
     cleanup(host)
@@ -118,7 +119,13 @@ def test_ladder_rung1_deep_attach_renders_recall_no_hint(cleanup, tmp_path):
                for t in traces)
     joined_all = _joined(sent)
     assert "MEMORY-MARKER-EV1" in joined_all        # the attached ref rendered
-    assert "[WEFTCTX RECALL]" in joined_all         # the ephemeral recall block
+    # WEFTCTX-08: this hand-built packet carries NO recall_lines, and the reuse
+    # site does not re-render content the N+1 prompt already carries (the n+1
+    # dedup filter: `id=ev1]` sits in the rebuild's P1) -- the marker reaches
+    # the prompt via [RETRIEVED CONTEXT]. The deep-run recall render itself
+    # (assembled lines + staleness note) is covered producer-driven:
+    # test_prefetch_minimal_contract (a) and test_weftctx08_phase01.
+    assert "[RETRIEVED CONTEXT]" in joined_all      # the deep attach rendered
     assert HINT not in joined_all                   # deep/full attach: NO hint
     assert HINT not in _joined(sent[0])             # the deep REBUILD prompt: NO hint
 

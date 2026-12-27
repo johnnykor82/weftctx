@@ -132,29 +132,70 @@ def test_boundary_around_limit(cleanup, tmp_path, length, has_note):
 
 
 # --- 4. the attached (PREFETCH confirmed-apply) recall site ------------------------------
+# WEFTCTX-08: the attached block IS the packet's assembled result -- the recall
+# operation's budgeted, tool-capped lines (`recall_lines`). The unbudgeted
+# attached render is gone; the tool cap for the prefetch block is applied by the
+# SAME pipeline at build time (sections 1-3 cover that pipeline -- the prefetch
+# build runs it verbatim; the producer-driven cap check lives in
+# test_weftctx08_phase01). The render itself prepends the staleness note and
+# drops lines that are unresolved (rights) or already in the N+1 prompt.
 
-def _resolved():
-    return {
-        "ev1": {"type": "user_message", "content": "U" * 700, "event_id": "ev1"},
-        "ev2": {"type": "tool_output", "content": "T" * 700, "event_id": "ev2"},
-    }
+from weftctx_plugin.weftctx.prepare_attach import (  # noqa: E402
+    PreparedPacket, SourceMode, SourceSnapshot,
+)
+
+
+def _packet(lines):
+    snap = SourceSnapshot(profile_id="p", host_scope="gui", session_id="s",
+                          source_uid="u0", source_ordinal=1,
+                          source_mode=SourceMode.EXPLICIT_TEXT, cycle_id=0,
+                          anchor_key="a", prefix_keys=("k1",), model="m", route="r",
+                          acl_revision=0, forget_revision=0)
+    return PreparedPacket(source=snap, refs=(), heavy_done=True, created_at=0.0,
+                          recall_lines=tuple(lines))
 
 
 def test_attached_recall_default_zero_byte_identical(cleanup, tmp_path):
     eng = cleanup(_engine(tmp_path))
+    lines = (("ev1", f"[user_message id=ev1] {'U' * 700}"),
+             ("ev2", f"[tool_output id=ev2] {'T' * 700}"))
+    out = eng.sawtooth._render_attached_recall(_packet(lines), ["ev1", "ev2"], "")
+    # golden: the note + the SAME header/lines the operation assembled (default
+    # limit 0: nothing truncated -- byte-identical)
     legacy = (PREFETCH_STALENESS_NOTE + "\n" + RECALL_HEADER + "\n"
-              + "\n".join(f"[{_resolved()[eid]['type']} id={eid}] {_resolved()[eid]['content']}"
-                          for eid in ("ev1", "ev2")))
-    assert eng.sawtooth._render_attached_recall(_resolved(), ["ev1", "ev2"]) == legacy
+              + "\n".join(line for _, line in lines))
+    assert out == legacy
 
 
-def test_attached_recall_truncates_tool_only(cleanup, tmp_path):
+def test_attached_recall_lines_carry_the_build_time_tool_cap(cleanup, tmp_path):
+    """The block content is the assembled (already capped) lines verbatim: the
+    tool cap happened in the recall operation at build time, the render never
+    re-caps and never drops the cap note."""
     eng = cleanup(_engine(tmp_path, context_tool_output_max_chars=500))
-    out = eng.sawtooth._render_attached_recall(_resolved(), ["ev1", "ev2"])
-    assert "[tool_output id=ev2] " + "T" * 500 + "\n" + NOTE_TPL.format("ev2") in out
-    assert "U" * 700 in out
+    capped = "T" * 500 + "\n" + NOTE_TPL.format("ev2")
+    lines = (("ev1", f"[user_message id=ev1] {'U' * 700}"),
+             ("ev2", f"[tool_output id=ev2] {capped}"))
+    out = eng.sawtooth._render_attached_recall(_packet(lines), ["ev1", "ev2"], "")
+    assert f"[tool_output id=ev2] {capped}" in out
+    assert "U" * 700 in out                      # user stays full
     assert out.count("ответ обрезан") == 1
     assert out.startswith(PREFETCH_STALENESS_NOTE)
+
+
+def test_attached_recall_drops_lines_already_in_prompt(cleanup, tmp_path):
+    """WEFTCTX-08 REQ-08-02: the N+1 apply re-filters -- a line whose event is
+    ALREADY in the prompt (an earlier insert / retrieved block, `id=<eid>]`) or
+    whose event no longer resolves (rights) is not shown again; when nothing is
+    left the block is empty (no note-only block)."""
+    eng = cleanup(_engine(tmp_path))
+    packet = _packet((("ev1", "[user_message id=ev1] first content"),
+                      ("ev2", "[user_message id=ev2] second content")))
+    out = eng.sawtooth._render_attached_recall(
+        packet, ["ev1", "ev2"], "... [user_message id=ev1] first content ...")
+    assert "first content" not in out and "second content" in out
+    out = eng.sawtooth._render_attached_recall(packet, ["ev2"], "")   # ev1 unresolved
+    assert "first content" not in out and "second content" in out
+    assert eng.sawtooth._render_attached_recall(packet, [], "") == ""
 
 
 # --- 5. outside [WEFTCTX RECALL]: retrieved block + the existing oversized cap -----------

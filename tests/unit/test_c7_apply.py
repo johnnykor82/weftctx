@@ -209,11 +209,20 @@ def test_c7_apply_refs_enter_prompt_after_admission(cleanup, tmp_path):
                for t in traces)
     assert any(t.get("canonical_attached") is True and t.get("commit") == "already_committed"
                for t in traces)
-    # refs entered the prompt: rebuild rendered them, reuse rendered the recall
+    # refs entered the prompt: the rebuild rendered them in P1. WEFTCTX-08:
+    # this hand-built packet carries NO recall_lines and the reuse site no
+    # longer re-renders content the N+1 prompt ALREADY carries (the n+1 dedup
+    # filter drops the line -- `id=ev1]` sits in the rebuild's P1), so the
+    # marker reaches the prompt exactly ONCE via [RETRIEVED CONTEXT]. The
+    # reuse-site recall render (block == the packet's assembled lines + the
+    # staleness note) is covered producer-driven: test_prefetch_minimal_contract
+    # (a) and test_weftctx08_phase01.
     joined = [json.dumps(m, ensure_ascii=False) for prompt in sent for m in prompt]
     assert any("MEMORY-MARKER-EV1" in j for j in joined)
     assert any("[RETRIEVED CONTEXT]" in j for j in joined)     # rebuild site
-    assert any("[WEFTCTX RECALL]" in j and "MEMORY-MARKER-EV1" in j for j in joined)
+    assert sum(1 for j in joined if "MEMORY-MARKER-EV1" in j) >= 1
+    assert not any("[WEFTCTX RECALL]" in j and "MEMORY-MARKER-EV1" in j
+                   for j in joined)                            # n+1 dedup: no duplicate
     # exactly ONE durable confirmed commit under the bound generation
     rows = _gen_rows(store)
     assert [r[0] for r in rows] == [res.generation] and rows[0][1] == "full"
