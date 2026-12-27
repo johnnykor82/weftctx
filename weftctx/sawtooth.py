@@ -155,6 +155,51 @@ def message_key(message: Dict[str, Any], uid: Optional[str],
     return f"{uid or ''}:{digest}"
 
 
+# SPEC-WEFTCTX-06 REQ-06-02: uid binding by IDENTITY, never by list length/position
+# (repro 2026-12-26-weftctx05-repro-a-residual-exec T2/T3/T8: a length divergence
+# dropped ALL uids -> every key prefix changed on an unchanged model series ->
+# false host_drift; equal lengths with shifted uids bound WRONG uids). Uid-tracking
+# metadata is excluded from the identity signature: it records bindings, not content.
+_UID_TRACKING_FIELDS = frozenset({"message_uid", "_absorbed_message_uids"})
+
+
+def _identity_signature(message: Dict[str, Any]) -> Tuple[Any, str]:
+    """Durable content identity of a message: role + canonical bytes minus uid fields."""
+    core = {k: v for k, v in message.items() if k not in _UID_TRACKING_FIELDS}
+    return (message.get("role"), composition.canonical_message(core))
+
+
+def _index_conversation_uids(conversation: List[Dict[str, Any]]) -> Dict[Tuple[Any, str], str]:
+    """(role, canonical content) -> message_uid from conversation rows; signatures with
+    conflicting uids are dropped (ambiguous identity must not silently pick one)."""
+    seen: Dict[Tuple[Any, str], str] = {}
+    ambiguous = set()
+    for m in conversation:
+        if not isinstance(m, dict):
+            continue
+        u = m.get("message_uid")
+        if not (isinstance(u, str) and u):
+            continue
+        sig = _identity_signature(m)
+        prev = seen.get(sig)
+        if prev is None:
+            seen[sig] = u
+        elif prev != u:
+            ambiguous.add(sig)
+    return {sig: u for sig, u in seen.items() if sig not in ambiguous}
+
+
+def bind_message_uid(host_message: Dict[str, Any], conv_uid_index: Dict[Tuple[Any, str], str]) -> Optional[str]:
+    """UID of a host message: its own trustworthy uid first (same trust rule as
+    message_key / _bind_native_turn: non-empty str); without one, the unique
+    identity match in the conversation index; ambiguous/absent -> None (never a
+    borrowed uid — the resulting prefix mismatch is a legitimate drift rebuild)."""
+    u = host_message.get("message_uid")
+    if isinstance(u, str) and u:
+        return u
+    return conv_uid_index.get(_identity_signature(host_message))
+
+
 def _with_header(message: Dict[str, Any], header: str) -> Dict[str, Any]:
     out = dict(message)
     content = message.get("content")
@@ -320,10 +365,11 @@ class SawtoothAssembler:
         # rebuild (_rebuild -> _retrieve). Resolved once per call from the trusted typed
         # host context + C5 config; absent/unknown/untrusted -> legacy inline.
         self._current_prepare_decision = self._resolve_prepare_decision()
-        uids = ([m.get("message_uid") for m in conversation]
-                if len(conversation) == len(host_messages) else [None] * len(host_messages))
-        keys = [message_key(m, u if isinstance(u, str) else None, key_scheme)
-                for m, u in zip(host_messages, uids)]
+        # SPEC-WEFTCTX-06 REQ-06-02: bind uids by identity (host uid first, unique
+        # conversation identity match otherwise) — NOT by len(...)/position.
+        conv_uid_index = _index_conversation_uids(conversation)
+        uids = [bind_message_uid(m, conv_uid_index) for m in host_messages]
+        keys = [message_key(m, u, key_scheme) for m, u in zip(host_messages, uids)]
         system_msg = {"role": "system", "content": system_prompt} if system_prompt is not None else None
         head_hash = composition._sha(json.dumps([system_msg, request_prefix], ensure_ascii=False, sort_keys=True))
 
