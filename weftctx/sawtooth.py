@@ -670,6 +670,12 @@ class SawtoothAssembler:
                 k = _router.text_key(str(c.content or ""))
                 return len(k) >= 80 and k in prompt_key  # short texts match by accident
             pool = [c for c in pool if not _shown(c)]
+        # WEFTCTX-06 REQ-06-03: cap tool candidates BEFORE the chunk render, so the
+        # cap applies ONLY inside this [WEFTCTX RECALL] block (the two other
+        # _fill_chunks callers -- the P1 provisional estimate and [RETRIEVED CONTEXT]
+        # -- stay untouched). With the default limit 0 the pool is unchanged.
+        pool = [_dc_replace(c, content=self._truncate_tool_content(c.type, c.content, c.event_id))
+                for c in pool]
         chunks = self._fill_chunks(pool, budget)[0]
         if not chunks:
             return ""
@@ -884,7 +890,11 @@ class SawtoothAssembler:
         rights checks; the block itself is transient prompt content -- the durable
         artifact is the confirmed generation commit, the candidate refs are never
         written to canonical storage)."""
-        lines = [f"[{resolved[eid]['type']} id={eid}] {resolved[eid]['content'] or ''}"
+        # WEFTCTX-06 REQ-06-03: the same tool-cap helper -- with the default limit 0
+        # the line content is unchanged (byte-identical).
+        lines = [f"[{resolved[eid]['type']} id={eid}] "
+                 + self._truncate_tool_content(resolved[eid]["type"],
+                                               resolved[eid]["content"], eid)
                  for eid in live_refs]
         # Minimal scheme (owner decision 2026-12-26): the attached recall is
         # built from the PREVIOUS turn's query -- the note carries the one-turn
@@ -936,6 +946,23 @@ class SawtoothAssembler:
                     continue
             lost.append({"event_id": cand.event_id, "reason": "retrieved_budget"})
         return chunks, lost
+
+    def _truncate_tool_content(self, ctype: str, content: Optional[str], event_id: str) -> str:
+        """WEFTCTX-06 REQ-06-03: the ONE tool-cap helper for both actual
+        `[WEFTCTX RECALL]` render sites (`_turn_recall`, `_render_attached_recall`).
+
+        Caps ONLY tool candidates (`tool_call`/`tool_output`) at
+        `context_tool_output_max_chars` characters: first N chars, then one note
+        line carrying the candidate's event id (the same `events.id` that
+        `fetch_event` resolves). Default 0 -- or a non-tool type -- returns the
+        content unchanged (byte-identical output). user/assistant and everything
+        outside the RECALL block never reach this helper."""
+        limit = int(self._cfg("context_tool_output_max_chars") or 0)
+        content = content or ""
+        if limit <= 0 or ctype not in ("tool_call", "tool_output") or len(content) <= limit:
+            return content
+        return (content[:limit] + "\n"
+                + f"ответ обрезан; полную версию запроси по идентификатору события {event_id}")
 
     def _truncate_last(self, snap, out, tail, tail_keys, already_sent, marks):
         """Shrink only the newest host message (never the frozen prefix), and only when that

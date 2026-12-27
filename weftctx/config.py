@@ -317,6 +317,9 @@ DEFAULT_CONFIG = {
     #   partial_rrf удалены; voice до chat_voice_mode (фаза 03) = legacy inline.
     "context_prepare_mode_text": "inline",         # режим prepare для explicit_text: inline (legacy) | shadow | prefetch | off; unknown → inline + warning (не crash)
     "context_prepare_attach_deadline_ms": 200,     # hard attach deadline, мс, допустимы только int [1,200] (incl lock/SQLite/render); невалидное (0/отриц./>200/NaN/bool) → 200 + warning
+    # WEFTCTX-06 REQ-06-03: обрезка tool-кандидатов (tool_call/tool_output) ТОЛЬКО в блоке
+    # [WEFTCTX RECALL]; user/assistant и tail/seed вне RECALL не обрезаются.
+    "context_tool_output_max_chars": 0,            # 0 = не обрезать; N > 0 = первые N символов + строка с event id; невалидное (отриц./не-int/bool) → 0 + warning
     # Topic-aware rebuild (Ф4). Thresholds calibrated on real sessions, see weftctx/topic.py.
     "topic_aware_seed": True,
     "topic_window_messages": 3,
@@ -465,6 +468,7 @@ KEY_PATHS: Dict[str, str] = {
     "layout_tail_state": "layout.tail_state",
     "context_prepare_mode_text": "context_prepare.mode_text",
     "context_prepare_attach_deadline_ms": "context_prepare.attach_deadline_ms",
+    "context_tool_output_max_chars": "context_prepare.tool_output_max_chars",
     "topic_aware_seed": "topic.aware_seed",
     "topic_window_messages": "topic.window_messages",
     "topic_similarity_threshold": "topic.similarity_threshold",

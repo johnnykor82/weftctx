@@ -103,6 +103,7 @@ Mode keys for the prepare→attach memory pipeline (REQ-05-28/31, ADR-C-05). All
 |---|---|---|---|
 | `context_prepare.mode_text` | str | `inline` | enum `inline\|shadow\|prefetch\|off`; unknown → `inline` + warning (no crash) |
 | `context_prepare.attach_deadline_ms` | int | `200` | valid range `[1, 200]` only; 0 / negative / >200 / NaN / bool / non-int → fallback `200` + warning (no hidden expansion, no bool→int coercion) |
+| `context_prepare.tool_output_max_chars` | int | `0` | WEFTCTX-06 REQ-06-03: caps `tool_call`/`tool_output` candidate content in the `[WEFTCTX RECALL]` block only; `0` = no truncation; `N > 0` = first `N` chars + a note line carrying the event id (usable with `fetch_event`). user/assistant replies and tail/seed outside `[WEFTCTX RECALL]` are never truncated. Negative / non-int / bool → fallback `0` + warning |
 
 Voice (WEFTCTX-06 phase 01): the voice config keys (`mode_voice`, `voice_enabled`, `mnemosyne_skip_voice`) were removed. Voice turns resolve to legacy inline through the C1 contract defaults until the host-provided `chat_voice_mode` policy arrives (WEFTCTX-06 phase 03) — no competing voice switch remains.
 
