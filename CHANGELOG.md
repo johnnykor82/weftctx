@@ -1,5 +1,39 @@
 # Changelog
 
+## Unreleased — WEFTCTX-06
+
+Consolidation of the stage 05 prepare→attach pipeline: context assembly identity
+fix, per-chat voice-mode memory policy, and configurable RECALL tool-output
+truncation. Stage branch `stage-05/prepare-attach` only — no release, no tag.
+
+### Added
+
+- `context_tool_output_max_chars` (default `0`; YAML `context_prepare.tool_output_max_chars`):
+  caps `tool_call`/`tool_output` candidate content in the `[WEFTCTX RECALL]` block at `N`
+  characters and appends the line
+  `ответ обрезан; полную версию запроси по идентификатору события <event_id>`
+  (the event id resolves with `fetch_event`). `0` keeps the previous output byte-identical;
+  user/assistant replies and tail/seed messages outside `[WEFTCTX RECALL]` are never truncated.
+- `select_context(..., chat_voice_mode=None)` — explicit per-turn host input: `True` forces
+  `PREFETCH` regardless of `context_prepare_mode_text`; `False`/`None` keeps the ordinary
+  text-configured policy; `source_mode=VOICE` alone does not enable the fast path.
+
+### Fixed
+
+- Message identity in sawtooth assembly: `message_uid` is no longer bound by list length or
+  position (`bind_message_uid` matches by a stable message signature); unchanged messages keep
+  their keys when host lists differ (system line, merged messages, request prefix), so no false
+  `host_drift` / rebuild is produced; a positional mismatch at equal length fails safe.
+
+### Removed
+
+- Heavy speculative coordinator (`weftctx/coordinator.py`, keys `context_prepare_cap`,
+  `context_prepare_heavy_speculative`) and the C9b partial RRF rung (`_partial_rrf`,
+  `context_prepare_partial_rrf`).
+- Legacy voice switches `context_prepare_voice_enabled`, `context_prepare_mode_voice`,
+  `context_prepare_mnemosyne_skip_voice`; the fast voice mode is driven solely by the
+  host-provided `chat_voice_mode`.
+
 ## 0.9.0 — 2026-12-26
 
 First release of the prepare→attach memory-pipeline stage: a full

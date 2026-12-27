@@ -62,6 +62,23 @@
 
 Адаптеру, которому нужен базовый класс хоста, проще всего наследоваться так: `class MyEngine(WeftCore, HostBaseClass)` — ядро вызывает базовые `on_session_reset`/`get_status` хоста, если они есть.
 
+### Optional `chat_voice_mode` (WEFTCTX-06)
+
+`chat_voice_mode` — optional backward-compatible per-turn input. The host passes it to a
+plugin only when the plugin declares the parameter in its own signature (an engine or
+provider that accepts only `**kwargs` never receives it):
+
+- `select_context(..., chat_voice_mode: bool | None = None)`: `True` forces `PREFETCH`
+  regardless of `context_prepare_mode_text`; `False`/`None` keeps the ordinary text-configured
+  policy; `source_mode=VOICE` alone does not enable the fast path.
+- `prefetch(..., chat_voice_mode: bool | None = None)` / `queue_prefetch(..., chat_voice_mode: bool | None = None)`
+  on memory plugins: `True` means voice fast mode — the plugin returns its voice-mode notice
+  (no automatic recall, nothing queued); `False`/`None` keeps the normal path.
+
+The signal is a separate per-turn chat flag (`agent._turn_chat_voice_mode`, taken at the
+admission boundary before `_voice_turn_pending` is consumed); it is not inferred from message
+text or from `source_mode`.
+
 ## 6. Данные и настройки
 
 - Каталог данных (`config.yaml`, `db/plugin.db`, `trace.jsonl`): переменная `WEFTCTX_HOME`; по умолчанию — папка, содержащая пакет `weftctx/` (для Hermes это папка плагина, данные прежних версий остаются на месте).
