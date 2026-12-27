@@ -24,6 +24,12 @@ truncation. Stage branch `stage-05/prepare-attach` only — no release, no tag.
   position (`bind_message_uid` matches by a stable message signature); unchanged messages keep
   their keys when host lists differ (system line, merged messages, request prefix), so no false
   `host_drift` / rebuild is produced; a positional mismatch at equal length fails safe.
+- `message_uid` binding in the native request path no longer depends on the persistence/transport
+  form of the message (`content`/`api_content` substitution, transport fields): the identity
+  signature is a semantic kernel (role + canonical content/tool fields) shared by the request and
+  restored-conversation forms, and the conversation index also registers each row's `api_content`
+  substitution. Keys keep their uid prefix across restores, removing the false `host_drift`
+  rebuilds on the first turn after every restore.
 - Desktop text turns (`source_mode=unknown`, no `trusted_admission`) now follow
   `context_prepare.mode_text` instead of always falling back to legacy inline: the modern host
   always passes `chat_voice_mode` as a literal bool (`False` = text turn), which lets WeftCtx

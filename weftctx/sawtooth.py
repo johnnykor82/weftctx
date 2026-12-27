@@ -158,20 +158,49 @@ def message_key(message: Dict[str, Any], uid: Optional[str],
 # SPEC-WEFTCTX-06 REQ-06-02: uid binding by IDENTITY, never by list length/position
 # (repro 2026-12-26-weftctx05-repro-a-residual-exec T2/T3/T8: a length divergence
 # dropped ALL uids -> every key prefix changed on an unchanged model series ->
-# false host_drift; equal lengths with shifted uids bound WRONG uids). Uid-tracking
-# metadata is excluded from the identity signature: it records bindings, not content.
-_UID_TRACKING_FIELDS = frozenset({"message_uid", "_absorbed_message_uids"})
+# false host_drift; equal lengths with shifted uids bound WRONG uids). The signature
+# is a SEMANTIC kernel shared by BOTH live message forms (host_drift diagnosis
+# 2026-12-27-weftctx06-hostdrift-diag1 Q4.2/Q4.5): the request form (persistence
+# fields stripped, `api_content` sidecar substituted into `content`, no `message_uid`)
+# and the restored conversation row (full durable form). Hashing the full dict minus
+# uid fields never matched across the two forms -> uid lost on EVERY native turn ->
+# v2 projection off -> restore-time field reshuffles changed the digest -> false
+# host_drift. Persistence/transport fields (timestamp, display_*, message_uid,
+# _absorbed_message_uids, tool_call_uids/tool_call_uid, api_content,
+# platform_message_id, message_id, effect_disposition, merged_*, finish_reason,
+# token_count, ...) record bookkeeping/delivery, NOT semantic content, and stay out.
+_IDENTITY_SEMANTIC_FIELDS = ("tool_calls", "tool_call_id", "name")
 
 
 def _identity_signature(message: Dict[str, Any]) -> Tuple[Any, str]:
-    """Durable content identity of a message: role + canonical bytes minus uid fields."""
-    core = {k: v for k, v in message.items() if k not in _UID_TRACKING_FIELDS}
-    return (message.get("role"), composition.canonical_message(core))
+    """Durable semantic identity of a message: role + canonical core built ONLY from
+    the semantic kernel (`content` plus `tool_calls`/`tool_call_id`/`name`, each
+    included only when present and non-None). Same function and canonicalization
+    for both live forms, so a persistence/transport reshape cannot move it."""
+    core: Dict[str, Any] = {"role": message.get("role"), "content": message.get("content")}
+    for field in _IDENTITY_SEMANTIC_FIELDS:
+        value = message.get(field)
+        if value is not None:
+            core[field] = value
+    return (core["role"], composition.canonical_message(core))
+
+
+def _row_identity_signatures(row: Dict[str, Any]) -> List[Tuple[Any, str]]:
+    """Signature(s) under which a conversation row is registered: its own `content`
+    form AND, when a non-empty `api_content` sidecar differs, the substituted form
+    the request path actually presents (host substitutes api_content -> content at
+    API-build time)."""
+    sigs = [_identity_signature(row)]
+    api = row.get("api_content")
+    if isinstance(api, str) and api and api != row.get("content"):
+        sigs.append(_identity_signature(dict(row, content=api)))
+    return sigs
 
 
 def _index_conversation_uids(conversation: List[Dict[str, Any]]) -> Dict[Tuple[Any, str], str]:
-    """(role, canonical content) -> message_uid from conversation rows; signatures with
-    conflicting uids are dropped (ambiguous identity must not silently pick one)."""
+    """(role, canonical semantic core) -> message_uid from conversation rows;
+    signatures with conflicting uids are dropped (ambiguous identity must not
+    silently pick one)."""
     seen: Dict[Tuple[Any, str], str] = {}
     ambiguous = set()
     for m in conversation:
@@ -180,12 +209,12 @@ def _index_conversation_uids(conversation: List[Dict[str, Any]]) -> Dict[Tuple[A
         u = m.get("message_uid")
         if not (isinstance(u, str) and u):
             continue
-        sig = _identity_signature(m)
-        prev = seen.get(sig)
-        if prev is None:
-            seen[sig] = u
-        elif prev != u:
-            ambiguous.add(sig)
+        for sig in _row_identity_signatures(m):
+            prev = seen.get(sig)
+            if prev is None:
+                seen[sig] = u
+            elif prev != u:
+                ambiguous.add(sig)
     return {sig: u for sig, u in seen.items() if sig not in ambiguous}
 
 
