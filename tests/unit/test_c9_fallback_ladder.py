@@ -7,11 +7,9 @@ reimplemented). One explicit ladder table (AC-05-32a):
 
 1. deep rung     — prefetch + admitted ready packet: the C7 confirmed durable
                    attach renders the recall; the fallback hint is ABSENT.
-2. partial rung  — LOCKED (C-9b owns it): the config key
-                   ``context_prepare_partial_rrf`` stays default False with NO
-                   consumer; these tests only prove the rung is unreachable
-                   while the key is false (AC-05-32b).
-3. tail-only rung — prefetch + every typed tail-only outcome (packet absent /
+   (WEFTCTX-06 phase 01: the C-9b partial RRF rung and its config key were
+   REMOVED; the ladder is deep -> tail-only -> none.)
+2. tail-only rung — prefetch + every typed tail-only outcome (packet absent /
                    deadline exceeded / decision error / not ready): the ONE
                    static hint (TAIL_ONLY_FALLBACK_HINT) is visible to the agent
                    in the assembled prompt on BOTH optional-retrieval sites —
@@ -20,13 +18,11 @@ reimplemented). One explicit ladder table (AC-05-32a):
                    prompt does not carry it yet (at most ONE copy per assembled
                    prompt) — idempotent on reuse passes; no synchronous heavy
                    gather.
-4. none rung     — off: no consult, no hint, auto retrieval suppressed, manual
+3. none rung     — off: no consult, no hint, auto retrieval suppressed, manual
                    memory tools keep working.
 
 Inline and shadow never see the hint (their bytes stay exactly as before; the
-C5/C8 golden baselines are untouched). AC-05-32c (own WeftCtx gold gate) is
-deliberately NOT asserted here — it is a separate artifact/experiment owned by
-C-9b, not a unit-test row.
+C5/C8 golden baselines are untouched).
 
 Native entry points (DummyHost -> select_context -> sawtooth.select), NOT pure
 helper tests. The production-side ``_trusted_turn_context`` / ``_prepared_packet``
@@ -336,36 +332,6 @@ def test_hint_absent_inline_and_shadow(cleanup, tmp_path, mode):
     assert HINT not in _joined(sent)
 
 
-# --- rung 2: partial RRF LOCKED — default off, unreachable while false (C-9b owns it) ----
-
-def test_partial_rrf_key_default_off(cleanup, tmp_path):
-    """AC-05-32b: the partial rung stays behind a default-FALSE config key."""
-    clock = Clock()
-    host = _host(tmp_path / "c9_cfg.db", clock)
-    cleanup(host)
-    assert host.engine.config.get("context_prepare_partial_rrf") is False
-
-
-def test_partial_rrf_false_rung_unreachable(cleanup, tmp_path):
-    """With the key explicitly false (== the default) the partial rung is
-    UNREACHABLE: a prefetch fallback run is byte-identical to a run without the
-    key (no consumer exists; the ladder outcomes are unchanged), so nothing
-    behind the false key can activate. The rung itself is C-9b's scope."""
-    clock_a, clock_b = Clock(), Clock()
-    host_a = _host(tmp_path / "c9_prrf_default.db", clock_a,
-                   context_prepare_mode_text="prefetch")
-    host_b = _host(tmp_path / "c9_prrf_false.db", clock_b,
-                   context_prepare_mode_text="prefetch",
-                   context_prepare_partial_rrf=False)
-    cleanup(host_a, host_b)
-    for h in (host_a, host_b):
-        h.engine._trusted_turn_context = _tc()
-    chat_a, chat_b = [], []
-    sent_a = _turns(chat_a, host_a, clock_a, 2)
-    sent_b = _turns(chat_b, host_b, clock_b, 2)
-    # the key changes NOTHING while false: identical prompts, identical typed outcomes
-    assert [_joined(p) for p in sent_a] == [_joined(p) for p in sent_b]
-    outcomes_a = [t.get("outcome") for t in _prefetch_traces(host_a.engine)]
-    outcomes_b = [t.get("outcome") for t in _prefetch_traces(host_b.engine)]
-    assert outcomes_a and outcomes_a == outcomes_b
-    assert all(o == "packet_absent_tail_only" for o in outcomes_b)
+# WEFTCTX-06 phase 01: the rung-2 rows (partial RRF key default-off /
+# unreachable-while-false) were removed together with the C-9b partial RRF
+# rung and its config key; the ladder is deep -> tail-only -> none.

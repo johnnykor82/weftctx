@@ -1,8 +1,12 @@
 """SPEC-WEFTCTX-05 C5: mode config + rollback keys (REQ-05-28/31; AC-05-28a/b/c, AC-05-31a/b, AC-05-58a/b).
 
-Config-only scope (wiring = C6/C11): the eight ``context_prepare.*`` keys, typed
+Config-only scope (wiring = C6/C11): the ``context_prepare.*`` keys, typed
 defaults, load-time validation, docs tie-in, and the golden diff. NOTHING here
-connects a mode to prepare/attach/admission behaviour.
+connects a mode to prepare/attach/admission behaviour. WEFTCTX-06 phase 01:
+the voice keys (mode_voice/voice_enabled/mnemosyne_skip_voice), the C3 keys
+(heavy_speculative/cap) and the C9b key (partial_rrf) were REMOVED from the
+config; voice resolves to legacy inline via the C1 contract defaults until
+``chat_voice_mode`` (phase 03).
 
 Golden method (FOLLOWUP-1 item 7 — scope SUZHEN): the C5 golden proves config/default
 compatibility ONLY — keys exist with exact defaults and the C-off/no-wiring assembly
@@ -15,11 +19,9 @@ from THIS file with ``weftctx_plugin`` pinned to the baseline codebase — the s
 function is the single source of scenario code for both sides (no re-implementation, so
 the byte-comparison cannot be swapped). Method + key numbers: EVIDENCE.md.
 
-Voice semantics pinned here (gate note 1 / FOLLOWUP-1 items 1-4): ``voice_enabled`` is
-the separate activation boolean (C1 ``PolicyConfig.voice_enabled``, commit 18e40e5);
-default false -> voice is legacy inline and ``mode_voice`` is ignored; an explicitly
-enabled ``off`` is a deliberate optional-memory suppression (mode OFF, distinct from
-INLINE), not a silent default and not golden-equal to inline retrieval.
+Voice semantics (WEFTCTX-06 phase 01): the config-level voice flags are gone; the C1
+contract layer (``PolicyConfig.voice_enabled`` default False) still resolves voice to
+legacy inline — pinned here at the policy layer only.
 """
 import dataclasses
 import hashlib
@@ -38,10 +40,7 @@ from weftctx_plugin.weftctx.core import WeftCore
 FIXTURE = (pathlib.Path(__file__).resolve().parent.parent
            / "fixtures" / "c5_golden_baseline_1be1b97.json")
 
-C_KEYS = ("context_prepare_mode_text", "context_prepare_mode_voice",
-          "context_prepare_voice_enabled", "context_prepare_mnemosyne_skip_voice",
-          "context_prepare_partial_rrf", "context_prepare_heavy_speculative",
-          "context_prepare_attach_deadline_ms", "context_prepare_cap")
+C_KEYS = ("context_prepare_mode_text", "context_prepare_attach_deadline_ms")
 MODES = ("inline", "shadow", "prefetch", "off")
 
 
@@ -64,10 +63,13 @@ def _policy_from_config(cfg):
     The tests pin the field names and the effective resolve_policy() resolution.
     """
     pa = _prepare_attach()
+    # WEFTCTX-06 phase 01: the voice config keys are gone; the mapping passes the
+    # same legacy constants as production (sawtooth._prepare_policy_config):
+    # voice_enabled=False -> voice = legacy inline until chat_voice_mode (phase 03).
     return pa.PolicyConfig(
-        voice_enabled=cfg.get("context_prepare_voice_enabled"),
+        voice_enabled=False,
         mode_text=cfg.get("context_prepare_mode_text"),
-        mode_voice=cfg.get("context_prepare_mode_voice"),
+        mode_voice="off",
     )
 
 
@@ -76,22 +78,17 @@ def _policy_from_config(cfg):
 def test_c5_defaults_exact_and_safe():
     d = PluginConfig().as_dict
     assert d["context_prepare_mode_text"] == "inline"
-    assert d["context_prepare_mode_voice"] == "off"          # voice speculative/auto disabled
-    assert d["context_prepare_voice_enabled"] is False       # activation boolean, separate from mode
-    assert d["context_prepare_mnemosyne_skip_voice"] is False
-    assert d["context_prepare_partial_rrf"] is False
-    assert d["context_prepare_heavy_speculative"] is False
     assert d["context_prepare_attach_deadline_ms"] == 200
-    assert d["context_prepare_cap"] == 1
+    # WEFTCTX-06 phase 01: removed keys stay removed (no silent re-default).
+    for k in ("context_prepare_mode_voice", "context_prepare_voice_enabled",
+              "context_prepare_mnemosyne_skip_voice", "context_prepare_partial_rrf",
+              "context_prepare_heavy_speculative", "context_prepare_cap"):
+        assert k not in d, k
     # B flag exists (phase B) and stays off by default = OLD layout golden.
     assert d["layout_tail_state"] is False
-    for k in ("context_prepare_voice_enabled", "context_prepare_mnemosyne_skip_voice",
-              "context_prepare_partial_rrf", "context_prepare_heavy_speculative"):
-        assert isinstance(d[k], bool), k
-    for k in ("context_prepare_attach_deadline_ms", "context_prepare_cap"):
-        assert isinstance(d[k], int) and not isinstance(d[k], bool), k
-    for k in ("context_prepare_mode_text", "context_prepare_mode_voice"):
-        assert isinstance(d[k], str), k
+    assert isinstance(d["context_prepare_attach_deadline_ms"], int)
+    assert not isinstance(d["context_prepare_attach_deadline_ms"], bool)
+    assert isinstance(d["context_prepare_mode_text"], str)
 
 
 def test_no_hidden_activation_defaults_resolve_legacy_inline():
@@ -115,24 +112,6 @@ def test_mode_text_unknown_falls_back_to_inline_with_warning(caplog):
     assert "context_prepare_mode_text" in caplog.text
 
 
-@pytest.mark.parametrize("bad", ["bogus", "", None, True, 123, ["prefetch"], 1.5])
-def test_mode_voice_explicit_invalid_falls_back_to_inline(bad, caplog):
-    """C5 follow-up-2 (Astra preliminary review): an EXPLICIT invalid/unknown mode_voice
-    resolves to legacy INLINE (preferred resolution, consistent with C1 resolve_policy:
-    unknown mode -> inline). NOT the default off: with voice_enabled=true, off is a
-    deliberate suppression of optional memory — silently suppressing it on a bad config
-    is the wrong fail-safe direction. (Key ABSENT -> default off stays; see the defaults
-    test. Valid off stays deliberate; see test_voice_enabled_off_is_deliberate_... .)"""
-    with caplog.at_level(logging.WARNING):
-        cfg = _cfg(context_prepare_voice_enabled=True, context_prepare_mode_voice=bad)
-    assert cfg.get("context_prepare_mode_voice") == "inline"  # legacy, not a crash, not off
-    assert "context_prepare_mode_voice" in caplog.text
-    pa = _prepare_attach()
-    d = pa.resolve_policy(pa.SourceMode.VOICE, _policy_from_config(cfg))
-    assert d.mode is pa.AssemblyMode.INLINE and d.optional_allowed is False
-    assert d.reason == "mode_inline"
-
-
 def test_voice_unknown_mode_policy_layer_consistency():
     """Defense in depth (C1 layer): an unknown mode_voice that still reaches PolicyConfig
     (e.g. programmatic injection bypassing config validation) resolves voice to legacy
@@ -147,10 +126,9 @@ def test_voice_unknown_mode_policy_layer_consistency():
 @pytest.mark.parametrize("mode", MODES)
 def test_valid_modes_accepted(mode):
     assert _cfg(context_prepare_mode_text=mode).get("context_prepare_mode_text") == mode
-    assert _cfg(context_prepare_mode_voice=mode).get("context_prepare_mode_voice") == mode
 
 
-# --- int validation: deadline [1,200] hard bound, cap {0,1}, no expansion -------
+# --- int validation: deadline [1,200] hard bound, no expansion ------------------
 
 @pytest.mark.parametrize("value", [1, 50, 200])
 def test_deadline_valid_values(value):
@@ -170,88 +148,25 @@ def test_deadline_invalid_falls_back_to_200_with_warning(bad, caplog):
     assert "context_prepare_attach_deadline_ms" in caplog.text
 
 
-@pytest.mark.parametrize("value", [0, 1])
-def test_cap_valid_values(value):
-    assert _cfg(context_prepare_cap=value).get("context_prepare_cap") == value
-
-
-@pytest.mark.parametrize("bad", [2, 5, 100, -1, float("nan"), True, False,
-                                 "abc", 1.5, None])
-def test_cap_invalid_denied_to_valid_set_no_expansion(bad, caplog):
-    with caplog.at_level(logging.WARNING):
-        got = _cfg(context_prepare_cap=bad).get("context_prepare_cap")
-    assert got in (0, 1)                    # valid set only; fallback <= 1
-    assert isinstance(got, int) and not isinstance(got, bool)
-    assert "context_prepare_cap" in caplog.text
-
-
-@pytest.mark.parametrize("key", ("context_prepare_voice_enabled",
-                                 "context_prepare_mnemosyne_skip_voice",
-                                 "context_prepare_partial_rrf",
-                                 "context_prepare_heavy_speculative"))
-@pytest.mark.parametrize("truthy,falsy", [(True, False), ("true", "false"),
-                                          ("yes", "no"), ("on", "off")])
-def test_bool_keys_parse_per_convention(key, truthy, falsy):
-    assert _cfg(**{key: truthy}).get(key) is True
-    assert _cfg(**{key: falsy}).get(key) is False
-
-
-def test_bool_key_garbage_warns_and_keeps_false(caplog):
-    with caplog.at_level(logging.WARNING):
-        got = _cfg(context_prepare_voice_enabled="garbage") \
-            .get("context_prepare_voice_enabled")
-    assert got is False
-    assert "context_prepare_voice_enabled" in caplog.text
-
-
-# --- voice gate: voice_enabled opt-in separate from mode_voice (FOLLOWUP-1 1-3) --
+# --- C1 policy layer: field names + voice fail-safe (config flags removed, phase 01) --
 
 def test_policy_config_field_names_pinned_to_c1():
-    """FOLLOWUP-1 item 1: the config key context_prepare.voice_enabled maps to the
-    C1 PolicyConfig field `voice_enabled` (commit 18e40e5) — field names pinned."""
+    """FOLLOWUP-1 item 1: the C1 PolicyConfig field names stay pinned (commit 18e40e5);
+    WEFTCTX-06 phase 01 removed the config-level voice keys, the contract fields remain."""
     fields = {f.name for f in dataclasses.fields(_prepare_attach().PolicyConfig)}
     assert fields == {"voice_enabled", "mode_text", "mode_voice"}
 
 
 @pytest.mark.parametrize("mode_voice", MODES)
 def test_voice_disabled_ignores_mode_voice(mode_voice):
-    """voice_enabled=false (default) -> voice is legacy inline for ANY mode_voice:
-    mode_voice is ignored until the opt-in (FOLLOWUP-1 items 1-2)."""
+    """Policy layer (config flags removed, WEFTCTX-06 phase 01): voice_enabled=false
+    (the production default now hardcoded in sawtooth) -> voice is legacy inline for
+    ANY mode_voice."""
     pa = _prepare_attach()
-    cfg = _cfg(context_prepare_voice_enabled=False, context_prepare_mode_voice=mode_voice)
-    d = pa.resolve_policy(pa.SourceMode.VOICE, _policy_from_config(cfg))
+    pc = pa.PolicyConfig(voice_enabled=False, mode_text="inline", mode_voice=mode_voice)
+    d = pa.resolve_policy(pa.SourceMode.VOICE, pc)
     assert d.mode is pa.AssemblyMode.INLINE and d.optional_allowed is False
     assert d.reason == "voice_disabled_legacy_inline"
-
-
-def test_voice_enabled_inline_is_legacy():
-    pa = _prepare_attach()
-    cfg = _cfg(context_prepare_voice_enabled=True, context_prepare_mode_voice="inline")
-    d = pa.resolve_policy(pa.SourceMode.VOICE, _policy_from_config(cfg))
-    assert d.mode is pa.AssemblyMode.INLINE and d.optional_allowed is False
-
-
-def test_voice_enabled_off_is_deliberate_suppression_not_inline():
-    """voice_enabled=true + mode_voice=off -> mode OFF (NOT INLINE): a deliberate
-    optional-memory suppression, distinct from inline retrieval. Config-level fact
-    only; what OFF suppresses/preserves at runtime (optional auto/background vs
-    mandatory history/safety, manual search, writes/archival, unrelated providers)
-    is the C6/C11 wiring — not golden-equal to inline (FOLLOWUP-1 item 3)."""
-    pa = _prepare_attach()
-    cfg = _cfg(context_prepare_voice_enabled=True, context_prepare_mode_voice="off")
-    d = pa.resolve_policy(pa.SourceMode.VOICE, _policy_from_config(cfg))
-    assert d.mode is pa.AssemblyMode.OFF and d.optional_allowed is False
-    assert d.reason == "mode_off"
-
-
-@pytest.mark.parametrize("mode", ("prefetch", "shadow"))
-def test_voice_enabled_optional_modes_config_accepted(mode):
-    """voice_enabled=true + prefetch/shadow -> config accepted, optional allowed.
-    The WIRED behaviour of these modes is C6/C11 acceptance, not this task."""
-    pa = _prepare_attach()
-    cfg = _cfg(context_prepare_voice_enabled=True, context_prepare_mode_voice=mode)
-    d = pa.resolve_policy(pa.SourceMode.VOICE, _policy_from_config(cfg))
-    assert d.mode is pa.AssemblyMode(mode) and d.optional_allowed is True
 
 
 def test_text_modes_resolve_and_unknown_source_is_legacy():
@@ -269,37 +184,11 @@ def test_text_modes_resolve_and_unknown_source_is_legacy():
     assert d.mode is pa.AssemblyMode.INLINE and d.reason == "source_unknown_legacy_inline"
 
 
-# --- independence: Mnemosyne skip and B flag vs the C modes ----------------------
-
-def test_mnemosyne_skip_independent_of_voice_opt_in():
-    """FOLLOWUP-1 item 4: mnemosyne_skip_voice is a separate toggler — enabling it
-    does NOT enable the WeftCtx voice policy, and voice_enabled does not change it."""
-    pa = _prepare_attach()
-    cfg = _cfg(context_prepare_voice_enabled=False,
-               context_prepare_mnemosyne_skip_voice=True)
-    d = pa.resolve_policy(pa.SourceMode.VOICE, _policy_from_config(cfg))
-    assert d.mode is pa.AssemblyMode.INLINE and d.reason == "voice_disabled_legacy_inline"
-    assert cfg.get("context_prepare_mnemosyne_skip_voice") is True   # unchanged by modes
-
+# --- independence: B flag vs the C modes -----------------------------------------
 
 @pytest.mark.parametrize("over", [
-    {"context_prepare_mode_text": "prefetch", "context_prepare_voice_enabled": True,
-     "context_prepare_mode_voice": "prefetch"},
-    {"context_prepare_mode_text": "off", "context_prepare_mode_voice": "off"},
-])
-def test_mnemosyne_skip_independent_of_weftctx_modes(over):
-    cfg = _cfg(context_prepare_mnemosyne_skip_voice=True, **over)
-    assert cfg.get("context_prepare_mnemosyne_skip_voice") is True
-    cfg2 = _cfg(**over)
-    assert cfg2.get("context_prepare_mnemosyne_skip_voice") is False
-
-
-@pytest.mark.parametrize("over", [
-    {"context_prepare_mode_text": "prefetch", "context_prepare_voice_enabled": True,
-     "context_prepare_mode_voice": "prefetch", "context_prepare_cap": 0,
-     "context_prepare_attach_deadline_ms": 50},
-    {"context_prepare_mode_text": "off", "context_prepare_mode_voice": "off",
-     "context_prepare_partial_rrf": True, "context_prepare_heavy_speculative": True},
+    {"context_prepare_mode_text": "prefetch", "context_prepare_attach_deadline_ms": 50},
+    {"context_prepare_mode_text": "off"},
 ])
 def test_c_modes_do_not_touch_b_flag(over):
     """B-флаг независим: ни один C mode/toggler не меняет layout.tail_state."""
@@ -310,10 +199,6 @@ def test_c_modes_do_not_touch_b_flag(over):
 def test_b_flag_does_not_touch_c_modes():
     cfg = _cfg(layout_tail_state=True)
     assert cfg.get("context_prepare_mode_text") == "inline"
-    assert cfg.get("context_prepare_mode_voice") == "off"
-    assert cfg.get("context_prepare_voice_enabled") is False
-    assert cfg.get("context_prepare_mnemosyne_skip_voice") is False
-    assert cfg.get("context_prepare_cap") == 1
     assert cfg.get("context_prepare_attach_deadline_ms") == 200
 
 
@@ -321,13 +206,10 @@ def test_c_off_rollback_does_not_undo_b():
     """ADR-C-05: C-off/inline rollback returns the C side to legacy WITHOUT touching
     the B flag (old layout only when B is explicitly off) — independent tumblers."""
     cfg = _cfg(layout_tail_state=True,
-               context_prepare_mode_text="inline",
-               context_prepare_voice_enabled=False,
-               context_prepare_mode_voice="off")
+               context_prepare_mode_text="inline")
     assert cfg.get("layout_tail_state") is True    # B stays ON: C-off != undo B
     cfg2 = _cfg(layout_tail_state=True,
-                context_prepare_mode_text="off",
-                context_prepare_mode_voice="off")
+                context_prepare_mode_text="off")
     assert cfg2.get("layout_tail_state") is True
 
 
@@ -544,13 +426,11 @@ def test_golden_c_off_default_config_matches_baseline(baseline, run_key, tmp_pat
 
 
 def test_golden_explicit_c_off_matches_baseline(baseline, tmp_path):
-    """ADR-C-05 rollback: an EXPLICIT legacy config (mode_text=inline, voice opt-in off,
-    mode_voice=off) is byte-identical to the baseline too — rollback returns the C side
+    """ADR-C-05 rollback: an EXPLICIT legacy config (mode_text=inline) is
+    byte-identical to the baseline too — rollback returns the C side
     to the same-version baseline WITHOUT undoing B (tail_state stays off in this run;
     the B-on case is covered by tail_on above and the independence unit tests)."""
     result = run_golden_scenario(
         tmp_path / "explicit", tail_state=False,
-        extra_values={"context_prepare_mode_text": "inline",
-                      "context_prepare_mode_voice": "off",
-                      "context_prepare_voice_enabled": False})
+        extra_values={"context_prepare_mode_text": "inline"})
     _assert_capture_same(baseline["runs"]["tail_off"], result, "golden explicit C-off")

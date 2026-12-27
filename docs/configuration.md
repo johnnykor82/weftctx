@@ -102,17 +102,11 @@ Mode keys for the prepare→attach memory pipeline (REQ-05-28/31, ADR-C-05). All
 | YAML key | Type | Default | Validation |
 |---|---|---|---|
 | `context_prepare.mode_text` | str | `inline` | enum `inline\|shadow\|prefetch\|off`; unknown → `inline` + warning (no crash) |
-| `context_prepare.mode_voice` | str | `off` | enum `inline\|shadow\|prefetch\|off`; explicit unknown/invalid → `inline` + warning (legacy fail-safe — a bad config must not silently suppress optional memory); key absent → `off`; **ignored until `voice_enabled=true`** |
-| `context_prepare.voice_enabled` | bool | `false` | explicit voice-policy opt-in, separate from the algorithm mode; maps to `PolicyConfig.voice_enabled` (C1 contract) |
-| `context_prepare.mnemosyne_skip_voice` | bool | `false` | independent Mnemosyne auto-skip toggler; independent of `voice_enabled` and of the WeftCtx modes |
-| `context_prepare.partial_rrf` | bool | `false` | partial RRF fallback stays off until its own WeftCtx gold gate |
-| `context_prepare.heavy_speculative` | bool | `false` | heavy speculative work stays disabled until the live gate (G3) |
 | `context_prepare.attach_deadline_ms` | int | `200` | valid range `[1, 200]` only; 0 / negative / >200 / NaN / bool / non-int → fallback `200` + warning (no hidden expansion, no bool→int coercion) |
-| `context_prepare.cap` | int | `1` | valid set `{0, 1}` only; >1 or invalid → fallback default + warning — `cap: 5` never yields cap-5 behaviour |
 
-Voice semantics (gate note 1): with `voice_enabled=false` (default) voice behaves as legacy inline and `mode_voice` is ignored. With `voice_enabled=true` and `mode_voice=off`, only the optional WeftCtx auto/background retrieval is disabled — mandatory history/safety, manual search, writes/archival and unrelated providers stay intact; this is a deliberate optional-memory suppression, not a silent default and not golden-equal to inline retrieval. Rollback is `mode_voice=inline` or `voice_enabled=false`.
+Voice (WEFTCTX-06 phase 01): the voice config keys (`mode_voice`, `voice_enabled`, `mnemosyne_skip_voice`) were removed. Voice turns resolve to legacy inline through the C1 contract defaults until the host-provided `chat_voice_mode` policy arrives (WEFTCTX-06 phase 03) — no competing voice switch remains.
 
-Independence and rollback: `layout.tail_state` (phase B) is independent of all C modes — a C-off/inline rollback does **not** undo B, and toggling C modes does not change the B flag. The rollback tumblers (Mnemosyne skip / WeftCtx voice / WeftCtx text / B) are independent. The static memory-access hint prefix changes once, at activation — not per turn.
+Independence and rollback: `layout.tail_state` (phase B) is independent of all C modes — a C-off/inline rollback does **not** undo B, and toggling C modes does not change the B flag. The static memory-access hint prefix changes once, at activation — not per turn.
 
 Migration/read: configs written before C5 carry no `context_prepare.*` keys and resolve to the defaults above (= legacy inline behaviour); old configs, unknown values and old hosts all fall back to the safe legacy path. Values are read from the usual `PLUGIN_DIR/config.yaml` → `~/.weftctx/config.yaml` chain with the standard `WEFTCTX_<KEY>` / `HERMES_CTX_<KEY>` environment overrides; enum/int/bool validation happens at load time (invalid → warning + default, never a crash).
 

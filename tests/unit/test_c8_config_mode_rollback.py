@@ -13,21 +13,19 @@ add the missing end-to-end rows, they do NOT re-assert the foundation units:
    prefix exactly ONCE (the enabling turn); every later turn carries the SAME
    static hint block once (no per-turn churn).
 3. AC-05-31b — disable future-effect: off after prefetch with a live pending
-   packet + pending heavy job: the job is cooperatively cancelled
-   (coordinator.request_cancel), the pending packet never attaches (no consult
-   under off, generation CAS never advances), the already-committed durable
-   override/history stay intact, manual retrieval/forget safety preserved.
-4. AC-05-28a/58a — golden combo: explicit mode_text=inline (+ voice keys at
-   legacy defaults) with the B layout ON is byte-identical to the G2 baseline
-   1be1b97 tail_on run (fixture NOT rebuilt).
+   packet: the pending packet never attaches (no consult under off, generation
+   CAS never advances), the already-committed durable override/history stay
+   intact, manual retrieval/forget safety preserved. (WEFTCTX-06 phase 01: the
+   C3 heavy-job cancellation row was removed together with the coordinator.)
+4. AC-05-28a/58a — golden combo: explicit mode_text=inline with the B layout
+   ON is byte-identical to the G2 baseline 1be1b97 tail_on run (fixture NOT
+   rebuilt).
 5. REQ-05-58c/AC-05-31a — prefetch attach applies VALID refs only: a missing
    ref drops out (PARTIAL), only the resolved ref is materialized/committed/
    rendered; candidate refs create no canonical row of their own.
 
 Native entry points (DummyHost -> select_context -> sawtooth.select), NOT pure
-helper tests. Offline synthetic only: heavy inference stays disabled, the
-coordinator here uses the same injected MOCK authorities as test_c3 (an
-offline proxy for the C10 wiring, no live claim).
+helper tests. Offline synthetic only: heavy inference stays disabled.
 """
 import json
 import sqlite3
@@ -35,15 +33,8 @@ import sqlite3
 import pytest
 
 # Foundation harnesses (accepted suites): reuse their helpers, never reimplement.
-from test_c3_coordinator import (
-    MockCompletionVerifier,
-    MockDispatchAuthority,
-    MockReadinessAuthority,
-    _scope,
-)
 from test_c5_config import FIXTURE, _assert_capture_same, run_golden_scenario
 from test_c7_apply import (
-    PROF,
     _admit_committed,
     _big_user,
     _bind_next,
@@ -58,7 +49,6 @@ from test_c7_apply import (
 )
 from weftctx_plugin.weftctx.prepare_attach import AttachStatus, prepare
 
-from weftctx.coordinator import HeavyCoordinator
 from weftctx.sawtooth import SAWTOOTH_HINT, LayoutFormat
 
 SID = "saw"
@@ -223,12 +213,11 @@ def test_c8_static_hint_enabled_changes_prefix_once(cleanup, tmp_path):
     assert hints[0] == hints[1]
 
 
-# --- 3. AC-05-31b: disable future-effect with pending job + pending packet -------------
+# --- 3. AC-05-31b: disable future-effect with pending packet ----------------------------
 
 def test_c8_disable_after_prefetch_pending_discarded_overrides_kept(cleanup, tmp_path):
     """Off AFTER a prefetch attach (rollback future-effect / cache only):
-    the pending heavy job is cooperatively cancelled (request_cancel), the
-    pending packet is discarded (never consulted, generation CAS never
+    the pending packet is discarded (never consulted, generation CAS never
     advances), the already-committed durable override + history are INTACT
     (not cleaned for 'traces'), sent prompts are not retroactively changed,
     and manual retrieval (forget-safety-adjacent memory path) keeps working."""
@@ -245,17 +234,6 @@ def test_c8_disable_after_prefetch_pending_discarded_overrides_kept(cleanup, tmp
     host.engine._trusted_turn_context = live
     host.engine._prepared_packet = packet               # pending packet on the engine
 
-    # a pending heavy job through the REAL coordinator (mock authorities =
-    # offline proxy, exactly like the C3 suite; no live/heavy claim).
-    # registered_scope requires the canonical root to EXIST beforehand.
-    (tmp_path / "coord").mkdir()
-    coord = HeavyCoordinator(_scope(tmp_path / "coord"),
-                             readiness=MockReadinessAuthority(),
-                             verifier=MockCompletionVerifier(),
-                             dispatch=MockDispatchAuthority())
-    job = coord.admit("text", profile_id=PROF)
-    assert job.allowed
-
     chat = []
     sent_on = _turn(chat, host, clock, 0, words=800)    # rebuild consult -> confirmed commit
     traces_on = _prefetch_traces(host.engine)
@@ -269,10 +247,6 @@ def test_c8_disable_after_prefetch_pending_discarded_overrides_kept(cleanup, tmp
 
     # ---- DISABLE: future-effect only (cache-only rollback) ----
     host.engine.config._config["context_prepare_mode_text"] = "off"
-    # pending job cancelled cooperatively (flag; no preemption, no global kill)
-    assert coord.request_cancel(job.job_id) is True
-    assert coord.request_cancel(job.job_id) is False    # idempotent
-    assert coord.cancel_requested(job.job_id) is True
     # a NEW packet prepared meanwhile is pending but must never attach
     src2 = _tc(uid="u_next", ordinal=live.admission_ordinal + 1,
                pred=live.durable_uid, prefix_keys=live.prefix_keys + ("k2",))
@@ -308,17 +282,15 @@ def test_c8_disable_after_prefetch_pending_discarded_overrides_kept(cleanup, tmp
 # --- 4. AC-05-28a/58a: golden inline byte-for-byte, B-on combo -------------------------
 
 def test_c8_golden_explicit_inline_b_on_matches_baseline(tmp_path):
-    """Explicit legacy config (mode_text=inline, voice keys at legacy defaults)
-    with the B layout ON is byte-identical to the G2 baseline 1be1b97 tail_on
-    run — the accepted C5 golden method, extended to the inline+B-on combo.
+    """Explicit legacy config (mode_text=inline) with the B layout ON is
+    byte-identical to the G2 baseline 1be1b97 tail_on run — the accepted C5
+    golden method, extended to the inline+B-on combo.
     The fixture is NOT rebuilt; an honest diff means the gate does not hold."""
     data = json.loads(FIXTURE.read_text(encoding="utf-8"))
     assert data["baseline_commit"].startswith("1be1b97"), data["baseline_commit"]
     result = run_golden_scenario(
         tmp_path / "inline_b_on", tail_state=True,
-        extra_values={"context_prepare_mode_text": "inline",
-                      "context_prepare_mode_voice": "off",
-                      "context_prepare_voice_enabled": False})
+        extra_values={"context_prepare_mode_text": "inline"})
     _assert_capture_same(data["runs"]["tail_on"], result, "golden explicit inline B-on")
 
 

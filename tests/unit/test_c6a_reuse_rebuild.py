@@ -188,11 +188,12 @@ def test_unknown_source_mode_legacy_inline(cleanup, tmp_path):
     assert _prefetch_traces(host.engine) == []  # no optional consult at all
 
 
-def test_voice_opt_in_false_legacy_inline(cleanup, tmp_path):
-    """Voice with the opt-in boolean false -> legacy inline regardless of mode_voice."""
+def test_voice_legacy_inline(cleanup, tmp_path):
+    """Voice -> legacy inline (WEFTCTX-06 phase 01: the voice config flags are
+    removed; the C1 contract default voice_enabled=False keeps voice on the
+    synchronous path until chat_voice_mode, phase 03)."""
     clock = Clock()
-    host = _host(tmp_path / "d.db", clock,
-                 context_prepare_mode_voice="prefetch")  # voice_enabled default False
+    host = _host(tmp_path / "d.db", clock, context_prepare_mode_text="prefetch")
     cleanup(host)
     host.engine._trusted_turn_context = _tc(source_mode=SourceMode.VOICE)
     spy = _spy_gather(host.engine)

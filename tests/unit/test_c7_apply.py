@@ -278,29 +278,11 @@ def test_c7_apply_n_plus_2_rejected_never_late(cleanup, tmp_path):
     assert _gen_rows(store) == []
 
 
-# --- AC-05-24a: mode-switch packet rejected through the real consult ---------------------
-
-def test_c7_mode_switch_packet_rejected_via_consult(cleanup, tmp_path):
-    """A packet prepared in TEXT whose live admission arrived as VOICE is
-    rejected in the REAL integration (trace ``source_mode_changed``) -- the
-    one-shot packet of the previous mode never applies."""
-    clock = Clock()
-    host = _host(tmp_path / "modeswitch.db", clock, context_prepare_mode_text="prefetch",
-                 context_prepare_voice_enabled=True, context_prepare_mode_voice="prefetch")
-    cleanup(host)
-    store = host.engine.store
-    _seed_event(store, host.engine.session_id, "ev1", "MEMORY-MARKER-EV1")
-    src = _tc(uid="u0", ordinal=1)                      # TEXT prepare
-    packet = prepare(src, [{"event_id": "ev1", "message_key": "mk1"}], "hint", limit=5)
-    live = _tc(uid="u_next", ordinal=2, pred="u0", source_mode=SourceMode.VOICE,
-               prefix_keys=("k1", "k2"))                # VOICE admission
-    host.engine._trusted_turn_context = live
-    host.engine._prepared_packet = packet
-    _run(host, clock, 2)
-    traces = _prefetch_traces(host.engine)
-    assert traces and all(t.get("outcome") == "source_mode_changed"
-                          and t.get("canonical_attached") is False for t in traces)
-    assert _gen_rows(store) == []
+# WEFTCTX-06 phase 01: the integration row "mode-switch packet rejected via
+# consult" (AC-05-24a, TEXT packet -> VOICE admission) was removed together
+# with the voice config flags: voice now always resolves to legacy inline, so
+# no VOICE consult is reachable through the engine. The underlying guard stays
+# covered at the C1 contract layer (test_c1_contract.py: source_mode_changed).
 
 
 # --- AC-05-33c: ACL/forget fail closed on prepare AND attach -----------------------------
@@ -384,32 +366,10 @@ def test_c7_no_retroactive_rewrite_after_commit(cleanup, tmp_path):
     assert _gen_rows(store) == before
 
 
-# --- AC-05-33f: voice overflow/rebuild -> safe fallback (no synchronous heavy) ------------
-
-def test_c7_voice_overflow_safe_fallback(cleanup, tmp_path):
-    """A VOICE admission whose message overflows forces the rebuild in the voice
-    prefetch mode: NO synchronous heavy retrieve runs, the fallback is the
-    mandatory tail-only content, and nothing attaches (packet absent)."""
-    clock = Clock()
-    host = _host(tmp_path / "voice.db", clock, context_prepare_mode_text="prefetch",
-                 context_prepare_voice_enabled=True, context_prepare_mode_voice="prefetch")
-    cleanup(host)
-    store = host.engine.store
-    _seed_event(store, host.engine.session_id, "ev1", "MEMORY-MARKER-EV1")
-    spy = _spy_gather(host.engine)
-    live = _tc(uid="u1", ordinal=1, source_mode=SourceMode.VOICE)
-    host.engine._trusted_turn_context = live
-    # one VOICE message far beyond the hard cap -> the overflow rebuild shape
-    sent = host.call([_big_user(0, words=2500)])
-    assert spy == []                                    # no synchronous heavy retrieve
-    traces = _prefetch_traces(host.engine)
-    assert traces and all(t.get("outcome") == "packet_absent_tail_only"
-                          and t.get("canonical_attached") is False for t in traces)
-    joined = json.dumps(sent, ensure_ascii=False)
-    assert "[WEFTCTX MEMORY]" in joined                 # mandatory memory block intact
-    assert "[RETRIEVED CONTEXT]" not in joined         # tail-only fallback
-    assert "[WEFTCTX RECALL]" not in joined
-    assert _gen_rows(store) == []
+# WEFTCTX-06 phase 01: the integration row "voice overflow safe fallback"
+# (AC-05-33f) was removed together with the voice config flags: voice prefetch
+# is no longer reachable, a VOICE overflow now takes the ordinary legacy inline
+# rebuild path (covered by the legacy inline suites).
 
 
 def test_c7_policy_off_suppresses_apply(cleanup, tmp_path):

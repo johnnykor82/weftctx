@@ -246,10 +246,13 @@ def test_c10_trusted_admission_sets_typed_context_and_admits(cleanup, tmp_path):
 
 def test_c10_voice_text_voice_per_turn_classification(cleanup, tmp_path):
     """AC-05-50c: voice->text->voice in ONE chat -- the classification is
-    per-turn from the admission metadata, never a global cross-turn flag."""
+    per-turn from the admission metadata, never a global cross-turn flag.
+    WEFTCTX-06 phase 01: the voice config flags are removed, so a VOICE turn
+    resolves to legacy inline -- the producer stays out (context cleared, no
+    admission row), while each explicit_text turn is captured per-turn again
+    after the voice turn (no sticky cross-turn flag)."""
     clock = Clock()
-    host = _host(tmp_path / "v2v.db", clock,
-                 context_prepare_voice_enabled=True, context_prepare_mode_voice="prefetch")
+    host = _host(tmp_path / "v2v.db", clock)
     cleanup(host)
     eng = host.engine
     hist = []
@@ -258,11 +261,17 @@ def test_c10_voice_text_voice_per_turn_classification(cleanup, tmp_path):
         u = _user(i, words=800 if i == 0 else 20, uid=f"u{i+1}")
         hist.append(u)
         _select(host, list(hist), u, admission=_admission(mode, tid))
-        assert eng._trusted_turn_context.source_mode.value == mode, f"turn {i}"
+        if mode == "explicit_text":
+            assert eng._trusted_turn_context is not None, f"turn {i}"
+            assert eng._trusted_turn_context.source_mode.value == mode, f"turn {i}"
+        else:
+            # voice -> legacy inline: the producer cleared the context
+            assert eng._trusted_turn_context is None, f"turn {i}"
         _complete(host, list(hist), status="completed", saved=True)
         hist.append({"role": "assistant", "content": f"answer {i}"})
+    # only the explicit_text turns reach the durable admission CAS
     modes = [r[2] for r in _admission_rows(eng.store)]
-    assert modes == ["explicit_text", "voice", "explicit_text"]
+    assert modes == ["explicit_text", "explicit_text"]
 
 
 def test_c10_explicit_unknown_after_trusted_clears_context(cleanup, tmp_path):

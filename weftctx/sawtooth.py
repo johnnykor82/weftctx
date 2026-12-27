@@ -83,14 +83,6 @@ PREFETCH_STALENESS_NOTE = ("[WEFTCTX] Контекст собран по пре�
                            "текущего запроса данных недостаточно — обязательно "
                            "используй поиск по памяти.")
 
-# SPEC-WEFTCTX-05 C-9b (REQ-05-32, AC-05-32a): the bounded partial RRF rung
-# behind ``context_prepare_partial_rrf`` (default False -- unreachable while
-# false). When the deep prepared packet did NOT assemble, ONE cheap synchronous
-# Index.search_hybrid (semantic+FTS5 fused 1/(60+rank), NO reranker) fetches a
-# small top-K pool for the CURRENT session+segment only; K=8 keeps the miss
-# path bounded and cheap -- the existing recall budget render trims it further.
-PARTIAL_RRF_TOP_K = 8
-
 
 # SPEC-WEFTCTX-05 A-1: identity-key projection allowlist — proven transport-only
 # delivery-bookkeeping fields excluded from the identity hash so a message's key is
@@ -179,9 +171,8 @@ def validate_cycle_prefix(anchor_key: str, sent_keys: List[str], keys: List[str]
 
     Does the already-sent key prefix (`sent_keys`) continue from `anchor_key` inside the
     current key sequence (`keys`)? Returns (valid, start_index, first_diff_offset). Reusable
-    by the C prepare->try_attach contract — B does NOT fork this logic and starts NO queue/
-    coordinator (C owns those). ACL/forget revision + generation/turn checks are C's:
-    `revision` is an accepted input here, NOT enforced. Whole-tail hash is deliberately NOT
+    by the C prepare->try_attach contract — B does NOT fork this logic. ACL/forget revision +
+    generation/turn checks are C's: `revision` is an accepted input here, NOT enforced. Whole-tail hash is deliberately NOT
     used (it would invalidate every later-turn packet). Appending a new turn keeps the prefix
     valid; mutation / branch / forget / compact that changes the prefix invalidates it
     (fail closed). Previously-sent records are never rewritten.
@@ -642,12 +633,13 @@ class SawtoothAssembler:
     # --- C6a: shared prepare-policy routing (both optional-retrieval sites) --------------
 
     def _prepare_policy_config(self) -> PolicyConfig:
-        """C5 config slice for the shared C1 policy resolution (gate note 1: the voice
-        opt-in boolean is separate from the algorithm mode)."""
+        """C5 config slice for the shared C1 policy resolution. WEFTCTX-06 phase 01:
+        the voice config flags were removed; voice stays at the C1 contract defaults
+        (voice_enabled=False -> legacy inline) until `chat_voice_mode` (phase 03)."""
         return PolicyConfig(
-            voice_enabled=bool(self._cfg("context_prepare_voice_enabled")),
+            voice_enabled=False,
             mode_text=str(self._cfg("context_prepare_mode_text") or "inline"),
-            mode_voice=str(self._cfg("context_prepare_mode_voice") or "off"),
+            mode_voice="off",
         )
 
     def _resolve_prepare_decision(self):
@@ -695,8 +687,7 @@ class SawtoothAssembler:
             # block. C-9a (REQ-05-32): every typed tail-only outcome instead
             # surfaces the static visible hint, so the agent KNOWS retrieval was
             # degraded and can fall back to the manual memory tools.
-            applied = self._prefetch_consult(query, live_tail,
-                                             recall_budget=self._turn_recall_budget(marks))
+            applied = self._prefetch_consult(query, live_tail)
             if applied:
                 return applied[0]
             prompt_text = "".join(m["content"] for m in prompt
@@ -715,7 +706,7 @@ class SawtoothAssembler:
         other outcome stays the empty tail-only list. Returns
         ``(candidates, packet_applied)`` -- ``packet_applied`` is True ONLY for a
         CONFIRMED packet apply (the caller surfaces the n+1 staleness note next
-        to the refs; the partial-RRF rung does NOT set it)."""
+        to the refs)."""
         decision = getattr(self, "_current_prepare_decision", None)
         mode = decision.mode if decision is not None else AssemblyMode.INLINE
         if mode in (AssemblyMode.INLINE, AssemblyMode.SHADOW):
@@ -727,8 +718,7 @@ class SawtoothAssembler:
             return list(applied[1]), applied[0] is not None
         return [], False
 
-    def _prefetch_consult(self, query: str, live_tail: List[Dict[str, Any]],
-                          recall_budget: Optional[int] = None):
+    def _prefetch_consult(self, query: str, live_tail: List[Dict[str, Any]]):
         """C6a PREFETCH: a bounded typed consult of the shared C1 prepared-packet
         decision (try_attach: successor claim + LIVE policy + operation deadline +
         ACL/forget revisions) for the CURRENT admitted turn -- never a synchronous
@@ -751,9 +741,7 @@ class SawtoothAssembler:
         if not isinstance(tc, TurnContext) or not isinstance(packet, PreparedPacket):
             self._trace_event("c6a_prefetch_decision",
                               {**base, "status": "none", "outcome": "packet_absent_tail_only"})
-            # C-9b: the deep packet did NOT assemble -- the partial RRF rung
-            # (behind the default-false key) may fire here; None keeps tail-only.
-            return self._partial_rrf(query, live_tail, recall_budget)
+            return None
         # C6a fix (REQ-05-34 8d): ONE configured deadline bounds the WHOLE operation --
         # the coerce-validated budget (coerce_deadline_ms inside AttachDeadline) IS the
         # try_attach budget (never the hardcoded cap), and an expired deadline gates the
@@ -795,74 +783,7 @@ class SawtoothAssembler:
         self._trace_event("c6a_prefetch_decision",
                           {**base, "status": result.status.value, "outcome": result.reason,
                            "candidate_refs": len(result.attached_refs)})
-        # C-9b: the partial RRF rung fires ONLY when the deep packet did not
-        # assemble (packet absent above / prepare not ready here) -- never on
-        # deadline, decision error, ACL/forget fail-closed, stale/conflict or
-        # unresolved refs (those stay the ordinary tail-only fallback).
-        if (result.status is AttachStatus.TAIL_ONLY
-                and result.reason == "prepare_not_ready_tail_only"):
-            return self._partial_rrf(query, live_tail, recall_budget)
         return None
-
-    def _partial_rrf(self, query: str, live_tail: List[Dict[str, Any]],
-                     recall_budget: Optional[int] = None):
-        """C-9b (REQ-05-32, AC-05-32a): the partial RRF rung behind the
-        ``context_prepare_partial_rrf`` key (default False -- while false the
-        rung is UNREACHABLE and every outcome stays byte-identical).
-
-        Reached ONLY when the deep prepared packet did NOT assemble (typed
-        ``packet_absent_tail_only`` / ``prepare_not_ready_tail_only``). ONE
-        bounded synchronous :meth:`Index.search_hybrid` (semantic+FTS5 fused
-        1/(60+rank), NO reranker, NO heavy gather) scoped to the CURRENT
-        session+segment only (no cross-segment widening), excluding the live
-        turn's stored ids and de-duplicating events already in the tail; the
-        bounded top-K pool renders the EPHEMERAL recall block (reuse site,
-        ``recall_budget``) / rebuild candidates with the EXISTING recall
-        budget. NO durable commit/materialize -- the partial is NEVER canonical
-        state (``canonical_attached: False``). A failing or empty search keeps
-        the ordinary tail-only fallback (the caller surfaces the hint); the
-        request never fails."""
-        if not self._cfg("context_prepare_partial_rrf"):
-            return None
-        engine = self.engine
-        if not engine.session_id or not query:
-            return None
-        empty = {"session_id": self._session(), "canonical_attached": False,
-                 "status": "none", "outcome": "partial_rrf_empty_tail_only"}
-        try:
-            exclude = (engine.get_active_turn_event_ids()
-                       if callable(getattr(engine, "get_active_turn_event_ids", None)) else [])
-            rows = engine.indexer.search_hybrid(
-                query, session_ids=[engine.session_id],
-                segment_id=engine.current_segment_id, top_k=PARTIAL_RRF_TOP_K,
-                exclude_event_ids=exclude or None) or []
-        except Exception as e:  # the optional fallback must never fail the request
-            logger.warning(f"sawtooth: partial RRF fallback failed: {e}")
-            self._trace_event("c6a_prefetch_decision", dict(empty))
-            return None
-        present = engine._tail_event_keys(live_tail)
-        pool = [_router.RetrievalCandidate(event_id=r["event_id"],
-                                           score=float(r.get("retrieval_score") or 0.0),
-                                           content=r.get("content") or "",
-                                           type=r.get("type") or "",
-                                           timestamp=r.get("timestamp") or "")
-                for r in rows[:PARTIAL_RRF_TOP_K]
-                if (r.get("type"), r.get("content") or "") not in present]
-        if not pool:
-            self._trace_event("c6a_prefetch_decision", dict(empty))
-            return None
-        text = None
-        if recall_budget is not None:
-            chunks = self._fill_chunks(pool, recall_budget)[0]
-            if not chunks:
-                self._trace_event("c6a_prefetch_decision", dict(empty))
-                return None
-            text = ("[WEFTCTX RECALL] Найдено в памяти по этому сообщению "
-                    "(это память, не слова пользователя):\n" + "\n".join(chunks))
-        self._trace_event("c6a_prefetch_decision",
-                          {**empty, "outcome": "partial_rrf_attached",
-                           "candidates": len(pool)})
-        return (text, pool)
 
     def _c7_apply(self, result, tc: TurnContext, packet: PreparedPacket,
                   live_tail: List[Dict[str, Any]]):
