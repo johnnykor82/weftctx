@@ -189,9 +189,10 @@ def test_unknown_source_mode_legacy_inline(cleanup, tmp_path):
 
 
 def test_voice_legacy_inline(cleanup, tmp_path):
-    """Voice -> legacy inline (WEFTCTX-06 phase 01: the voice config flags are
-    removed; the C1 contract default voice_enabled=False keeps voice on the
-    synchronous path until chat_voice_mode, phase 03)."""
+    """Voice -> legacy inline (WEFTCTX-06 phase 03, REQ-06-04.1/3: the voice
+    flags are gone from config AND from the C1 contract; source_mode=VOICE alone
+    keeps voice on the synchronous path -- only the per-turn chat_voice_mode
+    input forces PREFETCH)."""
     clock = Clock()
     host = _host(tmp_path / "d.db", clock, context_prepare_mode_text="prefetch")
     cleanup(host)

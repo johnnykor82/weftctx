@@ -1093,7 +1093,8 @@ class WeftCore:
         self._active_turn_event_ids.clear()
 
     def _bind_native_turn(self, messages, incoming_message,
-                          trusted_admission: Optional[Dict[str, Any]] = None) -> None:
+                          trusted_admission: Optional[Dict[str, Any]] = None,
+                          chat_voice_mode: Optional[bool] = None) -> None:
         """Use the host's original incoming message, not synthetic user rows."""
         if not isinstance(incoming_message, dict) or incoming_message.get("role") != "user":
             self._clear_active_turn()
@@ -1135,7 +1136,8 @@ class WeftCore:
         self._active_turn_start_index = position
         # C10 producer capture point: the admission boundary of a native user
         # turn (before any host-side `_voice_turn_pending` consumption).
-        self._capture_trusted_turn(incoming_message, trusted_admission)
+        self._capture_trusted_turn(incoming_message, trusted_admission,
+                                   chat_voice_mode=chat_voice_mode)
 
     # --- C10 producer: trusted admission capture + background prepare-job -------
 
@@ -1175,7 +1177,8 @@ class WeftCore:
         return mode, turn_id
 
     def _capture_trusted_turn(self, incoming_message: Dict[str, Any],
-                              trusted_admission: Optional[Dict[str, Any]]) -> None:
+                              trusted_admission: Optional[Dict[str, Any]],
+                              chat_voice_mode: Optional[bool] = None) -> None:
         """C10 producer: set `self._trusted_turn_context` ONLY from trusted host
         admission metadata; anything absent/unknown clears it (legacy inline --
         sawtooth._prefetch_consult then reports `packet_absent_tail_only`).
@@ -1205,8 +1208,11 @@ class WeftCore:
         if meta is None or not isinstance(uid, str) or not uid or not self.session_id:
             return                              # cleared above: unknown -> legacy inline
         mode, turn_id = meta
+        # WEFTCTX-06 REQ-06-04: the separate per-turn host input; only a literal
+        # bool is trusted (anything else -> None -> ordinary text configuration).
+        cvm = chat_voice_mode if isinstance(chat_voice_mode, bool) else None
         policy_config = self.sawtooth._prepare_policy_config()
-        policy = prepare_attach.resolve_policy(mode, policy_config)
+        policy = prepare_attach.resolve_policy(mode, policy_config, cvm)
         if policy.mode is not prepare_attach.AssemblyMode.PREFETCH:
             # inline/shadow/off: the exact legacy path; the producer stays out.
             self._trusted_turn = None
@@ -1245,7 +1251,7 @@ class WeftCore:
                            or self._budget_tokens,
             watermark_low=int(self.config.get("assembly_low_watermark_tokens") or 0),
             hard_max=int(self.config.get("assembly_hard_max_tokens") or 0),
-            turn_id=turn_id)
+            turn_id=turn_id, chat_voice_mode=cvm)
         budget_ms = float(self.config.get("context_prepare_attach_deadline_ms") or 200)
         result = admission.attach_at_admission(
             gate, self._prepared_packet, tc, policy_config, [], budget_ms,
@@ -1549,6 +1555,7 @@ class WeftCore:
         incoming_message: Optional[Dict[str, Any]] = None,
         budget_tokens: int = 0,
         trusted_admission: Optional[Dict[str, Any]] = None,
+        chat_voice_mode: Optional[bool] = None,
         **kwargs: Any,
     ) -> Optional[List[Dict[str, Any]]]:
         """Native Hermes pre-request context selection hook.
@@ -1556,13 +1563,19 @@ class WeftCore:
         ``trusted_admission``: the host's bound-admission metadata (effective
         source-mode tri-state + stable turn id), captured at the admission
         boundary BEFORE any host-side `_voice_turn_pending` consumption (C10).
-        Absent/unknown/old host -> the legacy inline path is untouched."""
+        Absent/unknown/old host -> the legacy inline path is untouched.
+
+        ``chat_voice_mode``: WEFTCTX-06 REQ-06-04 -- a SEPARATE per-turn host
+        input (this chat is answered by voice); it is NOT ``source_mode``.
+        True -> the policy FORCES PREFETCH regardless of the text configuration;
+        False/None -> the ordinary text-configured behaviour."""
         return self._prepare_native_request_context(
             request_messages,
             conversation_messages=conversation_messages,
             incoming_message=incoming_message,
             budget_tokens=budget_tokens,
             trusted_admission=trusted_admission,
+            chat_voice_mode=chat_voice_mode,
             caller="select_context",
         )
 
@@ -1575,6 +1588,7 @@ class WeftCore:
         incoming_message: Optional[Dict[str, Any]] = None,
         budget_tokens: int = 0,
         trusted_admission: Optional[Dict[str, Any]] = None,
+        chat_voice_mode: Optional[bool] = None,
         caller: str = "select_context",
     ) -> Optional[List[Dict[str, Any]]]:
         """Assemble request-only context for native Hermes hosts."""
@@ -1592,7 +1606,8 @@ class WeftCore:
         )
         source_messages = conversation_messages if conversation_messages is not None else request_messages
         self._bind_native_turn(source_messages or [], incoming_message,
-                               trusted_admission=trusted_admission)
+                               trusted_admission=trusted_admission,
+                               chat_voice_mode=chat_voice_mode)
         if "assembly" not in (self.config.get("adapter_capabilities") or []):
             # Memory-only host: record the turn, never rewrite the request.
             if source_messages:
@@ -1603,6 +1618,7 @@ class WeftCore:
         cache_key = [
             self.session_id, host_session_id, self._budget_tokens, budget_tokens,
             request_messages, conversation_messages, incoming_message,
+            chat_voice_mode,
         ]
         cached = getattr(self, "_native_request_cache", None)
         if cached is not None and cached[0] == cache_key:

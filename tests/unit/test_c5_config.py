@@ -5,8 +5,8 @@ defaults, load-time validation, docs tie-in, and the golden diff. NOTHING here
 connects a mode to prepare/attach/admission behaviour. WEFTCTX-06 phase 01:
 the voice keys (mode_voice/voice_enabled/mnemosyne_skip_voice), the C3 keys
 (heavy_speculative/cap) and the C9b key (partial_rrf) were REMOVED from the
-config; voice resolves to legacy inline via the C1 contract defaults until
-``chat_voice_mode`` (phase 03).
+config; phase 03 (REQ-06-04): the fast voice mode is the per-turn host input
+``chat_voice_mode``, never a config key.
 
 Golden method (FOLLOWUP-1 item 7 — scope SUZHEN): the C5 golden proves config/default
 compatibility ONLY — keys exist with exact defaults and the C-off/no-wiring assembly
@@ -19,9 +19,10 @@ from THIS file with ``weftctx_plugin`` pinned to the baseline codebase — the s
 function is the single source of scenario code for both sides (no re-implementation, so
 the byte-comparison cannot be swapped). Method + key numbers: EVIDENCE.md.
 
-Voice semantics (WEFTCTX-06 phase 01): the config-level voice flags are gone; the C1
-contract layer (``PolicyConfig.voice_enabled`` default False) still resolves voice to
-legacy inline — pinned here at the policy layer only.
+Voice semantics (WEFTCTX-06 phase 03, REQ-06-04): the config-level voice flags are gone
+AND the C1 contract voice fields (voice_enabled/mode_voice) are removed; voice resolves
+to legacy inline unless the SEPARATE per-turn host input ``chat_voice_mode`` is True —
+pinned here at the policy layer only.
 """
 import dataclasses
 import hashlib
@@ -63,13 +64,11 @@ def _policy_from_config(cfg):
     The tests pin the field names and the effective resolve_policy() resolution.
     """
     pa = _prepare_attach()
-    # WEFTCTX-06 phase 01: the voice config keys are gone; the mapping passes the
-    # same legacy constants as production (sawtooth._prepare_policy_config):
-    # voice_enabled=False -> voice = legacy inline until chat_voice_mode (phase 03).
+    # WEFTCTX-06 phase 03: the voice config keys AND the contract voice fields are
+    # gone; the mapping matches production (sawtooth._prepare_policy_config). The
+    # fast voice mode is the per-turn host input chat_voice_mode, not config.
     return pa.PolicyConfig(
-        voice_enabled=False,
         mode_text=cfg.get("context_prepare_mode_text"),
-        mode_voice="off",
     )
 
 
@@ -112,15 +111,17 @@ def test_mode_text_unknown_falls_back_to_inline_with_warning(caplog):
     assert "context_prepare_mode_text" in caplog.text
 
 
-def test_voice_unknown_mode_policy_layer_consistency():
-    """Defense in depth (C1 layer): an unknown mode_voice that still reaches PolicyConfig
-    (e.g. programmatic injection bypassing config validation) resolves voice to legacy
-    inline as well — the same fail-safe direction as the config-level fallback."""
+def test_chat_voice_mode_true_forces_prefetch_policy_layer():
+    """WEFTCTX-06 phase 03 (REQ-06-04.2): chat_voice_mode=True -> forced PREFETCH even
+    with mode_text=inline; False/None -> the ordinary text-configured behaviour."""
     pa = _prepare_attach()
-    pc = pa.PolicyConfig(voice_enabled=True, mode_text="inline", mode_voice="bogus")
-    d = pa.resolve_policy(pa.SourceMode.VOICE, pc)
+    pc = pa.PolicyConfig(mode_text="inline")
+    d = pa.resolve_policy(pa.SourceMode.EXPLICIT_TEXT, pc, True)
+    assert d.mode is pa.AssemblyMode.PREFETCH and d.optional_allowed is True
+    d = pa.resolve_policy(pa.SourceMode.EXPLICIT_TEXT, pc, False)
     assert d.mode is pa.AssemblyMode.INLINE and d.optional_allowed is False
-    assert d.reason == "voice_mode_unknown_legacy_inline"
+    d = pa.resolve_policy(pa.SourceMode.EXPLICIT_TEXT, pc, None)
+    assert d.mode is pa.AssemblyMode.INLINE and d.optional_allowed is False
 
 
 @pytest.mark.parametrize("mode", MODES)
@@ -152,18 +153,19 @@ def test_deadline_invalid_falls_back_to_200_with_warning(bad, caplog):
 
 def test_policy_config_field_names_pinned_to_c1():
     """FOLLOWUP-1 item 1: the C1 PolicyConfig field names stay pinned (commit 18e40e5);
-    WEFTCTX-06 phase 01 removed the config-level voice keys, the contract fields remain."""
+    WEFTCTX-06 phase 03 (REQ-06-04/06) removed the contract voice fields too --
+    chat_voice_mode is a per-turn host input (resolve_policy param / TurnContext
+    field), NOT a config/PolicyConfig key."""
     fields = {f.name for f in dataclasses.fields(_prepare_attach().PolicyConfig)}
-    assert fields == {"voice_enabled", "mode_text", "mode_voice"}
+    assert fields == {"mode_text"}
 
 
-@pytest.mark.parametrize("mode_voice", MODES)
-def test_voice_disabled_ignores_mode_voice(mode_voice):
-    """Policy layer (config flags removed, WEFTCTX-06 phase 01): voice_enabled=false
-    (the production default now hardcoded in sawtooth) -> voice is legacy inline for
-    ANY mode_voice."""
+@pytest.mark.parametrize("mode", MODES)
+def test_voice_without_chat_voice_mode_ignores_mode_text(mode):
+    """Policy layer (WEFTCTX-06 phase 03, REQ-06-04.1/3): source_mode=VOICE without a
+    literal chat_voice_mode=True -> voice is legacy inline for ANY mode_text."""
     pa = _prepare_attach()
-    pc = pa.PolicyConfig(voice_enabled=False, mode_text="inline", mode_voice=mode_voice)
+    pc = pa.PolicyConfig(mode_text=mode)
     d = pa.resolve_policy(pa.SourceMode.VOICE, pc)
     assert d.mode is pa.AssemblyMode.INLINE and d.optional_allowed is False
     assert d.reason == "voice_disabled_legacy_inline"
@@ -177,7 +179,7 @@ def test_text_modes_resolve_and_unknown_source_is_legacy():
         d = pa.resolve_policy(pa.SourceMode.EXPLICIT_TEXT, _policy_from_config(cfg))
         assert d.mode is pa.AssemblyMode(mode) and d.optional_allowed is optional
     # unknown mode reaching the policy layer programmatically -> legacy inline (B3 guard)
-    pc = pa.PolicyConfig(voice_enabled=False, mode_text="bogus", mode_voice="off")
+    pc = pa.PolicyConfig(mode_text="bogus")
     d = pa.resolve_policy(pa.SourceMode.EXPLICIT_TEXT, pc)
     assert d.mode is pa.AssemblyMode.INLINE and d.reason == "text_mode_unknown_legacy_inline"
     d = pa.resolve_policy(pa.SourceMode.UNKNOWN, _policy_from_config(PluginConfig()))

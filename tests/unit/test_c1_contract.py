@@ -49,7 +49,7 @@ def _live_ctx(**over):
 
 
 def _config(**over):
-    base = dict(voice_enabled=False, mode_text="prefetch", mode_voice="off")
+    base = dict(mode_text="prefetch")
     base.update(over)
     return PolicyConfig(**base)
 
@@ -215,33 +215,51 @@ def test_zero_budget_tail_only():
 
 # --- B3: policy resolves from the LIVE source_mode (gate note 1) -----------------------
 
-def test_policy_voice_disabled_is_legacy_inline():
-    pol = resolve_policy(SourceMode.VOICE, _config(voice_enabled=False, mode_voice="prefetch"))
-    assert pol.mode is AssemblyMode.INLINE and pol.optional_allowed is False
-    assert "voice_disabled" in pol.reason
+def test_policy_chat_voice_mode_true_forces_prefetch():
+    # WEFTCTX-06 REQ-06-04.2 / AC-06-04: chat_voice_mode=True -> FORCED PREFETCH
+    # regardless of the text configuration (mode_text=inline) ...
+    pol = resolve_policy(SourceMode.EXPLICIT_TEXT, _config(mode_text="inline"), True)
+    assert pol.mode is AssemblyMode.PREFETCH and pol.optional_allowed is True
+    assert pol.reason == "chat_voice_forced_prefetch"
+    # ... and regardless of the source mode (VOICE / UNKNOWN too)
+    assert resolve_policy(SourceMode.VOICE, _config(mode_text="inline"), True).mode is AssemblyMode.PREFETCH
+    assert resolve_policy(SourceMode.UNKNOWN, _config(mode_text="inline"), True).mode is AssemblyMode.PREFETCH
 
 
-def test_policy_voice_enabled_modes():
-    assert resolve_policy(SourceMode.VOICE, _config(voice_enabled=True, mode_voice="prefetch")).optional_allowed
-    assert not resolve_policy(SourceMode.VOICE, _config(voice_enabled=True, mode_voice="off")).optional_allowed
-    assert resolve_policy(SourceMode.VOICE, _config(voice_enabled=True, mode_voice="shadow")).mode is AssemblyMode.SHADOW
-    bad = resolve_policy(SourceMode.VOICE, _config(voice_enabled=True, mode_voice="garbage"))
-    assert bad.mode is AssemblyMode.INLINE and not bad.optional_allowed
+def test_policy_voice_without_chat_voice_mode_is_legacy_inline():
+    # REQ-06-04.1/3: source_mode=VOICE alone does NOT enable the fast mode;
+    # chat_voice_mode False/None -> ordinary behaviour (voice stays legacy inline)
+    for cvm in (False, None):
+        pol = resolve_policy(SourceMode.VOICE, _config(mode_text="prefetch"), cvm)
+        assert pol.mode is AssemblyMode.INLINE and pol.optional_allowed is False
+        assert "voice_disabled" in pol.reason
 
 
 def test_policy_text_and_unknown():
     assert resolve_policy(SourceMode.EXPLICIT_TEXT, _config(mode_text="prefetch")).optional_allowed
     assert not resolve_policy(SourceMode.EXPLICIT_TEXT, _config(mode_text="inline")).optional_allowed
     assert resolve_policy(SourceMode.UNKNOWN, _config()).mode is AssemblyMode.INLINE
+    # chat_voice_mode=False keeps the exact text-configured behaviour
+    assert resolve_policy(SourceMode.EXPLICIT_TEXT, _config(mode_text="prefetch"), False).optional_allowed
+    assert not resolve_policy(SourceMode.EXPLICIT_TEXT, _config(mode_text="inline"), False).optional_allowed
 
 
 def test_try_attach_policy_uses_live_source_mode():
-    # packet + live both VOICE; voice_enabled=false -> legacy inline NONE (policy from live)
+    # packet + live both VOICE; no chat_voice_mode -> legacy inline NONE (policy from live)
     src = _src_ctx(source_mode=SourceMode.VOICE)
     pkt = _packet(src=src)
     live = _live_ctx(source_mode=SourceMode.VOICE)
-    res = _attach(pkt, live, config=_config(voice_enabled=False))
+    res = _attach(pkt, live, config=_config())
     assert res.status is AttachStatus.NONE and "voice_disabled" in res.reason
+
+
+def test_try_attach_chat_voice_mode_forces_prefetch_despite_inline_text():
+    # AC-06-04: live chat_voice_mode=True + mode_text=inline -> the LIVE policy
+    # gate passes with PREFETCH (attach proceeds instead of NONE voice_disabled)
+    pkt = _packet()
+    live = _live_ctx(chat_voice_mode=True)
+    res = _attach(pkt, live, config=_config(mode_text="inline"))
+    assert res.status is AttachStatus.FULL
 
 
 def test_shadow_never_canonical():

@@ -52,7 +52,7 @@ def _ctx(uid, ordinal, predecessor_uid, turn_id=None, **over):
 
 
 def _config(**over):
-    base = dict(voice_enabled=False, mode_text="prefetch", mode_voice="off")
+    base = dict(mode_text="prefetch")
     base.update(over)
     return PolicyConfig(**base)
 

@@ -54,7 +54,7 @@ def _ctx(uid, ordinal, predecessor_uid, turn_id=None, **over):
 
 
 def _config():
-    return PolicyConfig(voice_enabled=False, mode_text="prefetch", mode_voice="off")
+    return PolicyConfig(mode_text="prefetch")
 
 
 def _packet(src, events=None):

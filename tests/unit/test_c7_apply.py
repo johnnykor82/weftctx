@@ -131,7 +131,7 @@ def _tc(session="saw", uid="u1", ordinal=1, pred=None,
 
 
 def _config():
-    return PolicyConfig(voice_enabled=False, mode_text="prefetch", mode_voice="off")
+    return PolicyConfig(mode_text="prefetch")
 
 
 def _seed_event(store, session, event_id, content):

@@ -679,13 +679,12 @@ class SawtoothAssembler:
     # --- C6a: shared prepare-policy routing (both optional-retrieval sites) --------------
 
     def _prepare_policy_config(self) -> PolicyConfig:
-        """C5 config slice for the shared C1 policy resolution. WEFTCTX-06 phase 01:
-        the voice config flags were removed; voice stays at the C1 contract defaults
-        (voice_enabled=False -> legacy inline) until `chat_voice_mode` (phase 03)."""
+        """C5 config slice for the shared C1 policy resolution. WEFTCTX-06 phase 03
+        (REQ-06-04/06): the voice config flags stay removed; the fast voice mode is
+        the per-turn host input `chat_voice_mode` (TurnContext.chat_voice_mode),
+        not a config key."""
         return PolicyConfig(
-            voice_enabled=False,
             mode_text=str(self._cfg("context_prepare_mode_text") or "inline"),
-            mode_voice="off",
         )
 
     def _resolve_prepare_decision(self):
@@ -697,10 +696,15 @@ class SawtoothAssembler:
         engine (production capture is C10; tests inject a mock typed trusted host
         context). Absent / not a TurnContext / unknown source_mode ->
         SourceMode.UNKNOWN -> legacy inline. Trust is NEVER inferred from message
-        text, profile, or env (ADR-C-01); no parallel source metadata (C10)."""
+        text, profile, or env (ADR-C-01); no parallel source metadata (C10).
+
+        WEFTCTX-06 REQ-06-04: the SEPARATE per-turn host input `chat_voice_mode`
+        (TurnContext field) also feeds the decision -- True forces PREFETCH even
+        when mode_text=inline; absent/False keeps the text-configured behaviour."""
         tc = getattr(self.engine, "_trusted_turn_context", None)
         source_mode = tc.source_mode if isinstance(tc, TurnContext) else SourceMode.UNKNOWN
-        return resolve_policy(source_mode, self._prepare_policy_config())
+        chat_voice_mode = tc.chat_voice_mode if isinstance(tc, TurnContext) else None
+        return resolve_policy(source_mode, self._prepare_policy_config(), chat_voice_mode)
 
     def _optional_mode_active(self) -> bool:
         """True when the shared decision is an explicitly enabled optional mode

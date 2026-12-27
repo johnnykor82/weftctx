@@ -101,13 +101,14 @@ def _admission(mode="explicit_text", turn_id="t1"):
     return {"source_mode": mode, "turn_id": turn_id}
 
 
-def _select(host, history, incoming, admission=None):
-    """Native select_context with the host's trusted admission metadata."""
+def _select(host, history, incoming, admission=None, chat_voice_mode=None):
+    """Native select_context with the host's trusted admission metadata.
+    ``chat_voice_mode``: the SEPARATE per-turn host input (WEFTCTX-06 REQ-06-04)."""
     request = [host.system] + copy.deepcopy(history)
     return host.engine.select_context(
         request, conversation_messages=copy.deepcopy(history),
         incoming_message=copy.deepcopy(incoming), budget_tokens=host.context_window,
-        trusted_admission=admission)
+        trusted_admission=admission, chat_voice_mode=chat_voice_mode)
 
 
 def _complete(host, history, status=None, saved=False):
@@ -272,6 +273,67 @@ def test_c10_voice_text_voice_per_turn_classification(cleanup, tmp_path):
     # only the explicit_text turns reach the durable admission CAS
     modes = [r[2] for r in _admission_rows(eng.store)]
     assert modes == ["explicit_text", "explicit_text"]
+
+
+# --- WEFTCTX-06 REQ-06-04 / AC-06-04: chat_voice_mode forces PREFETCH -------------------
+
+def test_select_context_declares_chat_voice_mode_explicitly():
+    """The host passes chat_voice_mode only to a plugin that SPELLS the parameter
+    (the `_engine_hook_declares` rule: **kwargs does NOT count) -- so the hook
+    signature must declare it explicitly as keyword-only."""
+    import inspect
+    param = inspect.signature(WeftCore.select_context).parameters["chat_voice_mode"]
+    assert param.kind is inspect.Parameter.KEYWORD_ONLY
+    assert param.default is None
+
+
+def test_c10_chat_voice_mode_true_forces_prefetch_despite_inline_text(cleanup, tmp_path):
+    """AC-06-04: chat_voice_mode=True -> the producer engages and the shared
+    decision is PREFETCH even with mode_text=inline; the typed per-turn context
+    carries the flag."""
+    clock = Clock()
+    host = _host(tmp_path / "cv_inline.db", clock, context_prepare_mode_text="inline")
+    cleanup(host)
+    eng = host.engine
+    u = _user(0, words=800, uid="u1")
+    _select(host, [u], u, admission=_admission(turn_id="t1"), chat_voice_mode=True)
+    tc = eng._trusted_turn_context
+    assert isinstance(tc, TurnContext)
+    assert tc.source_mode.value == "explicit_text"
+    assert tc.chat_voice_mode is True
+    # durable admission -> the producer engaged (inline text config would not)
+    rows = _admission_rows(eng.store)
+    assert len(rows) == 1 and rows[0][1] == "u1"
+    # the C6a decision routed the turn to the PREFETCH consult (not legacy inline)
+    assert any(t.get("outcome") == "packet_absent_tail_only" for t in _prefetch_traces(eng))
+
+
+def test_c10_chat_voice_mode_true_voice_turn_also_prefetch(cleanup, tmp_path):
+    """AC-06-04: with chat_voice_mode=True a VOICE turn is captured too (the fast
+    mode comes from the chat input, not from source_mode)."""
+    clock = Clock()
+    host = _host(tmp_path / "cv_voice.db", clock)
+    cleanup(host)
+    eng = host.engine
+    u = _user(0, words=800, uid="u1")
+    _select(host, [u], u, admission=_admission("voice", "t1"), chat_voice_mode=True)
+    tc = eng._trusted_turn_context
+    assert isinstance(tc, TurnContext)
+    assert tc.source_mode.value == "voice" and tc.chat_voice_mode is True
+    assert len(_admission_rows(eng.store)) == 1
+
+
+def test_c10_chat_voice_mode_false_voice_source_stays_legacy_inline(cleanup, tmp_path):
+    """AC-06-04: chat_voice_mode=False + source_mode=VOICE -> NOT prefetch: the
+    producer stays out (legacy inline), even though the text config says prefetch."""
+    clock = Clock()
+    host = _host(tmp_path / "cv_false.db", clock)   # fixture default mode_text=prefetch
+    cleanup(host)
+    eng = host.engine
+    u = _user(0, words=800, uid="u1")
+    _select(host, [u], u, admission=_admission("voice", "t1"), chat_voice_mode=False)
+    assert eng._trusted_turn_context is None
+    assert _admission_rows(eng.store) == []
 
 
 def test_c10_explicit_unknown_after_trusted_clears_context(cleanup, tmp_path):

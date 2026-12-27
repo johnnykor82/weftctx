@@ -441,7 +441,7 @@ def _tc(session="saw", uid="u1", ordinal=1, pred=None, cycle_id=0, anchor_key="a
 
 
 def _config():
-    return PolicyConfig(voice_enabled=False, mode_text="prefetch", mode_voice="off")
+    return PolicyConfig(mode_text="prefetch")
 
 
 def test_rebuild_boundary_ready_packet_invalidated_strict(cleanup, tmp_path):

@@ -144,6 +144,11 @@ class TurnContext:
     watermark_low: int              # L
     hard_max: int                   # hard cap
     turn_id: str                    # stable host-generated turn/admission id
+    # WEFTCTX-06 REQ-06-04: the SEPARATE per-turn host input (this chat is
+    # answered by voice). True -> forced PREFETCH regardless of source_mode/
+    # mode_text; False/None -> ordinary text-configured behaviour. NEVER
+    # inferred from message text or from source_mode alone.
+    chat_voice_mode: Optional[bool] = None
 
     def identity(self) -> str:
         """Stable identity of this turn's authority (model/route included -> invalidation)."""
@@ -241,11 +246,12 @@ class AttachResult:
 
 @dataclass(frozen=True)
 class PolicyConfig:
-    """C5 config slice used for policy resolution (gate note 1: ``voice_enabled`` is a
-    separate opt-in boolean, default false, distinct from the algorithm mode)."""
-    voice_enabled: bool
+    """C5 config slice used for policy resolution. WEFTCTX-06 phase 03
+    (REQ-06-04/06): the old voice flags (``voice_enabled``/``mode_voice``) are
+    removed -- the fast voice mode is driven by the SEPARATE per-turn host input
+    ``chat_voice_mode`` (resolve_policy parameter / TurnContext field), never by
+    ``source_mode`` and never by config."""
     mode_text: str
-    mode_voice: str
 
 
 @dataclass(frozen=True)
@@ -257,23 +263,25 @@ class PolicyDecision:
 
 # --- policy resolution (gate note 1; B3: resolves from the LIVE source_mode) -----------
 
-def resolve_policy(source_mode: SourceMode, config: PolicyConfig) -> PolicyDecision:
+def resolve_policy(source_mode: SourceMode, config: PolicyConfig,
+                   chat_voice_mode: Optional[bool] = None) -> PolicyDecision:
     """Resolve the effective mode + whether optional retrieval may run.
 
-    A *voice-specific* feature is gated by the separate ``voice_enabled`` opt-in boolean
-    (default false), NOT by ``mode_voice``. When ``voice_enabled`` is false (or the mode is
-    unknown), voice behaves as **legacy inline** regardless of ``mode_voice``. Text defaults
-    to inline. An explicitly enabled ``off`` is a deliberate optional-memory suppression --
-    not a silent default and not golden-equal to inline retrieval. Mnemosyne ``skip_voice``
-    is a separate toggle, independent of this WeftCtx voice opt-in (C10/C12a).
+    WEFTCTX-06 REQ-06-04: the fast voice mode is driven by ``chat_voice_mode`` --
+    a SEPARATE per-turn host input, NOT ``source_mode``. ``chat_voice_mode=True``
+    -> FORCED ``PREFETCH`` regardless of ``mode_text``/source mode. False/None ->
+    the ordinary text configuration: EXPLICIT_TEXT resolves ``mode_text``; VOICE
+    without a literal chat-voice flag stays **legacy inline** (``source_mode``
+    alone never enables the fast mode); UNKNOWN -> legacy inline. An explicitly
+    enabled ``off`` is a deliberate optional-memory suppression -- not a silent
+    default and not golden-equal to inline retrieval.
     """
+    if chat_voice_mode is True:
+        return PolicyDecision(AssemblyMode.PREFETCH, True, "chat_voice_forced_prefetch")
     if source_mode is SourceMode.VOICE:
-        if not config.voice_enabled:
-            return PolicyDecision(AssemblyMode.INLINE, False, "voice_disabled_legacy_inline")
-        mode = AssemblyMode.parse(config.mode_voice)
-        if mode is None:
-            return PolicyDecision(AssemblyMode.INLINE, False, "voice_mode_unknown_legacy_inline")
-    elif source_mode is SourceMode.EXPLICIT_TEXT:
+        # REQ-06-04.1/3: source_mode=VOICE alone does NOT enable the fast mode.
+        return PolicyDecision(AssemblyMode.INLINE, False, "voice_disabled_legacy_inline")
+    if source_mode is SourceMode.EXPLICIT_TEXT:
         mode = AssemblyMode.parse(config.mode_text)
         if mode is None:
             return PolicyDecision(AssemblyMode.INLINE, False, "text_mode_unknown_legacy_inline")
@@ -404,7 +412,8 @@ def try_attach(packet: PreparedPacket, live: "TurnContext", config: PolicyConfig
     canonical mutation. Ordered gates (first failure wins):
 
     1. successor claim (B1)        -- immediate successor, known predecessor, no cross/late;
-    2. policy on LIVE source_mode  (B3/gate note 1) -- optional retrieval must be allowed;
+    2. policy on LIVE source_mode + chat_voice_mode (B3/gate note 1; WEFTCTX-06
+       REQ-06-04) -- optional retrieval must be allowed;
     3. deadline = OPERATION duration (B2), budget capped at MAX_ATTACH_BUDGET_MS (B5);
     4. readiness                   -- never wait for unready heavy (early N+1 -> tail-only);
     5. ACL/forget revisions        (B3) -- fail closed on revert / unknown / error;
@@ -427,8 +436,9 @@ def try_attach(packet: PreparedPacket, live: "TurnContext", config: PolicyConfig
     if not claim.ok:
         return _r(AttachStatus.NONE, claim.reason)
 
-    # 2. policy on the LIVE source_mode (B3)
-    policy = resolve_policy(live.source_mode, config)
+    # 2. policy on the LIVE source_mode + the LIVE per-turn chat_voice_mode (B3;
+    #    WEFTCTX-06 REQ-06-04: chat_voice_mode=True forces PREFETCH here too)
+    policy = resolve_policy(live.source_mode, config, live.chat_voice_mode)
     if not policy.optional_allowed:
         return _r(AttachStatus.NONE, policy.reason, claim.bound_generation, claim.bound_uid)
     if policy.mode is AssemblyMode.SHADOW:
