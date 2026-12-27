@@ -69,8 +69,9 @@ plugin only when the plugin declares the parameter in its own signature (an engi
 provider that accepts only `**kwargs` never receives it):
 
 - `select_context(..., chat_voice_mode: bool | None = None)`: `True` forces `PREFETCH`
-  regardless of `context_prepare_mode_text`; `False`/`None` keeps the ordinary text-configured
-  policy; `source_mode=VOICE` alone does not enable the fast path.
+  regardless of `context_prepare_mode_text`; in every other case (`False` or `None`, any
+  source mode) the mode follows `context_prepare_mode_text` (config-first, owner decision
+  2026-12-27 16:27 MSK).
 - `prefetch(..., chat_voice_mode: bool | None = None)` / `queue_prefetch(..., chat_voice_mode: bool | None = None)`
   on memory plugins: `True` means voice fast mode — the plugin returns its voice-mode notice
   (no automatic recall, nothing queued); `False`/`None` keeps the normal path.
@@ -79,11 +80,17 @@ The signal is a separate per-turn chat flag (`agent._turn_chat_voice_mode`, take
 admission boundary before `_voice_turn_pending` is consumed); it is not inferred from message
 text or from `source_mode`.
 
-Tri-state for an absent `trusted_admission` (owner decision 2026-12-27): a modern host always
-passes `chat_voice_mode` as a literal bool (`False` = text turn), so a text turn without a
-trusted admission (desktop submit, `source_mode=unknown`) gets a synthesized local `unknown`
-admission and follows `context_prepare.mode_text`; `chat_voice_mode=None` (legacy host /
-offline) stays legacy inline. A literal `True` without a payload is never synthesized.
+Config-first for an absent `trusted_admission` (owner decision 2026-12-27 16:27 MSK,
+supersedes the tri-state): whenever the host supplies no trusted admission but the incoming
+message carries a durable `message_uid`, WeftCtx synthesizes a local `unknown` admission
+(`turn_id` = `message_uid`) — for a modern host (`chat_voice_mode=False`) and a legacy host
+(no `chat_voice_mode`, `None`) alike, and also for `chat_voice_mode=True` without a payload.
+The mode then resolves through the config-first policy: `True` forces `PREFETCH`; any other
+value follows `context_prepare.mode_text`. With no admitted trusted turn the mode still comes from `context_prepare.mode_text`
+(config-first): inline/shadow/off apply literally; only `prefetch` falls back to inline
+(`no_trusted_turn_prefetch_fallback_inline`) — the packet pipeline cannot run without an
+admitted turn, so a prefetch-configured host without a durable uid never dead-ends.
+Explicit-but-invalid admission payloads still clear the turn (never synthesized).
 
 ## 6. Данные и настройки
 

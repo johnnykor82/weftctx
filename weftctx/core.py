@@ -1190,29 +1190,29 @@ class WeftCore:
         head) are enforced by the store, not by this code. A CAS refusal fails
         closed: no context is set (legacy inline), the reason is logged.
 
-        ABSENT metadata (None) is TRI-STATE (owner decision 2026-12-27): the
-        modern host always passes `chat_voice_mode` as a
-        literal bool (False = text turn, True = voice), a legacy host / offline
-        caller passes None. Absent admission + literal non-True bool ->
-        synthesize a LOCAL UNKNOWN admission (`turn_id` = host message_uid), so
-        the text turn follows `context_prepare.mode_text` instead of legacy
-        inline. Absent admission + cvm=None (or cvm=True voice without a
-        payload) leaves `_trusted_turn_context`/`_trusted_turn` untouched: the
-        producer only ever acts on an explicit C10 contract or the modern-host
-        proof. That is safe in production because a packet can only exist for
-        the NEXT successor ordinal, so a stale context can never claim it
-        (``not_immediate_successor``). Explicit-but-invalid metadata (unknown
-        source_mode / missing turn_id) is a trusted tri-state answer of
-        "unknown": it CLEARS the context (legacy inline, no stale cross-turn
-        flag, REQ-05-50) and is NEVER synthesized."""
+        ABSENT metadata (None) is CONFIG-FIRST (owner decision 2026-12-27 16:27
+        MSK): whenever a durable `message_uid` and a session exist, a LOCAL
+        UNKNOWN admission is synthesized (`turn_id` = host message_uid) REGARDLESS
+        of `chat_voice_mode` (legacy host None, modern host False/True alike). The
+        mode then resolves through the config-first policy: `chat_voice_mode=True`
+        forces PREFETCH; any other value follows `context_prepare.mode_text`. A
+        host WITHOUT a durable uid gets no synthesized admission and its existing
+        state is left untouched (the sawtooth decision then follows `mode_text`
+        itself; prefetch falls back to a safe INLINE --
+        `no_trusted_turn_prefetch_fallback_inline`). That is
+        safe in production because a packet can only exist for the NEXT successor
+        ordinal, so a stale context can never claim it (``not_immediate_successor``).
+        Explicit-but-invalid metadata (unknown source_mode / missing turn_id) is a
+        trusted "unknown" answer: it CLEARS the context (no stale cross-turn flag,
+        REQ-05-50) and is NEVER synthesized."""
         uid = incoming_message.get("message_uid") if isinstance(incoming_message, dict) else None
         if trusted_admission is None:
-            if not isinstance(chat_voice_mode, bool) or chat_voice_mode is True:
-                return                          # legacy host / voice w/o payload: untouched
+            if not isinstance(uid, str) or not uid or not self.session_id:
+                return                          # no durable uid -> nothing synthesized,
+                #                                 existing state untouched (the sawtooth
+                #                                 fail-safe stays INLINE for that turn)
             self._trusted_turn_context = None
             self._trusted_turn = None
-            if not isinstance(uid, str) or not uid or not self.session_id:
-                return                          # no durable uid -> no synthesized admission
             mode, turn_id = prepare_attach.SourceMode.UNKNOWN, uid
         else:
             self._trusted_turn_context = None

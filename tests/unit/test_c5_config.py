@@ -20,8 +20,9 @@ function is the single source of scenario code for both sides (no re-implementat
 the byte-comparison cannot be swapped). Method + key numbers: EVIDENCE.md.
 
 Voice semantics (WEFTCTX-06 phase 03, REQ-06-04): the config-level voice flags are gone
-AND the C1 contract voice fields (voice_enabled/mode_voice) are removed; voice resolves
-to legacy inline unless the SEPARATE per-turn host input ``chat_voice_mode`` is True —
+AND the C1 contract voice fields (voice_enabled/mode_voice) are removed; config-first
+(owner decision 2026-12-27 16:27 MSK): ``chat_voice_mode=True`` forces PREFETCH, every
+other case (False or absent, any source mode) follows ``context_prepare.mode_text`` —
 pinned here at the policy layer only.
 """
 import dataclasses
@@ -92,14 +93,15 @@ def test_c5_defaults_exact_and_safe():
 
 def test_no_hidden_activation_defaults_resolve_legacy_inline():
     """Default config (old config without context_prepare.* resolves to the same
-    defaults) = previous legacy behaviour for BOTH text and voice."""
+    defaults) = previous legacy behaviour for BOTH text and voice: config-first,
+    both resolve the default mode_text=inline (no hidden activation)."""
     pa = _prepare_attach()
     cfg = PluginConfig()  # no context_prepare.* overrides at all
     text = pa.resolve_policy(pa.SourceMode.EXPLICIT_TEXT, _policy_from_config(cfg))
     voice = pa.resolve_policy(pa.SourceMode.VOICE, _policy_from_config(cfg))
     assert text.mode is pa.AssemblyMode.INLINE and text.optional_allowed is False
     assert voice.mode is pa.AssemblyMode.INLINE and voice.optional_allowed is False
-    assert voice.reason == "voice_disabled_legacy_inline"
+    assert voice.reason == "mode_inline"
 
 
 # --- enum validation: unknown -> safe default + warning, never crash ------------
@@ -161,17 +163,18 @@ def test_policy_config_field_names_pinned_to_c1():
 
 
 @pytest.mark.parametrize("mode", MODES)
-def test_voice_without_chat_voice_mode_ignores_mode_text(mode):
-    """Policy layer (WEFTCTX-06 phase 03, REQ-06-04.1/3): source_mode=VOICE without a
-    literal chat_voice_mode=True -> voice is legacy inline for ANY mode_text."""
+def test_voice_without_chat_voice_mode_follows_mode_text(mode):
+    """Config-first (owner decision 2026-12-27 16:27 MSK): source_mode=VOICE WITHOUT
+    a chat_voice_mode=True flag follows mode_text like any other turn -- a legacy
+    host whose config says prefetch gets PREFETCH, inline gets INLINE."""
     pa = _prepare_attach()
     pc = pa.PolicyConfig(mode_text=mode)
     d = pa.resolve_policy(pa.SourceMode.VOICE, pc)
-    assert d.mode is pa.AssemblyMode.INLINE and d.optional_allowed is False
-    assert d.reason == "voice_disabled_legacy_inline"
+    assert d.mode is pa.AssemblyMode(mode)
+    assert d.optional_allowed is (mode in ("shadow", "prefetch"))
 
 
-def test_text_modes_resolve_and_unknown_source_is_legacy():
+def test_text_modes_resolve_and_unknown_source_follows_config():
     pa = _prepare_attach()
     for mode, optional in (("inline", False), ("shadow", True),
                            ("prefetch", True), ("off", False)):
@@ -182,30 +185,52 @@ def test_text_modes_resolve_and_unknown_source_is_legacy():
     pc = pa.PolicyConfig(mode_text="bogus")
     d = pa.resolve_policy(pa.SourceMode.EXPLICIT_TEXT, pc)
     assert d.mode is pa.AssemblyMode.INLINE and d.reason == "text_mode_unknown_legacy_inline"
+    # config-first: UNKNOWN source follows the config too (default = inline)
     d = pa.resolve_policy(pa.SourceMode.UNKNOWN, _policy_from_config(PluginConfig()))
-    assert d.mode is pa.AssemblyMode.INLINE and d.reason == "source_unknown_legacy_inline"
+    assert d.mode is pa.AssemblyMode.INLINE and d.reason == "mode_inline"
 
 
-def test_unknown_source_follows_mode_text_with_cvm_false():
-    """UNKNOWN tri-state (owner decision 2026-12-27): a LITERAL chat_voice_mode=False
-    (modern host, text turn -- the producer synthesizes a local UNKNOWN admission)
-    resolves `mode_text` like EXPLICIT_TEXT; chat_voice_mode=None (legacy host /
-    offline) stays legacy inline regardless of the config."""
+def test_config_first_mode_resolution_two_state():
+    """Config-first two-state policy (owner decision 2026-12-27 16:27 MSK):
+    chat_voice_mode=True -> FORCED PREFETCH; EVERY other case (False or None, any
+    source mode) -> the mode from context_prepare.mode_text. There is no separate
+    legacy-inline branch for UNKNOWN/VOICE without a chat_voice_mode flag."""
     pa = _prepare_attach()
+    # (a) cvm=None (legacy host): follows mode_text
+    d = pa.resolve_policy(pa.SourceMode.UNKNOWN,
+                          _policy_from_config(_cfg(context_prepare_mode_text="prefetch")), None)
+    assert d.mode is pa.AssemblyMode.PREFETCH and d.optional_allowed is True
+    assert d.reason == "mode_prefetch"
+    d = pa.resolve_policy(pa.SourceMode.UNKNOWN,
+                          _policy_from_config(_cfg(context_prepare_mode_text="inline")), None)
+    assert d.mode is pa.AssemblyMode.INLINE and d.optional_allowed is False
+    # cvm=False: follows mode_text
+    d = pa.resolve_policy(pa.SourceMode.UNKNOWN,
+                          _policy_from_config(_cfg(context_prepare_mode_text="prefetch")), False)
+    assert d.mode is pa.AssemblyMode.PREFETCH
+    # cvm=True: forced PREFETCH even with mode_text=inline
+    d = pa.resolve_policy(pa.SourceMode.EXPLICIT_TEXT,
+                          _policy_from_config(_cfg(context_prepare_mode_text="inline")), True)
+    assert d.mode is pa.AssemblyMode.PREFETCH and d.reason == "chat_voice_forced_prefetch"
+    # VOICE source: same config-first rule (no separate legacy-inline branch)
+    d = pa.resolve_policy(pa.SourceMode.VOICE,
+                          _policy_from_config(_cfg(context_prepare_mode_text="prefetch")), None)
+    assert d.mode is pa.AssemblyMode.PREFETCH
+    d = pa.resolve_policy(pa.SourceMode.VOICE,
+                          _policy_from_config(_cfg(context_prepare_mode_text="inline")), None)
+    assert d.mode is pa.AssemblyMode.INLINE
+    # every mode_text still resolves for UNKNOWN without cvm
     for mode, expected in (("inline", pa.AssemblyMode.INLINE),
                            ("shadow", pa.AssemblyMode.SHADOW),
                            ("prefetch", pa.AssemblyMode.PREFETCH),
                            ("off", pa.AssemblyMode.OFF)):
         d = pa.resolve_policy(pa.SourceMode.UNKNOWN,
-                              _policy_from_config(_cfg(context_prepare_mode_text=mode)), False)
+                              _policy_from_config(_cfg(context_prepare_mode_text=mode)), None)
         assert d.mode is expected, mode
-    # a bogus mode_text degrades to legacy inline, exactly as for EXPLICIT_TEXT
-    d = pa.resolve_policy(pa.SourceMode.UNKNOWN, pa.PolicyConfig(mode_text="bogus"), False)
-    assert d.mode is pa.AssemblyMode.INLINE and d.reason == "text_mode_unknown_legacy_inline"
-    # cvm=None (legacy host / offline): legacy inline even with mode_text=prefetch
-    d = pa.resolve_policy(pa.SourceMode.UNKNOWN,
-                          _policy_from_config(_cfg(context_prepare_mode_text="prefetch")), None)
-    assert d.mode is pa.AssemblyMode.INLINE and d.reason == "source_unknown_legacy_inline"
+    # a bogus mode_text degrades to legacy inline for every source/cvm combination
+    for src in (pa.SourceMode.EXPLICIT_TEXT, pa.SourceMode.UNKNOWN, pa.SourceMode.VOICE):
+        d = pa.resolve_policy(src, pa.PolicyConfig(mode_text="bogus"), None)
+        assert d.mode is pa.AssemblyMode.INLINE and d.reason == "text_mode_unknown_legacy_inline"
 
 
 # --- independence: B flag vs the C modes -----------------------------------------

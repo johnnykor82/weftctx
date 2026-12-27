@@ -15,8 +15,8 @@ truncation. Stage branch `stage-05/prepare-attach` only — no release, no tag.
   (the event id resolves with `fetch_event`). `0` keeps the previous output byte-identical;
   user/assistant replies and tail/seed messages outside `[WEFTCTX RECALL]` are never truncated.
 - `select_context(..., chat_voice_mode=None)` — explicit per-turn host input: `True` forces
-  `PREFETCH` regardless of `context_prepare_mode_text`; `False`/`None` keeps the ordinary
-  text-configured policy; `source_mode=VOICE` alone does not enable the fast path.
+  `PREFETCH` regardless of `context_prepare_mode_text`; in every other case (`False` or
+  absent, any source mode) the mode follows `context_prepare_mode_text`.
 
 ### Fixed
 
@@ -30,11 +30,13 @@ truncation. Stage branch `stage-05/prepare-attach` only — no release, no tag.
   restored-conversation forms, and the conversation index also registers each row's `api_content`
   substitution. Keys keep their uid prefix across restores, removing the false `host_drift`
   rebuilds on the first turn after every restore.
-- Desktop text turns (`source_mode=unknown`, no `trusted_admission`) now follow
-  `context_prepare.mode_text` instead of always falling back to legacy inline: the modern host
-  always passes `chat_voice_mode` as a literal bool (`False` = text turn), which lets WeftCtx
-  synthesize a local `unknown` admission (`turn_id` = host `message_uid`). Legacy hosts (no
-  `chat_voice_mode`) stay legacy inline; `source_mode=voice` still never enables the fast mode.
+- Config-first mode resolution (owner decision 2026-12-27 16:27 MSK, supersedes the
+  tri-state): `chat_voice_mode=True` forces `PREFETCH`; in every other case (`False` or
+  absent — legacy hosts included) the mode follows `context_prepare.mode_text`, whatever the
+  source mode. A local `unknown` admission is synthesized from `message_uid` whenever the
+  host supplies no trusted admission and a durable uid exists. With no admitted turn the
+  mode still follows `mode_text`; only `prefetch` falls back to inline
+  (`no_trusted_turn_prefetch_fallback_inline`), never a prefetch dead-end.
   Owner decision 2026-12-27 (no separate spec; recorded here).
 
 ### Removed

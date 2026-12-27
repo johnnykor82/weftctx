@@ -476,7 +476,9 @@ def test_rebuild_boundary_ready_packet_invalidated_strict(cleanup, tmp_path):
     assert res.reason in ("anchor_changed", "cycle_changed")
     host.engine._trusted_turn_context = live
     host.engine._prepared_packet = packet
-    u = _user(0, words=800, uid="u_next")
+    # no message_uid: the injected context is the ONLY turn source here; a
+    # uid-bearing message would trigger the C10 producer's own synthesis
+    u = _user(0, words=800)
     sent = _select(host, [u], u, admission=None)   # first call -> rebuild site
     traces = _prefetch_traces(host.engine)
     assert traces and all(t.get("canonical_attached") is not True for t in traces)
@@ -512,7 +514,9 @@ def test_rebuild_site_confirmed_apply_carries_n_plus_1_note(cleanup, tmp_path):
     assert res.status is AttachStatus.FULL and res.generation
     host.engine._trusted_turn_context = live
     host.engine._prepared_packet = packet
-    u = _user(0, words=800, uid="u_next")
+    # no message_uid: the injected context is the ONLY turn source here; a
+    # uid-bearing message would trigger the C10 producer's own synthesis
+    u = _user(0, words=800)
     sent = _select(host, [u], u, admission=None)   # first call -> rebuild site
     traces = _prefetch_traces(host.engine)
     assert any(t.get("canonical_attached") is True and t.get("commit") == "committed"

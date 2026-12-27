@@ -22,7 +22,9 @@ import pytest
 
 from weftctx_plugin.adapters.dummy import DummyHost
 from weftctx_plugin.config import PluginConfig
-from weftctx_plugin.weftctx.prepare_attach import PreparedPacket, TurnContext, prepare
+from weftctx_plugin.weftctx.prepare_attach import (
+    AssemblyMode, PreparedPacket, TurnContext, prepare,
+)
 
 WINDOW = 20_000
 WM = {"assembly_high_watermark_tokens": 800, "assembly_low_watermark_tokens": 600,
@@ -173,23 +175,29 @@ def _spy_prepare(monkeypatch):
     return calls
 
 
-# --- AC-05-50a: absent/unknown metadata -> no capture, legacy inline --------------------
+# --- AC-05-50a: unknown metadata -> clear; absent metadata -> config-first synthesis -----
 
-def test_c10_absent_metadata_no_capture_legacy_inline(cleanup, tmp_path):
+def test_c10_absent_metadata_synthesizes_with_prefetch_config(cleanup, tmp_path):
+    """Config-first (owner decision 2026-12-27 16:27 MSK): a LEGACY host that
+    passes no trusted admission AND no chat_voice_mode (None) still gets a
+    synthesized LOCAL UNKNOWN admission when a durable message_uid exists -- the
+    turn then follows mode_text (here prefetch -> the producer engages)."""
     clock = Clock()
     host = _host(tmp_path / "absent.db", clock)
     cleanup(host)
     eng = host.engine
     u = _user(0, words=800, uid="u1")
-    calls = []
-    orig_gather = eng._gather_retrieval
-    eng._gather_retrieval = lambda msg: (calls.append(msg), orig_gather(msg))[1]
-    _select(host, [u], u, admission=None)             # legacy host: no metadata
-    assert eng._trusted_turn_context is None
+    _select(host, [u], u, admission=None)             # legacy host: no metadata, no cvm
+    tc = eng._trusted_turn_context
+    assert isinstance(tc, TurnContext)
+    assert tc.source_mode.value == "unknown"          # honest: synthesized, never EXPLICIT_TEXT
+    assert tc.chat_voice_mode is None                 # legacy host: cvm untouched
+    assert tc.durable_uid == "u1" and tc.turn_id == "u1"
+    rows = _admission_rows(eng.store)
+    assert len(rows) == 1 and rows[0][1] == "u1" and rows[0][2] == "unknown"
+    # first admitted turn, no packet yet -> the typed absent path (not legacy inline)
     assert eng._prepared_packet is None
-    assert _admission_rows(eng.store) == []            # no durable admission
-    # the legacy synchronous inline recall path is untouched
-    assert calls, "legacy inline path must still run its synchronous retrieval"
+    assert any(t.get("outcome") == "packet_absent_tail_only" for t in _prefetch_traces(eng))
 
 
 def test_c10_unknown_metadata_clears_and_never_captures(cleanup, tmp_path, monkeypatch):
@@ -205,11 +213,18 @@ def test_c10_unknown_metadata_clears_and_never_captures(cleanup, tmp_path, monke
                 "voice", 42):                                   # not a mapping
         _select(host, [u], u, admission=bad)
         assert eng._trusted_turn_context is None
-    # trust is NEVER inferred from the message text (REQ-05-50 / AC-05-50b)
+    # trust is NEVER inferred from the message text (REQ-05-50 / AC-05-50b):
+    # a voice-looking message with NO admission synthesizes the honest UNKNOWN
+    # classification from its uid, but with mode_text=inline the producer stays
+    # out (the text never forces the fast mode)
+    host_inline = _host(tmp_path / "unknown_inline.db", clock,
+                        context_prepare_mode_text="inline")
+    cleanup(host_inline)
+    eng2 = host_inline.engine
     voiced = {"role": "user", "content": "VOICE MODE voice voice speech", "message_uid": "u2"}
-    _select(host, [voiced], voiced, admission=None)
-    assert eng._trusted_turn_context is None
-    assert _admission_rows(eng.store) == []
+    _select(host_inline, [voiced], voiced, admission=None)
+    assert eng2._trusted_turn_context is None
+    assert _admission_rows(eng2.store) == []
 
 
 def test_c10_trusted_uid_required(cleanup, tmp_path):
@@ -248,10 +263,10 @@ def test_c10_trusted_admission_sets_typed_context_and_admits(cleanup, tmp_path):
 def test_c10_voice_text_voice_per_turn_classification(cleanup, tmp_path):
     """AC-05-50c: voice->text->voice in ONE chat -- the classification is
     per-turn from the admission metadata, never a global cross-turn flag.
-    WEFTCTX-06 phase 01: the voice config flags are removed, so a VOICE turn
-    resolves to legacy inline -- the producer stays out (context cleared, no
-    admission row), while each explicit_text turn is captured per-turn again
-    after the voice turn (no sticky cross-turn flag)."""
+    Config-first (owner decision 2026-12-27 16:27 MSK): source_mode no longer
+    gates the mode -- with mode_text=prefetch EVERY turn (voice included) is
+    captured per-turn with its honest classification, and no sticky cross-turn
+    flag survives a turn."""
     clock = Clock()
     host = _host(tmp_path / "v2v.db", clock)
     cleanup(host)
@@ -262,17 +277,13 @@ def test_c10_voice_text_voice_per_turn_classification(cleanup, tmp_path):
         u = _user(i, words=800 if i == 0 else 20, uid=f"u{i+1}")
         hist.append(u)
         _select(host, list(hist), u, admission=_admission(mode, tid))
-        if mode == "explicit_text":
-            assert eng._trusted_turn_context is not None, f"turn {i}"
-            assert eng._trusted_turn_context.source_mode.value == mode, f"turn {i}"
-        else:
-            # voice -> legacy inline: the producer cleared the context
-            assert eng._trusted_turn_context is None, f"turn {i}"
+        assert eng._trusted_turn_context is not None, f"turn {i}"
+        assert eng._trusted_turn_context.source_mode.value == mode, f"turn {i}"
         _complete(host, list(hist), status="completed", saved=True)
         hist.append({"role": "assistant", "content": f"answer {i}"})
-    # only the explicit_text turns reach the durable admission CAS
+    # every turn reaches the durable admission CAS with its own classification
     modes = [r[2] for r in _admission_rows(eng.store)]
-    assert modes == ["explicit_text", "explicit_text"]
+    assert modes == ["explicit_text", "voice", "explicit_text"]
 
 
 # --- WEFTCTX-06 REQ-06-04 / AC-06-04: chat_voice_mode forces PREFETCH -------------------
@@ -323,17 +334,29 @@ def test_c10_chat_voice_mode_true_voice_turn_also_prefetch(cleanup, tmp_path):
     assert len(_admission_rows(eng.store)) == 1
 
 
-def test_c10_chat_voice_mode_false_voice_source_stays_legacy_inline(cleanup, tmp_path):
-    """AC-06-04: chat_voice_mode=False + source_mode=VOICE -> NOT prefetch: the
-    producer stays out (legacy inline), even though the text config says prefetch."""
+def test_c10_chat_voice_mode_false_voice_source_follows_mode_text(cleanup, tmp_path):
+    """Config-first (owner decision 2026-12-27 16:27 MSK): chat_voice_mode=False +
+    source_mode=VOICE -> the mode follows mode_text (prefetch here), so the turn IS
+    captured; with mode_text=inline the producer stays out."""
     clock = Clock()
     host = _host(tmp_path / "cv_false.db", clock)   # fixture default mode_text=prefetch
     cleanup(host)
     eng = host.engine
     u = _user(0, words=800, uid="u1")
     _select(host, [u], u, admission=_admission("voice", "t1"), chat_voice_mode=False)
-    assert eng._trusted_turn_context is None
-    assert _admission_rows(eng.store) == []
+    tc = eng._trusted_turn_context
+    assert isinstance(tc, TurnContext)
+    assert tc.source_mode.value == "voice" and tc.chat_voice_mode is False
+    assert len(_admission_rows(eng.store)) == 1
+
+    host_inline = _host(tmp_path / "cv_false_inline.db", clock,
+                        context_prepare_mode_text="inline")
+    cleanup(host_inline)
+    eng2 = host_inline.engine
+    u2 = _user(1, words=800, uid="u1")
+    _select(host_inline, [u2], u2, admission=_admission("voice", "t1"), chat_voice_mode=False)
+    assert eng2._trusted_turn_context is None
+    assert _admission_rows(eng2.store) == []
 
 
 def test_c10_explicit_unknown_after_trusted_clears_context(cleanup, tmp_path):
@@ -352,7 +375,7 @@ def test_c10_explicit_unknown_after_trusted_clears_context(cleanup, tmp_path):
     assert eng._trusted_turn_context is None
 
 
-# --- owner decision 2026-12-27: absent admission + literal chat_voice_mode (tri-state) ---
+# --- owner decision 2026-12-27 (config-first): absent admission + any chat_voice_mode ----
 
 def test_c10_modern_host_absent_admission_synthesizes_unknown(cleanup, tmp_path):
     """The modern host always passes chat_voice_mode as a literal bool (False =
@@ -380,40 +403,93 @@ def test_c10_modern_host_absent_admission_synthesizes_unknown(cleanup, tmp_path)
                and t.get("canonical_attached") is False for t in _prefetch_traces(eng))
 
 
-def test_c10_legacy_host_none_cvm_untouched_with_prefetch_config(cleanup, tmp_path):
-    """Tri-state (c): a legacy host / offline caller passes NO chat_voice_mode
-    (None) -- fail-closed stays: even with mode_text=prefetch nothing is
-    captured, no admission row, the legacy synchronous inline path runs."""
+def test_c10_legacy_host_none_cvm_synthesizes_with_prefetch_config(cleanup, tmp_path):
+    """Config-first (owner decision 2026-12-27 16:27 MSK): a legacy host / offline
+    caller passes NO chat_voice_mode (None) -- the turn is STILL synthesized from
+    the durable message_uid and follows mode_text (prefetch -> the producer
+    engages; the legacy-inline fail-closed branch is gone)."""
     clock = Clock()
     host = _host(tmp_path / "legacycvm.db", clock)   # mode_text=prefetch
     cleanup(host)
     eng = host.engine
     u = _user(0, words=800, uid="u1")
-    calls = []
-    orig_gather = eng._gather_retrieval
-    eng._gather_retrieval = lambda msg: (calls.append(msg), orig_gather(msg))[1]
     _select(host, [u], u, admission=None, chat_voice_mode=None)
-    assert eng._trusted_turn_context is None
-    assert eng._prepared_packet is None
-    assert _admission_rows(eng.store) == []
-    assert calls, "legacy inline path must still run its synchronous retrieval"
-    assert _prefetch_traces(eng) == []
+    tc = eng._trusted_turn_context
+    assert isinstance(tc, TurnContext)
+    assert tc.source_mode.value == "unknown" and tc.chat_voice_mode is None
+    assert tc.durable_uid == "u1" and tc.turn_id == "u1"
+    assert eng._prepared_packet is None               # first turn: no packet yet
+    assert len(_admission_rows(eng.store)) == 1
+    assert any(t.get("outcome") == "packet_absent_tail_only" for t in _prefetch_traces(eng))
 
 
-def test_c10_cvm_true_without_admission_stays_legacy(cleanup, tmp_path):
-    """chat_voice_mode=True WITHOUT a trusted payload is NOT synthesized: the
-    voice path stays exactly as before (the producer only synthesizes for a
-    literal False -- a text turn)."""
+def test_c10_cvm_true_without_admission_synthesizes_and_prefetches(cleanup, tmp_path):
+    """Config-first (owner decision 2026-12-27 16:27 MSK): chat_voice_mode=True
+    WITHOUT a trusted payload IS synthesized (uid present) and forces PREFETCH --
+    the voice fast path works for a host that sends no admission metadata."""
     clock = Clock()
-    host = _host(tmp_path / "cvtrue.db", clock)   # mode_text=prefetch
+    host = _host(tmp_path / "cvtrue.db", clock, context_prepare_mode_text="inline")
     cleanup(host)
     eng = host.engine
     u = _user(0, words=800, uid="u1")
     _select(host, [u], u, admission=None, chat_voice_mode=True)
-    assert eng._trusted_turn_context is None
-    assert eng._trusted_turn is None
+    tc = eng._trusted_turn_context
+    assert isinstance(tc, TurnContext)
+    assert tc.source_mode.value == "unknown"          # honest synthesized classification
+    assert tc.chat_voice_mode is True
+    assert len(_admission_rows(eng.store)) == 1
+    # forced PREFETCH even with mode_text=inline (the config would NOT engage)
+    assert any(t.get("outcome") == "packet_absent_tail_only" for t in _prefetch_traces(eng))
+
+
+def test_c10_no_uid_host_with_prefetch_config_is_not_a_dead_end(cleanup, tmp_path):
+    """Dead-end guard (recon Q2): a host WITHOUT a durable message_uid gets no
+    synthesized admission -- the config-first decision is PREFETCH, but with no
+    admitted context the packet pipeline cannot run, so ONLY prefetch falls back
+    to INLINE (`no_trusted_turn_prefetch_fallback_inline`): the synchronous
+    recall path keeps running, no prefetch trace is produced."""
+    clock = Clock()
+    host = _host(tmp_path / "noudid_prefetch.db", clock)   # fixture default mode_text=prefetch
+    cleanup(host)
+    eng = host.engine
+    calls = []
+    orig_gather = eng._gather_retrieval
+    eng._gather_retrieval = lambda msg: (calls.append(msg), orig_gather(msg))[1]
+    u = _user(0, words=800)                         # NO message_uid
+    _select(host, [u], u, admission=None)
+    assert eng._trusted_turn_context is None        # no uid -> no synthesized admission
     assert _admission_rows(eng.store) == []
+    decision = eng.sawtooth._current_prepare_decision
+    assert decision.mode is AssemblyMode.INLINE
+    assert decision.reason == "no_trusted_turn_prefetch_fallback_inline"
+    assert calls, "the synchronous inline retrieval must keep running (no dead-end)"
     assert _prefetch_traces(eng) == []
+
+
+def test_c10_off_config_producer_path_suppresses_recall(cleanup, tmp_path):
+    """Config-first + off (owner decision 2026-12-27 16:27 MSK): a host WITH a
+    durable uid and NO trusted admission synthesizes the turn, the policy resolves
+    OFF -> the producer stays out and clears the context -> the shared decision
+    comes from mode_text (OFF, literally): no synchronous gather, no prefetch
+    trace, no recall in the prompt."""
+    clock = Clock()
+    host = _host(tmp_path / "off_prod.db", clock, context_prepare_mode_text="off")
+    cleanup(host)
+    eng = host.engine
+    calls = []
+    orig_gather = eng._gather_retrieval
+    eng._gather_retrieval = lambda msg: (calls.append(msg), orig_gather(msg))[1]
+    u = _user(0, words=800, uid="u1")
+    sent = _select(host, [u], u, admission=None)
+    assert eng._trusted_turn_context is None        # synthesis -> OFF -> producer out
+    assert _admission_rows(eng.store) == []
+    decision = eng.sawtooth._current_prepare_decision
+    assert decision.mode is AssemblyMode.OFF and decision.optional_allowed is False
+    assert decision.reason == "mode_off"
+    assert calls == [], "off is a deliberate suppression: no synchronous gather"
+    assert _prefetch_traces(eng) == []
+    joined = json.dumps(sent or [], ensure_ascii=False)
+    assert "[WEFTCTX RECALL]" not in joined
 
 
 def test_c10_synthesized_unknown_end_to_end_two_turns(cleanup, tmp_path):
@@ -456,6 +532,104 @@ def test_c10_synthesized_unknown_end_to_end_two_turns(cleanup, tmp_path):
     assert "MEMORY-MARKER-EV1" in joined
     assert "[WEFTCTX RECALL]" in joined or "[RETRIEVED CONTEXT]" in joined
     # exactly ONE durable confirmed generation commit
+    gen = _gen_rows(eng.store)
+    assert len(gen) == 1 and gen[0][1] in ("full", "partial")
+
+
+def test_c10_legacy_host_none_cvm_end_to_end_two_turns(cleanup, tmp_path):
+    """Config-first (owner decision 2026-12-27 16:27 MSK), FULL chain for a LEGACY
+    host: NO trusted admission AND NO chat_voice_mode (None) -- the producer
+    synthesizes from message_uid, mode_text=prefetch drives the prepare-job, and
+    turn 2 binds + applies the packet (marker refs in the prompt)."""
+    clock = Clock()
+    host = _host(tmp_path / "lege2e.db", clock)
+    cleanup(host)
+    eng = host.engine
+    _seed_indexed(eng, eng.session_id, "ev_marker2", "MEMORY-MARKER-EV2 alpha content")
+    u1 = _user(0, words=800, uid="u1")
+    _select(host, [u1], u1, admission=None)          # legacy host: no metadata, no cvm
+    _complete(host, [u1], status="completed", saved=True)
+    assert eng.wait_for_prepare_job(timeout=10)
+    assert eng._prepared_packet is not None
+    packet = eng._prepared_packet
+    assert packet.source.source_uid == "u1" and packet.source.source_ordinal == 1
+    assert eng._trusted_turn_context is None         # turn resolved
+    u2 = _user(1, uid="u2")
+    hist = [u1, {"role": "assistant", "content": "answer 0"}, u2]
+    sent2 = _select(host, hist, u2, admission=None)  # cvm stays None
+    tc = eng._trusted_turn_context
+    assert isinstance(tc, TurnContext)               # synthesized from u2's uid
+    assert tc.source_mode.value == "unknown" and tc.chat_voice_mode is None
+    assert tc.durable_uid == "u2" and tc.admission_ordinal == 2 and tc.predecessor_uid == "u1"
+    rows = _admission_rows(eng.store)
+    assert len(rows) == 2 and rows[1][4] is not None      # bound_json at ordinal 2
+    traces = _prefetch_traces(eng)
+    assert any(t.get("canonical_attached") is True and t.get("commit") == "committed"
+               for t in traces)
+    joined = json.dumps(sent2 or [], ensure_ascii=False)
+    assert "MEMORY-MARKER-EV2" in joined
+    assert "[WEFTCTX RECALL]" in joined or "[RETRIEVED CONTEXT]" in joined
+    gen = _gen_rows(eng.store)
+    assert len(gen) == 1 and gen[0][1] in ("full", "partial")
+
+
+def test_synthesized_retry_no_catchup_then_successor_commits(cleanup, tmp_path):
+    """Producer-driven retry / no-catchup (replaces the c6a consumer-injection
+    retry test, obsolete after config-first synthesis; owner ANSWER Q2):
+    turn 1 (uid u1, admission=None) is synthesized + committed -> the prepare-job
+    builds the packet for the committed head (ordinal 1, uid u1). Re-presenting
+    the SAME uid (retry) is hard-refused at the durable CAS
+    (`uid_reused_different_ordinal`: a uid never reappears at another ordinal) --
+    the producer fails closed, the turn drops to the inline fallback
+    (`no_trusted_turn_prefetch_fallback_inline`), and the packet is NEVER caught
+    up: no second admission row, no consult, no canonical attach. The NEXT new
+    uid (ordinal 2 = the packet's immediate successor) is the only turn that
+    binds it: exactly ONE canonical commit, refs + `[WEFTCTX RECALL]` in the
+    prompt."""
+    clock = Clock()
+    host = _host(tmp_path / "synth_retry.db", clock)
+    cleanup(host)
+    eng = host.engine
+    _seed_indexed(eng, eng.session_id, "ev_marker_r", "MEMORY-MARKER-EV3 alpha content")
+    # turn 1: synthesized UNKNOWN admission at ordinal 1
+    u1 = _user(0, words=800, uid="u1")
+    _select(host, [u1], u1, admission=None)
+    tc = eng._trusted_turn_context
+    assert isinstance(tc, TurnContext)
+    assert tc.admission_ordinal == 1 and tc.durable_uid == "u1"
+    # committed -> the prepare-job builds the packet for the committed head
+    _complete(host, [u1], status="completed", saved=True)
+    assert eng.wait_for_prepare_job(timeout=10)
+    assert eng._prepared_packet is not None
+    assert eng._prepared_packet.source.source_uid == "u1"
+    assert eng._prepared_packet.source.source_ordinal == 1
+    # RETRY: the same uid re-presented -- hard-refused, no catch-up
+    retry = [u1, {"role": "assistant", "content": "answer 0"},
+             _user(0, words=800, uid="u1")]
+    traces_before = len(_prefetch_traces(eng))
+    _select(host, retry, retry[-1], admission=None)
+    assert eng._trusted_turn_context is None            # CAS refusal -> fail closed
+    assert eng.sawtooth._current_prepare_decision.reason == \
+        "no_trusted_turn_prefetch_fallback_inline"      # inline fallback, no pipeline
+    rows = _admission_rows(eng.store)
+    assert len(rows) == 1 and rows[0][1] == "u1"        # NO second admission row
+    traces = _prefetch_traces(eng)
+    assert len(traces) == traces_before                 # NO new consult for the retry
+    assert not any(t.get("canonical_attached") is True for t in traces)
+    # turn 3: the NEXT new uid -- ordinal 2 = immediate successor -> binds the packet
+    u3 = _user(1, uid="u_late")
+    chat3 = retry + [{"role": "assistant", "content": "ok"}, u3]
+    sent3 = _select(host, chat3, u3, admission=None)
+    tc3 = eng._trusted_turn_context
+    assert isinstance(tc3, TurnContext)
+    assert tc3.admission_ordinal == 2 and tc3.durable_uid == "u_late"
+    assert tc3.predecessor_uid == "u1"
+    traces = _prefetch_traces(eng)
+    assert sum(1 for t in traces if t.get("canonical_attached") is True
+               and t.get("commit") == "committed") == 1     # EXACTLY one commit
+    joined = json.dumps(sent3 or [], ensure_ascii=False)
+    assert "MEMORY-MARKER-EV3" in joined
+    assert "[WEFTCTX RECALL]" in joined or "[RETRIEVED CONTEXT]" in joined
     gen = _gen_rows(eng.store)
     assert len(gen) == 1 and gen[0][1] in ("full", "partial")
 

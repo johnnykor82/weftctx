@@ -28,7 +28,7 @@ from . import router as _router
 from . import topic as topic_mod
 from .attach_deadline import AttachDeadline
 from .prepare_attach import (
-    AssemblyMode, AttachStatus, PolicyConfig, PreparedPacket, SourceMode,
+    AssemblyMode, AttachStatus, PolicyConfig, PolicyDecision, PreparedPacket, SourceMode,
     TurnContext, materialize_override, resolve_policy, try_attach,
 )
 
@@ -392,7 +392,8 @@ class SawtoothAssembler:
         # SPEC-WEFTCTX-05 C6a: ONE shared policy decision (C1 resolve_policy) for BOTH
         # actual optional-retrieval sites -- reuse (new user header -> _turn_recall) and
         # rebuild (_rebuild -> _retrieve). Resolved once per call from the trusted typed
-        # host context + C5 config; absent/unknown/untrusted -> legacy inline.
+        # host context + C5 config; absent context -> config-first (prefetch
+        # falls back to INLINE — no packet pipeline without an admitted turn).
         self._current_prepare_decision = self._resolve_prepare_decision()
         # SPEC-WEFTCTX-06 REQ-06-02: bind uids by identity (host uid first, unique
         # conversation identity match otherwise) — NOT by len(...)/position.
@@ -729,17 +730,27 @@ class SawtoothAssembler:
 
         The ONLY trust source is the typed trusted host TurnContext injected on the
         engine (production capture is C10; tests inject a mock typed trusted host
-        context). Absent / not a TurnContext / unknown source_mode ->
-        SourceMode.UNKNOWN -> legacy inline. Trust is NEVER inferred from message
+        context). Trust is NEVER inferred from message
         text, profile, or env (ADR-C-01); no parallel source metadata (C10).
 
         WEFTCTX-06 REQ-06-04: the SEPARATE per-turn host input `chat_voice_mode`
         (TurnContext field) also feeds the decision -- True forces PREFETCH even
-        when mode_text=inline; absent/False keeps the text-configured behaviour."""
+        when mode_text=inline; absent/False keeps the text-configured behaviour.
+
+        Config-first (owner decision 2026-12-27 16:27 MSK): with NO typed trusted
+        turn (host without a durable message_uid, or the producer cleared the
+        context) the mode comes from `mode_text` too -- inline/shadow/off apply
+        literally; ONLY prefetch falls back to INLINE
+        (`no_trusted_turn_prefetch_fallback_inline`), because the packet pipeline
+        cannot run without an admitted context (dead-end guard)."""
         tc = getattr(self.engine, "_trusted_turn_context", None)
-        source_mode = tc.source_mode if isinstance(tc, TurnContext) else SourceMode.UNKNOWN
-        chat_voice_mode = tc.chat_voice_mode if isinstance(tc, TurnContext) else None
-        return resolve_policy(source_mode, self._prepare_policy_config(), chat_voice_mode)
+        if not isinstance(tc, TurnContext):
+            decision = resolve_policy(SourceMode.UNKNOWN, self._prepare_policy_config(), None)
+            if decision.mode is AssemblyMode.PREFETCH:
+                return PolicyDecision(AssemblyMode.INLINE, False,
+                                      "no_trusted_turn_prefetch_fallback_inline")
+            return decision
+        return resolve_policy(tc.source_mode, self._prepare_policy_config(), tc.chat_voice_mode)
 
     def _optional_mode_active(self) -> bool:
         """True when the shared decision is an explicitly enabled optional mode

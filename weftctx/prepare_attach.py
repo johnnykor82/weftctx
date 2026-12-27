@@ -73,7 +73,8 @@ class SourceMode(enum.Enum):
 
     Captured from trusted Gateway/Hermes per-turn metadata BEFORE ``_voice_turn_pending``
     is consumed (C10). Never inferred from message text, profile, or env (ADR-C-01).
-    Missing/unknown/old host -> ``UNKNOWN`` -> legacy inline behaviour.
+    Since the config-first policy (owner decision 2026-12-27) this classification no
+    longer gates the mode: every non-voice-forced turn resolves ``mode_text``.
     """
     EXPLICIT_TEXT = "explicit_text"
     VOICE = "voice"
@@ -267,32 +268,23 @@ def resolve_policy(source_mode: SourceMode, config: PolicyConfig,
                    chat_voice_mode: Optional[bool] = None) -> PolicyDecision:
     """Resolve the effective mode + whether optional retrieval may run.
 
-    WEFTCTX-06 REQ-06-04: the fast voice mode is driven by ``chat_voice_mode`` --
-    a SEPARATE per-turn host input, NOT ``source_mode``. ``chat_voice_mode=True``
-    -> FORCED ``PREFETCH`` regardless of ``mode_text``/source mode. False/None ->
-    the ordinary text configuration: EXPLICIT_TEXT resolves ``mode_text``; VOICE
-    without a literal chat-voice flag stays **legacy inline** (``source_mode``
-    alone never enables the fast mode). UNKNOWN is tri-state (owner decision
-    2026-12-27): with a LITERAL ``chat_voice_mode=False`` the
-    modern host proved a text turn without a trusted admission, so a synthesized
-    local UNKNOWN admission follows ``mode_text`` like EXPLICIT_TEXT; with
-    ``chat_voice_mode=None`` (legacy host / offline) UNKNOWN stays legacy inline.
-    An explicitly enabled ``off`` is a deliberate optional-memory suppression --
-    not a silent default and not golden-equal to inline retrieval.
+    CONFIG-FIRST two-state policy (owner decision 2026-12-27 16:27 MSK, supersedes
+    the tri-state): ``chat_voice_mode=True`` -> FORCED ``PREFETCH`` regardless of
+    ``mode_text``/source mode. In EVERY other case (``False`` or absent/None, any
+    ``source_mode``) the mode follows the ``context_prepare.mode_text``
+    configuration: a legacy host that passes no chat-voice setting resolves its
+    config exactly like a modern text turn (prefetch -> PREFETCH, inline ->
+    INLINE, shadow -> SHADOW, off -> OFF); an unparseable/unknown ``mode_text``
+    degrades to INLINE (``text_mode_unknown_legacy_inline``). ``source_mode`` is
+    accepted for call compatibility but no longer gates the mode. An explicitly
+    enabled ``off`` is a deliberate optional-memory suppression -- not a silent
+    default and not golden-equal to inline retrieval.
     """
     if chat_voice_mode is True:
         return PolicyDecision(AssemblyMode.PREFETCH, True, "chat_voice_forced_prefetch")
-    if source_mode is SourceMode.VOICE:
-        # REQ-06-04.1/3: source_mode=VOICE alone does NOT enable the fast mode.
-        return PolicyDecision(AssemblyMode.INLINE, False, "voice_disabled_legacy_inline")
-    if source_mode is SourceMode.EXPLICIT_TEXT or (
-            source_mode is SourceMode.UNKNOWN and chat_voice_mode is False):
-        mode = AssemblyMode.parse(config.mode_text)
-        if mode is None:
-            return PolicyDecision(AssemblyMode.INLINE, False, "text_mode_unknown_legacy_inline")
-    else:  # UNKNOWN + chat_voice_mode=None -> legacy inline (legacy host / offline)
-        return PolicyDecision(AssemblyMode.INLINE, False, "source_unknown_legacy_inline")
-
+    mode = AssemblyMode.parse(config.mode_text)
+    if mode is None:
+        return PolicyDecision(AssemblyMode.INLINE, False, "text_mode_unknown_legacy_inline")
     optional_allowed = mode in (AssemblyMode.SHADOW, AssemblyMode.PREFETCH)
     return PolicyDecision(mode, optional_allowed, f"mode_{mode.value}")
 

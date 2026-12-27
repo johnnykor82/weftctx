@@ -176,17 +176,20 @@ def test_explicit_inline_mode_legacy_unchanged(cleanup, tmp_path):
     assert len(spy) >= 1
 
 
-def test_unknown_source_mode_legacy_inline(cleanup, tmp_path):
-    """Trusted context but source_mode=UNKNOWN -> legacy inline even with prefetch
-    (tri-state (c): no literal chat_voice_mode -- legacy host / offline)."""
+def test_unknown_source_mode_follows_mode_text_without_cvm(cleanup, tmp_path):
+    """Config-first (owner decision 2026-12-27 16:27 MSK): a trusted context with
+    source_mode=UNKNOWN and NO chat_voice_mode (legacy host) follows mode_text --
+    with mode_text=prefetch the turn routes to the consult (no legacy-inline
+    UNKNOWN branch remains)."""
     clock = Clock()
     host = _host(tmp_path / "c.db", clock, context_prepare_mode_text="prefetch")
     cleanup(host)
     host.engine._trusted_turn_context = _tc(source_mode=SourceMode.UNKNOWN)
     spy = _spy_gather(host.engine)
     _run(host, clock, 2)
-    assert len(spy) >= 1
-    assert _prefetch_traces(host.engine) == []  # no optional consult at all
+    assert spy == []                                   # consult path, not synchronous gather
+    traces = _prefetch_traces(host.engine)
+    assert traces and all(t.get("outcome") == "packet_absent_tail_only" for t in traces)
 
 
 def test_unknown_cvm_false_prefetch_runs_consult(cleanup, tmp_path):
@@ -224,19 +227,20 @@ def test_unknown_cvm_false_off_suppresses(cleanup, tmp_path):
     assert _prefetch_traces(host.engine) == []         # suppression, not a fallback
 
 
-def test_voice_legacy_inline(cleanup, tmp_path):
-    """Voice -> legacy inline (WEFTCTX-06 phase 03, REQ-06-04.1/3: the voice
-    flags are gone from config AND from the C1 contract; source_mode=VOICE alone
-    keeps voice on the synchronous path -- only the per-turn chat_voice_mode
-    input forces PREFETCH)."""
+def test_voice_follows_mode_text_without_cvm(cleanup, tmp_path):
+    """Config-first (owner decision 2026-12-27 16:27 MSK): source_mode=VOICE
+    WITHOUT chat_voice_mode follows mode_text -- with mode_text=prefetch a voice
+    turn routes to the consult; only a literal chat_voice_mode=True forces
+    PREFETCH against an inline config."""
     clock = Clock()
     host = _host(tmp_path / "d.db", clock, context_prepare_mode_text="prefetch")
     cleanup(host)
     host.engine._trusted_turn_context = _tc(source_mode=SourceMode.VOICE)
     spy = _spy_gather(host.engine)
     _run(host, clock, 2)
-    assert len(spy) >= 1
-    assert _prefetch_traces(host.engine) == []
+    assert spy == []                                   # consult path, not synchronous gather
+    traces = _prefetch_traces(host.engine)
+    assert traces and all(t.get("outcome") == "packet_absent_tail_only" for t in traces)
 
 
 # --- 2. shadow = the same canonical bytes/state as inline -------------------------------
@@ -885,48 +889,10 @@ def test_topic_switch_early_rebuild_fires_in_default_mode(cleanup, tmp_path):
 
 
 # --- 11. coverage fix1 (C6 full review): retry / resume in PREFETCH ----------------------
-
-def test_prefetch_retry_same_ordinal_uid_idempotent_no_catchup(cleanup, tmp_path):
-    """Blocker 3: retry/resume of an admitted turn in prefetch. The retried turn keeps
-    the SAME ordinal+UID+predecessor (idempotent admission); the re-presented turn --
-    with its durable uid bound at admission, a new admitted occurrence -- consults
-    again and the claim succeeds again by ordinal+predecessor: no heavy gather, no
-    duplicate/canonical (re-)application (candidate-only throughout). After the
-    attempt's terminal outcome (cancelled/failed), the NEXT admitted turn (ordinal +2,
-    predecessor = the failed attempt) must NOT catch up the stale packet."""
-    clock = Clock()
-    host = _host(tmp_path / "retry.db", clock, context_prepare_mode_text="prefetch")
-    cleanup(host)
-    packet = _ready_packet()  # prepared for committed turn ordinal 1 (uid u0)
-    host.engine._prepared_packet = packet
-    host.engine._trusted_turn_context = _live_for(packet)  # ordinal 2, uid u_next, pred u0
-    spy = _spy_gather(host.engine)
-    # attempt 1: rebuild-site consult -- claim by ordinal+predecessor
-    chat = [_big_user(0, words=800)]
-    clock.t += 30.0
-    sent1 = host.call(list(chat))
-    # RETRY of the same admitted turn: same ordinal+UID+predecessor, the turn
-    # re-presented with its bound durable uid (new admitted occurrence) -- the claim
-    # is made again from the UNCHANGED ordinal+predecessor.
-    clock.t += 30.0
-    retry = [_big_user(0, words=800, uid="u_next")]
-    sent2 = host.call(retry)
-    # the attempt ends cancelled/failed; the NEXT admitted turn (ordinal 3,
-    # predecessor = the failed attempt) must never catch up the stale packet.
-    clock.t += 30.0
-    chat2 = retry + [{"role": "assistant", "content": "ok " + "ipsum " * 10},
-                     _big_user(1, words=20, uid="u_late")]
-    host.engine._trusted_turn_context = _tc(uid="u_late", ordinal=3, pred="u_next")
-    sent3 = host.call(chat2)
-    assert spy == []  # NO synchronous heavy gather on attempt / retry / catch-up
-    traces = _prefetch_traces(host.engine)
-    assert [t.get("outcome") for t in traces] == ["ok", "ok", "not_immediate_successor"]
-    assert traces[0].get("status") == "full" and traces[1].get("status") == "full"
-    assert all(t.get("canonical_attached") is False for t in traces)
-    # no duplicate / canonical (re-)application: nothing materialized (C7 owns that)
-    for ov in host.engine.sawtooth.overrides.values():
-        assert "generation_id" not in ov and "durable_uid" not in ov
-    joined = [json.dumps(m, ensure_ascii=False) for p in (sent1, sent2, sent3) for m in p]
-    assert not any("[WEFTCTX RECALL]" in j for j in joined)
-    assert not any("[RETRIEVED CONTEXT]" in j for j in joined)
-    assert any("[WEFTCTX MEMORY]" in j for j in joined)  # mandatory part intact
+# MOVED to the producer suite (tests/unit/test_c10_producer.py::
+# test_synthesized_retry_no_catchup_then_successor_commits): after config-first
+# synthesis (owner decision 2026-12-27), a uid-bearing message ALWAYS goes through
+# the C10 producer, so the retry/no-catchup scenario is only reachable
+# producer-driven -- the consumer-injection variant (injected ordinal context +
+# uid-bearing retry) is structurally obsolete: the synthesis replaces the
+# injected context. Coverage is preserved there, not deleted.
