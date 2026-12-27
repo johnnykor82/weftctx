@@ -66,12 +66,14 @@
 
 В `inline` всё то же, но шаг «сборка» стоит перед шагом «запрос в LLM», и LLM ждёт её окончания.
 
-## Что удаляется из маршрута (ошибочные решения — не повторять)
+## Что удалено из маршрута WEFTCTX-07 (выполнено, фазы 01–03)
 
-- **Пакет из ≤8 ссылок** (`PreparedPacket`, `_C10_PREPARE_REF_LIMIT = 8`, `build_candidate_refs`, attach-at-admission, `mark_prepared`, `try_attach`, `_c7_apply`, `_render_attached_recall`) как источник/лимит для `[RETRIEVED CONTEXT]` и `[WEFTCTX RECALL]` — не используется.
-- **Combined-запрос** (`_combined_job_query`: «последние 2 непокрытых хода + текущий») — не используется; запрос = текущее сообщение хода.
-- **Отдельный attached-рендер recall без бюджета** — не используется; рендер и бюджет те же, что у `inline` `_turn_recall`.
-- **Отключение topic-aware seed / `[TOPIC HISTORY]` в `prefetch`** — не применяется.
+- **Пакет из ≤8 ссылок**: константа `_C10_PREPARE_REF_LIMIT = 8` удалена; `PreparedPacket` остаётся только как носитель полного бюджетного результата (`recall_lines`) и не является урезанной выборкой-источником для `[RETRIEVED CONTEXT]` и `[WEFTCTX RECALL]`.
+- **Combined-запрос** (`_combined_job_query`: «последние 2 непокрытых хода + текущий») и **окно `_recent_user_queries`** удалены; запрос = текущее сообщение хода.
+- **Отдельный attached-рендер recall без бюджета** удалён; рендер и бюджет те же, что у `inline` `_turn_recall` (единая операция `sawtooth._recall_operation`).
+- **Ветка `packet_applied` / staleness-в-P1** удалена; пометка об отставании живёт только в reuse-секции, прикладываемой к сообщению N+1.
+- Prefetch-rebuild больше не потребляет packet refs для `[RETRIEVED CONTEXT]`: источник — тот же полный ретривал (`_rebuild_retrieve` → `_retrieve`), что и в `inline`.
+- **Отключение topic-aware seed / `[TOPIC HISTORY]` в `prefetch`** — не применяется: в `prefetch` они работают как в `inline`.
 
 ## Частые недоразумения
 
@@ -82,12 +84,15 @@
 - «`off` — то же, что `inline` без памяти» — частично: `off` подавляет только optional-поиск; P0 `[MEMORY ACCESS]`, P1 state/goals и seed остаются.
 - «`chat_voice_mode` — это `source_mode=VOICE`» — **нет**: отдельный per-turn флаг чата; при `true` всегда `prefetch`.
 
-## Где смотреть в коде (на момент утверждения модели, коммит `7db2ec6`)
+## Где смотреть в коде (HEAD фаз 01–03, коммит `1bfea7a`)
 
 | Что | Файл:строки |
 |---|---|
-| `select_context`, admission, спекулятивная сборка | `weftctx/core.py:1734-1843`, `1237-1355`, `1444-1481` |
-| триггеры rebuild/reuse, `[RETRIEVED CONTEXT]`/`[WEFTCTX RECALL]` рендер | `weftctx/sawtooth.py:354-502`, `676-713`, `762-815`, `927-944`, `1028-1149`, `1221-1270` |
-| обрезка tool (сейчас только RECALL-точки) | `weftctx/sawtooth.py:990-1005` |
-| лимит 8 refs (удаляется из маршрута) | `weftctx/core.py:103`, `1419` |
-| бюджеты/марки | `weftctx/sawtooth.py:287-303`, `667-674`, `1053-1057` |
+| `select_context`, admission/capture хода | `weftctx/core.py:1712`, `1234` |
+| фоновая сборка recall на capture (`_run_recall_build`, `_SpeculativeBuild`) и публикация post-COMMITTED (`_publish_prepared`) | `weftctx/core.py:1352`, `107`, `1379` |
+| единая recall-операция `_recall_operation` (gather → prompt-present-фильтр → same-text → tool-cap → `_fill_chunks` → `RECALL_HEADER`) и тонкая обёртка `_turn_recall` | `weftctx/sawtooth.py:734`, `723`, `89` |
+| применение на N+1: `_c7_apply` → `_render_attached_recall` (`PreparedPacket.recall_lines` + `PREFETCH_STALENESS_NOTE` + N+1 prompt-фильтр) | `weftctx/sawtooth.py:1007`, `1050`, `81` |
+| триггеры rebuild/reuse; отложенный rebuild (вариант A): `_defer_prefetch_rebuild` → применение в `select()` (`prepared_candidates`, detail `deferred_apply`) | `weftctx/sawtooth.py:369`, `536`, `492-504`, `872` |
+| `[RETRIEVED CONTEXT]`: `_rebuild_retrieve` → `_retrieve(query, now)` в PREFETCH; `off` → `[]`; tool-cap в `_memory_block` через `_truncate_tool_content` перед `_fill_chunks(r_budget)` | `weftctx/sawtooth.py:924`, `1359`, `1422`, `1137` |
+| topic-aware seed и `[TOPIC HISTORY]` в `_rebuild` (prefetch = inline) | `weftctx/sawtooth.py:1237-1243`, `1340` |
+| бюджеты/марки (watermarks, recall-бюджет) | `weftctx/sawtooth.py:300`, `714` |

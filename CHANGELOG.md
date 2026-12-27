@@ -1,5 +1,44 @@
 # Changelog
 
+## Unreleased — WEFTCTX-08
+
+Unified context-assembly operations across modes: prefetch runs the same
+inline recall operation, `[RETRIEVED CONTEXT]` is rebuilt through one full
+retrieval pipeline everywhere, and the prefetch watermark rebuild is deferred
+to the next turn. Durable boundary (admission → COMMITTED → generation CAS)
+unchanged. Stage branch `stage-05/prepare-attach` only — no release, no tag.
+
+### Added
+
+- Prefetch `[WEFTCTX RECALL]` is now the same inline operation over the
+  current user message: the background build runs at capture
+  (`core._run_recall_build`, `_SpeculativeBuild(ordinal, events, query,
+  generation, lines)`), publishes post-COMMITTED (`_publish_prepared`) and
+  applies at N+1 (`_c7_apply` → `_render_attached_recall`) with
+  `PREFETCH_STALENESS_NOTE` and an N+1 prompt-present filter.
+- `PreparedPacket.recall_lines` carries the full budgeted block result
+  (assembled `[WEFTCTX RECALL]` lines), not a bounded ref sample.
+- Tool cap `context_tool_output_max_chars` now also applies to
+  `[RETRIEVED CONTEXT]`: `_truncate_tool_content` runs in `_memory_block`
+  before `_fill_chunks(r_budget)`.
+- Deferred prefetch rebuild (watermark trigger), variant A: the heavy rebuild
+  retrieval of turn N is prepared in the background (`_defer_prefetch_rebuild`)
+  and applied at the next `select()` on turn N+1 (`_rebuild(...,
+  prepared_candidates=…)`, detail `deferred_apply`, staleness note). Overflow
+  rebuilds stay synchronous in every mode; the first cycle (`cycle is None`)
+  is synchronous.
+- Topic-aware seed and `[TOPIC HISTORY]` in prefetch work as in inline.
+
+### Removed
+
+- Combined query `_combined_job_query` and the `_recent_user_queries` window.
+- `_C10_PREPARE_REF_LIMIT = 8` (≤8 refs) and the packet as a bounded sample:
+  the block takes as many candidates as the budget allows.
+- The unbudgeted attached recall render; rendering and budget are the inline
+  `_turn_recall` ones (single operation `sawtooth._recall_operation`).
+- The `packet_applied` branch and staleness handling in P1; prefetch rebuild
+  no longer consumes packet refs for `[RETRIEVED CONTEXT]`.
+
 ## Unreleased — WEFTCTX-07
 
 Speculative prefetch prepare: the heavy gather/build for the next turn's
