@@ -17,6 +17,7 @@ _prefetch_consult (C7) -> apply -> refs in the prompt.
 """
 import copy
 import json
+import logging
 
 import pytest
 
@@ -777,6 +778,158 @@ def test_c10_new_uid_mid_turn_still_advances_ordinal(cleanup, tmp_path):
     assert isinstance(tc, TurnContext)
     assert tc.admission_ordinal == 2 and tc.durable_uid == "u2"
     assert tc.predecessor_uid == "u1"
+
+
+# --- review follow-ups (2026-12-27): restore path, cvm, drift, corrupt snapshot -----------
+
+def test_c10_restore_after_state_loss_reuses_admitted_ordinal(cleanup, tmp_path, caplog):
+    """The RESTORE branch of the idempotent re-capture: the in-memory trusted
+    state is lost (restart/cleared) while the durable admission record lives.
+    The repeat must reuse the SAME admitted ordinal (no new row), restore the
+    typed context + `_trusted_turn` (log `trusted admission reused`), the turn
+    still commits + prepares, and the next new uid advances + attaches."""
+    clock = Clock()
+    host = _host(tmp_path / "restore.db", clock)
+    cleanup(host)
+    eng = host.engine
+    _seed_indexed(eng, eng.session_id, "ev_marker", "MEMORY-MARKER-EV4 alpha content")
+    u1 = _user(0, words=800, uid="u1")
+    _select(host, [u1], u1, admission=None, chat_voice_mode=False)
+    tc = eng._trusted_turn_context
+    assert isinstance(tc, TurnContext)
+    assert tc.admission_ordinal == 1 and tc.durable_uid == "u1"
+    # simulate the in-memory state loss (restart / cleared) mid-turn
+    eng._trusted_turn = None
+    eng._trusted_turn_context = None
+    grown = [u1, {"role": "assistant", "content": "tool iteration"}]
+    with caplog.at_level(logging.INFO, logger="weftctx_plugin.weftctx.core"):
+        _select(host, grown, u1, admission=None, chat_voice_mode=False)
+    assert "trusted admission reused" in caplog.text
+    # reuse: NO second admission row, the ordinal never grows
+    rows = _admission_rows(eng.store)
+    assert len(rows) == 1 and rows[0][1] == "u1"
+    snap = eng.store.load_admission_state(
+        profile_id=eng.agent, host_scope="native", session_id=eng.session_id)
+    assert snap["last_ordinal"] == 1
+    # the SAME admitted identity is restored from the durable record
+    tc = eng._trusted_turn_context
+    assert isinstance(tc, TurnContext)
+    assert tc.admission_ordinal == 1 and tc.durable_uid == "u1"
+    assert tc.turn_id == "u1" and tc.predecessor_uid is None
+    assert eng._trusted_turn is not None and eng._trusted_turn[0] is tc
+    decision = eng.sawtooth._current_prepare_decision
+    assert decision.mode is AssemblyMode.PREFETCH
+    assert decision.reason != "no_trusted_turn_prefetch_fallback_inline"
+    # the turn completes: COMMITTED + the prepare-job builds the packet
+    _complete(host, [u1], status="completed", saved=True)
+    assert eng.wait_for_prepare_job(timeout=10)
+    assert eng._prepared_packet is not None
+    assert eng._prepared_packet.source.source_uid == "u1"
+    assert eng._prepared_packet.source.source_ordinal == 1
+    rows = _admission_rows(eng.store)
+    assert len(rows) == 1 and rows[0][5] == "committed"
+    # the NEXT new uid: ordinal 2 binds + applies the packet
+    u2 = _user(1, uid="u2")
+    hist = grown + [{"role": "assistant", "content": "answer 0"}, u2]
+    sent2 = _select(host, hist, u2, admission=None, chat_voice_mode=False)
+    tc2 = eng._trusted_turn_context
+    assert isinstance(tc2, TurnContext)
+    assert tc2.admission_ordinal == 2 and tc2.durable_uid == "u2"
+    joined = json.dumps(sent2 or [], ensure_ascii=False)
+    assert "MEMORY-MARKER-EV4" in joined
+    assert "[WEFTCTX RECALL]" in joined or "[RETRIEVED CONTEXT]" in joined
+
+
+def test_c10_repeat_after_restore_uses_current_chat_voice_mode(cleanup, tmp_path):
+    """REVIEW point 2 (cvm on restore): `chat_voice_mode` is NOT stored in the
+    admission record -- the repeat re-reads the host's CURRENT per-turn cvm
+    (explicit documented behaviour). Admitted cvm=False (mode_text=prefetch ->
+    PREFETCH); the repeat presents cvm=True -> the decision becomes the FORCED
+    PREFETCH; the admitted ordinal/row are untouched."""
+    clock = Clock()
+    host = _host(tmp_path / "cvm_flip.db", clock)
+    cleanup(host)
+    eng = host.engine
+    u1 = _user(0, words=800, uid="u1")
+    _select(host, [u1], u1, admission=None, chat_voice_mode=False)
+    assert eng._trusted_turn_context.chat_voice_mode is False
+    eng._trusted_turn = None
+    eng._trusted_turn_context = None
+    grown = [u1, {"role": "assistant", "content": "tool iteration"}]
+    _select(host, grown, u1, admission=None, chat_voice_mode=True)   # cvm flip
+    rows = _admission_rows(eng.store)
+    assert len(rows) == 1 and rows[0][1] == "u1"                     # no new row
+    tc = eng._trusted_turn_context
+    assert isinstance(tc, TurnContext)
+    assert tc.admission_ordinal == 1 and tc.durable_uid == "u1"
+    assert tc.chat_voice_mode is True          # the host's CURRENT per-turn signal
+    decision = eng.sawtooth._current_prepare_decision
+    assert decision.mode is AssemblyMode.PREFETCH
+    assert decision.reason == "chat_voice_forced_prefetch"
+
+
+def test_c10_repeat_with_drifted_or_invalid_payload_reuses_admission(cleanup, tmp_path):
+    """REVIEW point 3 (trust-metadata drift): on a repeat of the same uid the
+    durable admission record is authoritative -- a DIFFERENT turn_id or an
+    invalid payload does NOT clear the in-flight turn (the normal path would
+    clear it). After a state loss the restore keeps the ADMITTED identity
+    (turn_id from the record), never the drifted one."""
+    clock = Clock()
+    host = _host(tmp_path / "drift.db", clock)
+    cleanup(host)
+    eng = host.engine
+    u1 = _user(0, words=800, uid="u1")
+    _select(host, [u1], u1, admission=_admission(turn_id="t1"))
+    tc = eng._trusted_turn_context
+    assert isinstance(tc, TurnContext)
+    assert tc.turn_id == "t1" and tc.admission_ordinal == 1
+    # repeat with a DIFFERENT turn_id: reuse, context preserved (never cleared)
+    _select(host, [u1], u1, admission=_admission(turn_id="t2"))
+    tc = eng._trusted_turn_context
+    assert isinstance(tc, TurnContext)
+    assert tc.turn_id == "t1" and tc.admission_ordinal == 1 and tc.durable_uid == "u1"
+    # repeat with an INVALID payload: still reuse, never cleared
+    _select(host, [u1], u1, admission={"source_mode": "banana", "turn_id": "t9"})
+    tc = eng._trusted_turn_context
+    assert isinstance(tc, TurnContext)
+    assert tc.turn_id == "t1" and tc.admission_ordinal == 1
+    rows = _admission_rows(eng.store)
+    assert len(rows) == 1 and rows[0][1] == "u1"
+    # after a state loss the restore keeps the ADMITTED identity (t1), not t2/t9
+    eng._trusted_turn = None
+    eng._trusted_turn_context = None
+    _select(host, [u1], u1, admission=_admission(turn_id="t3"))
+    tc = eng._trusted_turn_context
+    assert isinstance(tc, TurnContext)
+    assert tc.turn_id == "t1" and tc.admission_ordinal == 1
+    assert len(_admission_rows(eng.store)) == 1
+
+
+def test_c10_corrupt_admission_snapshot_fails_closed_before_policy_gate(
+        cleanup, tmp_path, monkeypatch):
+    """REVIEW point 4: the idempotency check restores the durable gate BEFORE
+    the policy gate -- a corrupt admission snapshot propagates (fail closed;
+    the host's fail-open fallback serves the raw request) even on an
+    inline-configured turn that previously returned cleanly."""
+    clock = Clock()
+    host = _host(tmp_path / "corrupt.db", clock)
+    cleanup(host)
+    eng = host.engine
+    u1 = _user(0, uid="u1")
+    _select(host, [u1], u1, admission=None, chat_voice_mode=False)
+    # corrupt the durable admission snapshot (invalid bound JSON)
+    import sqlite3
+    conn = sqlite3.connect(eng.store.db_path)
+    conn.execute("UPDATE admission_records SET bound_json='NOT-JSON' "
+                 "WHERE session_id='c10'")
+    conn.commit()
+    conn.close()
+    # an inline-configured turn: the restore now runs before the policy gate
+    import weftctx_plugin.weftctx.prepare_attach as pa
+    monkeypatch.setattr(eng.sawtooth, "_prepare_policy_config",
+                        lambda: pa.PolicyConfig(mode_text="inline"))
+    with pytest.raises(json.JSONDecodeError):
+        _select(host, [u1], u1, admission=None, chat_voice_mode=False)
 
 
 # --- AC-05-21c / AC-05-53a: no job without a TRUE committed success ----------------------

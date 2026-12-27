@@ -94,6 +94,17 @@ Explicit-but-invalid admission payloads still clear the turn (never synthesized)
 Repeated `select_context` calls within one unfinished turn (the same durable `message_uid`
 re-presented, e.g. per LLM iteration) are idempotent: the already-admitted ordinal is
 reused, never re-admitted, so the prefetch commit/prepare survives the whole turn.
+On such a repeat the durable admission record is authoritative: a drifted or invalid
+`trusted_admission` payload (different `turn_id`, unknown `source_mode`) does NOT clear
+the in-flight turn; after a restart (in-memory state lost) the admitted identity
+(`turn_id`/`source_mode`/predecessor/ordinal) is restored from the durable record.
+`chat_voice_mode` is NOT stored in the admission record: a repeat re-reads the host's
+CURRENT per-turn `chat_voice_mode` — the decision follows the current cvm + current
+`mode_text` (admission is never re-run; a mid-turn cvm/config flip can change the
+resolved mode without touching the admitted ordinal).
+The idempotency check restores the durable gate before the policy gate: a corrupt
+admission snapshot fails closed on ANY turn (including inline/off-configured hosts) —
+`select_context` raises and the host's fail-open fallback serves the raw request.
 
 ## 6. Данные и настройки
 
