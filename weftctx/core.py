@@ -9,7 +9,7 @@ import time
 import uuid
 from functools import wraps
 from collections import deque
-from typing import Dict, List, Any, Optional, Tuple
+from typing import Dict, List, Any, NamedTuple, Optional, Tuple
 
 MEMORY_ACCESS_HINT_SHORT = """[MEMORY ACCESS]
 Memory tools доступны: list_segments, context_search(query, segment='all', \
@@ -104,6 +104,18 @@ _C10_PREPARE_REF_LIMIT = 8
 # Host turn statuses understood by the durable-success mapping (REQ-05-21/53);
 # anything else is UNKNOWN -> no job.
 _C10_TURN_STATUSES = frozenset({"completed", "failed", "interrupted", "cancelled"})
+
+
+class _SpeculativeBuild(NamedTuple):
+    """WEFTCTX-07: ONE in-memory speculative build slot (built at admission,
+    published post-COMMITTED). `events` are the gathered retrieval candidates,
+    `query` the combined query text they were gathered for, `generation` the
+    admission generation the build was launched under -- a bump (new admission,
+    session reset/end) invalidates the result and it is never published."""
+    ordinal: int
+    events: List[Dict[str, Any]]
+    query: str
+    generation: int
 
 # One LIMITED-mode warning per process: a host creates several cores (plugin,
 # worker, one per MCP server) and the message is about the installation, not
@@ -282,6 +294,14 @@ class WeftCore:
         # The text is not recoverable after a restart (the events table carries
         # no admission uid): such turns are skipped, never guessed.
         self._recent_user_queries: deque = deque(maxlen=3)
+        # WEFTCTX-07: speculative prepare slot. The heavy half (retrieval ->
+        # events -> combined query) is built at admission (PREFETCH only), on
+        # the same single-slot executor, while the LLM generates the answer;
+        # the result is an in-memory per-ordinal cache ONLY -- the durable
+        # publish (re-snapshot + prepare + mark_prepared) stays post-COMMITTED.
+        # `_speculative_ordinal` makes the launch idempotent per ordinal.
+        self._speculative_build: Optional[_SpeculativeBuild] = None
+        self._speculative_ordinal: Optional[int] = None
         # A5: cached session_id from on_session_start, used by compress() if
         # hermes_logging._session_context is unavailable.
         self._pending_session_id: Optional[str] = None
@@ -1154,6 +1174,9 @@ class WeftCore:
         self._prepare_generation += 1
         self._prepare_future = None
         self._recent_user_queries.clear()
+        # WEFTCTX-07: the speculative slot dies with the session state.
+        self._speculative_build = None
+        self._speculative_ordinal = None
 
     @staticmethod
     def _trusted_admission_metadata(trusted_admission: Optional[Dict[str, Any]]):
@@ -1322,15 +1345,150 @@ class WeftCore:
         # uncovered-turn window used by the next build.
         self._prepare_generation += 1
         self._recent_user_queries.append((ordinal, query_text))
+        # WEFTCTX-07 REQ-07-01: the heavy build starts NOW, in the background
+        # (single-slot executor), while the LLM generates the answer -- this
+        # PREFETCH branch is the only launch site (INLINE/SHADOW/OFF returned
+        # above; chat_voice_mode=True reaches here via resolve_policy). The
+        # durable publish stays post-COMMITTED (_record_turn_outcome).
+        self._submit_speculative_prepare(tc, query_text, self._prepare_generation)
         logger.info(f"weftctx: trusted admission captured uid={uid} ordinal={ordinal} "
                     f"mode={mode.value} turn_id={turn_id} attach={result.reason}")
+
+    def _gather_and_build_query(self, tc: prepare_attach.TurnContext, query: str,
+                                skip_tail_dedup: bool = False
+                                ) -> Tuple[str, List[Dict[str, Any]]]:
+        """WEFTCTX-07 (07-1.1a): the HEAVY half of a prepare build -- combined
+        query + REAL retrieval -> candidate events. No durable write; the
+        callers own the generation re-check and the error handling. Minimal
+        scheme: account for the last UNCOVERED turns (cancelled/skipped
+        builds) -- a bounded window, never the whole session.
+        `skip_tail_dedup`: the speculative gather only (stale tail window at
+        admission; the exclusion is re-applied at publish time)."""
+        query_text = self._combined_job_query(tc.admission_ordinal, query or "")
+        if skip_tail_dedup:
+            _, candidates, _protected = self._gather_retrieval(
+                query_text, skip_tail_dedup=True)
+        else:
+            # legacy call form, unchanged (the shared retrieval keeps its
+            # historical single-argument contract for existing callers/tests)
+            _, candidates, _protected = self._gather_retrieval(query_text)
+        events = [{"event_id": c.event_id, "score": c.score} for c in (candidates or [])]
+        return query_text, events
+
+    def _publish_prepared(self, gate, tc: prepare_attach.TurnContext, query_text: str,
+                          events: List[Dict[str, Any]], generation: int) -> bool:
+        """WEFTCTX-07 (07-1.1б): claim + publish -- the durable half shared by
+        the post-commit job and the publish-from-speculative-cache path.
+
+        The source snapshot must reflect the committed turn's authority AT PREPARE
+        time (after its assembly advanced the sawtooth cycle and the admission
+        ledger), which is exactly the state the NEXT admission (before its own
+        assembly) will observe -- so the C1 claim's anchor/cycle/prefix equality
+        holds across the N -> N+1 boundary and a rebuild in between invalidates.
+        The packet replaces `_prepared_packet` ONLY after the durable
+        once-per-committed-head claim (`mark_prepared`: a noncommitted/
+        cancelled/failed/unknown/stale ordinal is refused) succeeds -- under the
+        lock, with the generation re-check: a restart never resurrects a late
+        packet. True when the packet is published."""
+        # WEFTCTX-07: protected-tail exclusion against the COMMITTED-head
+        # window. The speculative gather ran at admission (stale tail window,
+        # dedup skipped there), so the exclusion happens HERE -- exactly the
+        # window the post-commit job would have deduped against. For the
+        # post-commit job the events are already deduped: a no-op.
+        try:
+            recent_ids = {ev.get("id") for ev in
+                          (self.store.get_recent_events(
+                              self.session_id,
+                              limit=self.config.get("protected_tail_turns")) or [])
+                          if ev.get("id")}
+            events = [e for e in events if e["event_id"] not in recent_ids]
+        except Exception as e:
+            logger.warning(f"weftctx: publish-time tail dedup failed: {e}")
+        cycle = self.sawtooth.cycle
+        snap2 = self.store.load_admission_state(
+            profile_id=self.agent, host_scope=_C10_HOST_SCOPE,
+            session_id=self.session_id) or {}
+        job_tc = dataclasses.replace(
+            tc,
+            cycle_id=int(cycle["cycle_id"]) if cycle else 0,
+            anchor_key=str(cycle["snapshot"]["anchor_key"]) if cycle else "",
+            prefix_keys=tuple(str(r["uid"]) for r in
+                              sorted(snap2.get("records", []), key=lambda r: int(r["ordinal"]))))
+        try:
+            packet = prepare_attach.prepare(job_tc, events, query_text,
+                                            limit=_C10_PREPARE_REF_LIMIT)
+        except Exception as e:
+            logger.warning(f"weftctx: prepare-job failed: {e}")
+            return False
+        # Durable claim + publish under the lock, with the generation re-check:
+        # an admission that landed after the retrieval discards this result.
+        with self._lifecycle_lock:
+            if generation != self._prepare_generation:
+                logger.info(f"weftctx: prepare-job for ordinal {tc.admission_ordinal} "
+                            f"superseded before publish -- result discarded")
+                return False
+            try:
+                if not gate.mark_prepared(tc.admission_ordinal,
+                                          admission._exact_packet_fingerprint(packet),
+                                          uid=tc.durable_uid):
+                    return False                # not the committed head / already prepared
+            except Exception as e:
+                logger.warning(f"weftctx: prepare-job failed: {e}")
+                return False
+            self._prepared_packet = packet
+        logger.info(f"weftctx: prepare-job done for committed turn "
+                    f"uid={tc.durable_uid} ordinal={tc.admission_ordinal} "
+                    f"refs={len(packet.refs)} heavy_done={packet.heavy_done}")
+        return True
+
+    def _submit_speculative_prepare(self, tc: prepare_attach.TurnContext, query: str,
+                                    generation: int) -> None:
+        """WEFTCTX-07 REQ-07-01: launch the speculative heavy build at admission
+        (PREFETCH only -- the caller is the PREFETCH branch of the capture).
+        Same dedicated single-slot executor as the post-commit job: no growth
+        of parallelism, `select_context` and the LLM generation are never
+        blocked. Idempotent per ordinal (a repeat capture never launches a
+        second build). A submit failure is NOT fatal: the post-COMMITTED
+        fallback path (_submit_prepare_job) covers the turn."""
+        if self._speculative_ordinal == tc.admission_ordinal:
+            return                              # already launched for this ordinal
+        self._speculative_ordinal = tc.admission_ordinal
+        try:
+            self._prepare_future = self._prepare_executor.submit(
+                self._run_speculative_build, tc, query, generation)
+        except Exception as e:
+            logger.warning(f"weftctx: speculative prepare submit failed: {e}")
+
+    def _run_speculative_build(self, tc: prepare_attach.TurnContext, query: str,
+                               generation: int) -> None:
+        """WEFTCTX-07: the heavy half (combined query + real retrieval ->
+        events) runs OFF the request path and is cached per-ordinal IN MEMORY
+        ONLY -- not durable, never published before COMMITTED. A generation
+        bump (new admission / session reset/end) invalidates the in-flight
+        result: it is discarded, never cached."""
+        try:
+            query_text, events = self._gather_and_build_query(tc, query,
+                                                              skip_tail_dedup=True)
+        except Exception as e:
+            logger.warning(f"weftctx: speculative prepare retrieval failed: {e}")
+            return
+        if generation != self._prepare_generation:
+            logger.info(f"weftctx: speculative prepare for ordinal "
+                        f"{tc.admission_ordinal} superseded during retrieval -- "
+                        f"result discarded")
+            return
+        self._speculative_build = _SpeculativeBuild(
+            tc.admission_ordinal, events, query_text, generation)
 
     def _run_prepare_job(self, gate, tc: prepare_attach.TurnContext, query: str,
                           generation: int) -> None:
         """C10 background prepare-job: ONE job per committed user-turn, off the
         request path (driven from on_turn_complete after the durable COMMITTED
         outcome -- never from on_session_end). The events come from REAL
-        retrieval (`_gather_retrieval`), never a fixture.
+        retrieval (`_gather_retrieval`), never a fixture. WEFTCTX-07: this is
+        the FALLBACK path -- when the admission-time speculative build is
+        cached and ready, the publish happens from the cache instead
+        (`_publish_prepared`), without a second retrieval.
 
         Minimal scheme (owner decision 2026-12-26): the retrieval runs WITHOUT
         `_lifecycle_lock` (this executes on the background executor), while the
@@ -1350,11 +1508,8 @@ class WeftCore:
             self._prepare_job_ordinal = tc.admission_ordinal
             return                              # already prepared for this head (durable once)
         self._prepare_job_ordinal = tc.admission_ordinal
-        # Minimal scheme: account for the last UNCOVERED turns (cancelled/skipped
-        # builds) -- a bounded window, never the whole session.
-        query_text = self._combined_job_query(tc.admission_ordinal, query or "")
         try:
-            _, candidates, _protected = self._gather_retrieval(query_text)
+            query_text, events = self._gather_and_build_query(tc, query)
         except Exception as e:
             logger.warning(f"weftctx: prepare-job retrieval failed: {e}")
             return
@@ -1362,53 +1517,15 @@ class WeftCore:
             logger.info(f"weftctx: prepare-job for ordinal {tc.admission_ordinal} "
                         f"superseded during retrieval -- result discarded")
             return
-        events = [{"event_id": c.event_id, "score": c.score} for c in (candidates or [])]
-        # The source snapshot must reflect the committed turn's authority AT PREPARE
-        # time (after its assembly advanced the sawtooth cycle and the admission
-        # ledger), which is exactly the state the NEXT admission (before its own
-        # assembly) will observe -- so the C1 claim's anchor/cycle/prefix equality
-        # holds across the N -> N+1 boundary and a rebuild in between invalidates.
-        cycle = self.sawtooth.cycle
-        snap2 = self.store.load_admission_state(
-            profile_id=self.agent, host_scope=_C10_HOST_SCOPE,
-            session_id=self.session_id) or {}
-        job_tc = dataclasses.replace(
-            tc,
-            cycle_id=int(cycle["cycle_id"]) if cycle else 0,
-            anchor_key=str(cycle["snapshot"]["anchor_key"]) if cycle else "",
-            prefix_keys=tuple(str(r["uid"]) for r in
-                              sorted(snap2.get("records", []), key=lambda r: int(r["ordinal"]))))
-        try:
-            packet = prepare_attach.prepare(job_tc, events, query_text,
-                                            limit=_C10_PREPARE_REF_LIMIT)
-        except Exception as e:
-            logger.warning(f"weftctx: prepare-job failed: {e}")
-            return
-        # Durable claim + publish under the lock, with the generation re-check:
-        # an admission that landed after the retrieval discards this result.
-        with self._lifecycle_lock:
-            if generation != self._prepare_generation:
-                logger.info(f"weftctx: prepare-job for ordinal {tc.admission_ordinal} "
-                            f"superseded before publish -- result discarded")
-                return
-            try:
-                if not gate.mark_prepared(tc.admission_ordinal,
-                                          admission._exact_packet_fingerprint(packet),
-                                          uid=tc.durable_uid):
-                    return                      # not the committed head / already prepared
-            except Exception as e:
-                logger.warning(f"weftctx: prepare-job failed: {e}")
-                return
-            self._prepared_packet = packet
-        logger.info(f"weftctx: prepare-job done for committed turn "
-                    f"uid={tc.durable_uid} ordinal={tc.admission_ordinal} "
-                    f"refs={len(packet.refs)} heavy_done={packet.heavy_done}")
+        self._publish_prepared(gate, tc, query_text, events, generation)
 
     def _record_turn_outcome(self, turn_status: Optional[str], turn_saved: bool) -> None:
         """C10 producer lifecycle (REQ-05-21/53): map the host's durable-success
         signal of the finished turn to the terminal admission outcome. ONLY
         `completed` + `turn_saved is True` advances the committed head and
-        starts the prepare-job; failed/interrupted/cancelled/unknown/absent ->
+        publishes the packet (from the WEFTCTX-07 speculative cache when
+        ready, else the post-commit prepare-job); failed/interrupted/
+        cancelled/unknown/absent ->
         terminal outcome without a job (the opportunity is consumed, the head
         never advances). An admitted turn the host never reports resolves as
         UNKNOWN (old/missing host bool -> no advance)."""
@@ -1438,7 +1555,24 @@ class WeftCore:
                                f"ordinal {tc.admission_ordinal}")
                 return
             if outcome is admission.TurnOutcome.COMMITTED:
-                self._submit_prepare_job(gate, tc, query)
+                # WEFTCTX-07: publish from the admission-time speculative cache
+                # when it is ready (no second retrieval); otherwise the legacy
+                # post-commit job path runs unchanged (restart / error /
+                # unfinished build -- REQ-07-02.3).
+                cached = self._speculative_build
+                self._speculative_build = None
+                if (cached is not None
+                        and cached.ordinal == tc.admission_ordinal
+                        and cached.generation == self._prepare_generation
+                        and self._publish_prepared(gate, tc, cached.query,
+                                                   cached.events, cached.generation)):
+                    pass
+                else:
+                    self._submit_prepare_job(gate, tc, query)
+            else:
+                # WEFTCTX-07 REQ-07-02.4: a non-committed turn DISCARDS the
+                # speculative result -- no publish, ever.
+                self._speculative_build = None
         except Exception as e:
             logger.warning(f"weftctx: turn outcome recording failed: {e}")
 
@@ -2429,11 +2563,18 @@ class WeftCore:
         logger.info(f"Context assembled. Output messages: {len(final_messages)}")
         return final_messages
 
-    def _gather_retrieval(self, current_user_message: str):
+    def _gather_retrieval(self, current_user_message: str, *,
+                          skip_tail_dedup: bool = False):
         """Retrieval stage shared by legacy assembly and sawtooth rebuilds: bootstrap
         cross-session probe, router, dedup against the recent tail, fallbacks.
 
-        Returns (router_result, deduped_candidates, protected_ids)."""
+        Returns (router_result, deduped_candidates, protected_ids).
+
+        WEFTCTX-07 `skip_tail_dedup`: the speculative gather runs at admission,
+        when the protected-tail window is one turn stale (the current turn is
+        not ingested yet) -- the raw candidates are kept and the tail exclusion
+        is re-applied at publish time against the committed-head window
+        (`_publish_prepared`), preserving the post-commit-job semantics."""
         # B5: bootstrap cross-session probe. On the first ingest of a new
         # session, run a global semantic search using the first user message.
         # Results surface via [CROSS-SESSION CANDIDATES] so the LLM sees
@@ -2490,13 +2631,16 @@ class WeftCore:
         # (otherwise the same event appears twice — once as RETRIEVED CONTEXT,
         # once in the recent turns).
         protected_ids = {ev.get("id") for ev in (recent_events_db or []) if ev.get("id")}
-        deduped_candidates = [c for c in router_result.candidates_selected
-                              if c.event_id not in protected_ids]
-        if len(deduped_candidates) != len(router_result.candidates_selected):
-            logger.info(
-                f"Dedup: dropped {len(router_result.candidates_selected) - len(deduped_candidates)} "
-                f"candidates already in protected tail"
-            )
+        if skip_tail_dedup:
+            deduped_candidates = list(router_result.candidates_selected)
+        else:
+            deduped_candidates = [c for c in router_result.candidates_selected
+                                  if c.event_id not in protected_ids]
+            if len(deduped_candidates) != len(router_result.candidates_selected):
+                logger.info(
+                    f"Dedup: dropped {len(router_result.candidates_selected) - len(deduped_candidates)} "
+                    f"candidates already in protected tail"
+                )
 
         # Post-dedup fallback: if dedup gutted the pool (KNN returned mostly
         # the same events that already sit in protected tail — typical right
