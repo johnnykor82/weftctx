@@ -25,11 +25,10 @@ Covers:
      uncovered-turn window is removed from the route);
   (f) rebuild boundary: the strict cycle/anchor mechanism is preserved -- a
       rebuild between prepare and the next admission invalidates the ready
-      packet (tail-only, no durable commit). NOTE: a rebuild INSIDE turn N+1
-      (after the admission captured the pre-rebuild cycle) still consumes the
-      packet at the rebuild site -- that is the locked-in C-7 behaviour
-      (test_c7_apply_refs_enter_prompt_after_admission, test_c9 ladder rung 1)
-      which the owner decision keeps ("оставляем текущий строгий механизм").
+      packet (tail-only, no durable commit). WEFTCTX-08 REQ-08-03: the rebuild
+      site NO LONGER consumes the packet at all (no consult, no commit, no P1
+      refs) -- [RETRIEVED CONTEXT] is the full retrieval of the current message;
+      the confirmed apply lives at the reuse site only.
   (g) ACL/forget accepted risk: an event deleted between prepare and attach
       drops out of the attach (PARTIAL / tail-only); the deleted content is
       NEVER resurrected (fresh fetch at attach). No revision machinery added.
@@ -185,15 +184,17 @@ def _delete_event(eng, event_id):
 
 
 def _block_gather(eng, event):
-    """Make EVERY _gather_retrieval call wait on `event` (bounded), then run
-    the real retrieval. Only the background prepare-job reaches it in PREFETCH
-    mode (the request path never gathers synchronously -- C-6a)."""
+    """Make the BACKGROUND prepare-job _gather_retrieval calls wait on `event`
+    (bounded), then run the real retrieval. WEFTCTX-08 REQ-08-03: the rebuild
+    site now gathers synchronously on the REQUEST thread too -- those calls are
+    NOT blocked (the request path must never queue behind the job)."""
     calls = []
     orig = eng._gather_retrieval
 
     def wrapper(msg):
         calls.append(msg)
-        if not event.is_set():
+        background = threading.current_thread() is not threading.main_thread()
+        if background and not event.is_set():
             event.wait(timeout=15)
         return orig(msg)
 
@@ -226,7 +227,11 @@ def test_prefetch_attached_recall_carries_n_plus_1_note(cleanup, tmp_path):
     that the context was assembled from the PREVIOUS user turn (one-turn lag,
     n+1) and that the agent MUST use memory search when data is lacking."""
     clock = Clock()
-    host = _host(tmp_path / "note.db", clock)
+    # r_budget = 0: the turn-1 rebuild renders NO [RETRIEVED CONTEXT] (REQ-08-03:
+    # the rebuild now runs the full retrieval), so the marker is NOT already in
+    # the N+1 prompt and the attached block is its only carrier (no dedup drop).
+    host = _host(tmp_path / "note.db", clock,
+                 assembly_retrieved_min_ratio=0, assembly_retrieved_max_ratio=0)
     cleanup(host)
     eng = host.engine
     _seed_indexed(eng, eng.session_id, "ev_marker", "MEMORY-MARKER-EV1 alpha content")
@@ -404,9 +409,11 @@ def test_build_query_is_current_message_only(cleanup, tmp_path):
         hist.append({"role": "assistant", "content": f"answer {i}"})
     ev.set()
     assert eng.wait_for_prepare_job(timeout=15)
-    # every job's query = its OWN message only (no uncovered-turn catch-up)
-    assert len(calls) == 3
-    for i, call in enumerate(calls):
+    # WEFTCTX-08 REQ-08-03: the turn-1 REBUILD also gathers synchronously --
+    # calls = [rebuild(turn 1), build(turn 1), build(turn 2), build(turn 3)].
+    assert len(calls) == 4
+    assert "question 0" in calls[0]       # the rebuild query = the current message
+    for i, call in enumerate(calls[1:]):  # every job's query = its OWN message only
         assert f"question {i}" in call
         for j in range(3):
             if j != i:
@@ -471,23 +478,24 @@ def test_rebuild_boundary_ready_packet_invalidated_strict(cleanup, tmp_path):
     # uid-bearing message would trigger the C10 producer's own synthesis
     u = _user(0, words=800)
     sent = _select(host, [u], u, admission=None)   # first call -> rebuild site
-    traces = _prefetch_traces(host.engine)
-    assert traces and all(t.get("canonical_attached") is not True for t in traces)
-    assert any(t.get("outcome") == res.reason for t in traces)
+    # WEFTCTX-08 REQ-08-03: the rebuild site no longer consults the packet at
+    # all -- the strict claim above (attach_at_admission -> NONE) is the
+    # invalidation guard; the engine-level rebuild leaves the packet untouched.
+    assert _prefetch_traces(host.engine) == []
     joined = _joined(sent or [])
-    assert "MEMORY-MARKER-EV1" not in joined       # the invalidated packet attached nothing
-    assert TAIL_ONLY_FALLBACK_HINT in joined       # the strict tail-only fallback stays visible
+    assert "MEMORY-MARKER-EV1" not in joined       # the untouched packet attached nothing
     assert _gen_rows(store) == []                  # NO durable commit
 
 
-def test_rebuild_site_confirmed_apply_carries_n_plus_1_note(cleanup, tmp_path):
-    """The packet is CONSUMED at the rebuild site (the locked-in C-7 behaviour
-    the owner decision keeps: a rebuild inside turn N+1 after the admission
-    captured the pre-rebuild cycle still applies the packet). The refs then go
-    into the P1 memory block WITHOUT the reuse header -- so the n+1 staleness
-    note must be visible there too, exactly once in the final prompt."""
+def test_rebuild_site_no_longer_consumes_packet(cleanup, tmp_path):
+    """WEFTCTX-08 REQ-08-03: the rebuild site NO LONGER consults/consumes the
+    prepared packet -- [RETRIEVED CONTEXT] is built from the FULL retrieval of
+    the current message (the same pipeline as inline). A ready FULL packet
+    sitting at a rebuild turn stays untouched: no consult trace, no durable
+    commit, no staleness note in P1. The confirmed apply + note at the REUSE
+    site are covered producer-driven in (a) above and test_weftctx08_phase01."""
     clock = Clock()
-    host = _host(tmp_path / "rebuildnote.db", clock)
+    host = _host(tmp_path / "rebuildnopacket.db", clock)
     cleanup(host)
     store = host.engine.store
     sid = host.engine.session_id
@@ -509,18 +517,14 @@ def test_rebuild_site_confirmed_apply_carries_n_plus_1_note(cleanup, tmp_path):
     # uid-bearing message would trigger the C10 producer's own synthesis
     u = _user(0, words=800)
     sent = _select(host, [u], u, admission=None)   # first call -> rebuild site
-    traces = _prefetch_traces(host.engine)
-    assert any(t.get("canonical_attached") is True and t.get("commit") == "committed"
-               for t in traces)
+    assert _prefetch_traces(host.engine) == []     # the rebuild site does NOT consult
     joined = _joined(sent or [])
-    assert "MEMORY-MARKER-EV1" in joined           # the packet refs rendered (P1)
-    # the n+1 note: verbatim, EXACTLY ONCE, with the locked semantics
-    assert joined.count(PREFETCH_STALENESS_NOTE) == 1
-    for phrase in ("предыдущей реплике", "отстаёт на 1 ход", "n+1", "используй поиск"):
-        assert phrase in joined, phrase
-    # a deep/full attach never carries the tail-only fallback hint
-    assert TAIL_ONLY_FALLBACK_HINT not in joined
-    assert len(_gen_rows(store)) == 1
+    # [RETRIEVED CONTEXT] comes from the FULL retrieval of the current message
+    assert "[RETRIEVED CONTEXT]" in joined
+    assert "MEMORY-MARKER-EV1" in joined
+    # no packet consumption at the rebuild site: no commit, no staleness note
+    assert _gen_rows(store) == []
+    assert PREFETCH_STALENESS_NOTE not in joined
 
 
 # --- (g) ACL/forget accepted risk: deleted events never resurrect -------------------------
@@ -530,7 +534,10 @@ def test_deleted_event_drops_from_attach_partial(cleanup, tmp_path):
     attach stays PARTIAL on the survivor, the deleted ref drops out and its
     content NEVER appears (fresh fetch at attach; no revision machinery)."""
     clock = Clock()
-    host = _host(tmp_path / "forget1.db", clock)
+    # r_budget = 0: the turn-1 rebuild renders NO [RETRIEVED CONTEXT] (REQ-08-03),
+    # so the deleted content can never leak through the frozen P1 snapshot.
+    host = _host(tmp_path / "forget1.db", clock,
+                 assembly_retrieved_min_ratio=0, assembly_retrieved_max_ratio=0)
     cleanup(host)
     eng = host.engine
     _seed_indexed(eng, eng.session_id, "ev_gone", "MEMORY-GONE-secret content")
@@ -566,7 +573,10 @@ def test_all_refs_deleted_tail_only_no_resurrection(cleanup, tmp_path):
     """Every ref deleted between prepare and attach -> refs unresolved ->
     tail-only: nothing attaches, the hint stays visible, no commit."""
     clock = Clock()
-    host = _host(tmp_path / "forget2.db", clock)
+    # r_budget = 0: the turn-1 rebuild renders NO [RETRIEVED CONTEXT] (REQ-08-03),
+    # so the deleted content can never leak through the frozen P1 snapshot.
+    host = _host(tmp_path / "forget2.db", clock,
+                 assembly_retrieved_min_ratio=0, assembly_retrieved_max_ratio=0)
     cleanup(host)
     eng = host.engine
     _seed_indexed(eng, eng.session_id, "ev_gone", "MEMORY-GONE-secret content")

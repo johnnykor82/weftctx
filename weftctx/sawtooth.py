@@ -828,28 +828,19 @@ class SawtoothAssembler:
             return "" if TAIL_ONLY_FALLBACK_HINT in prompt_text else TAIL_ONLY_FALLBACK_HINT
         return ""
 
-    def _rebuild_retrieve(self, query: str, now: float,
-                          live_tail: List[Dict[str, Any]]) -> Tuple[List[Any], bool]:
+    def _rebuild_retrieve(self, query: str, now: float) -> List[Any]:
         """C6a routing of the REBUILD optional-retrieval site (_retrieve). The same
-        shared decision as the reuse site. INLINE/SHADOW -> the exact legacy
-        synchronous retrieval. OFF/PREFETCH -> no synchronous heavy gather: the
-        rebuild proceeds tail-only (mandatory state/goals/seed/tail preserved;
-        prefetch consults the prepared-packet decision). C7: ONLY a CONFIRMED
-        durable apply contributes candidates (the resolved attached refs); every
-        other outcome stays the empty tail-only list. Returns
-        ``(candidates, packet_applied)`` -- ``packet_applied`` is True ONLY for a
-        CONFIRMED packet apply (the caller surfaces the n+1 staleness note next
-        to the refs)."""
+        shared decision as the reuse site. WEFTCTX-08 REQ-08-03: ONE pipeline in
+        every active mode -- INLINE/SHADOW/PREFETCH all build [RETRIEVED CONTEXT]
+        from the full synchronous retrieval of the current message (the rebuild
+        site no longer consults the prepared packet; the confirmed packet apply
+        and the n+1 staleness note live at the reuse site only). OFF -> no
+        retrieval (tail-only; optional auto search suppressed)."""
         decision = getattr(self, "_current_prepare_decision", None)
         mode = decision.mode if decision is not None else AssemblyMode.INLINE
-        if mode in (AssemblyMode.INLINE, AssemblyMode.SHADOW):
-            return self._retrieve(query, now), False
-        if mode is AssemblyMode.PREFETCH:
-            applied = self._prefetch_consult(query, live_tail)
-            if not applied:
-                return [], False
-            return list(applied[1]), applied[0] is not None
-        return [], False
+        if mode is AssemblyMode.OFF:
+            return []
+        return self._retrieve(query, now)
 
     def _prefetch_consult(self, query: str, live_tail: List[Dict[str, Any]],
                           prompt_text: str = ""):
@@ -1121,23 +1112,15 @@ class SawtoothAssembler:
         t0 = sum(self.tokens(tok_keys[k], host_messages[k]) for k in range(current_start, len(host_messages)))
         r_budget = max(r_min, min(r_max, low - s_tokens - t0))
         parts = self._memory_parts()
-        candidates, packet_applied = self._rebuild_retrieve(current_user_message, now,
-                                                            host_messages[current_start:])
+        candidates = self._rebuild_retrieve(current_user_message, now)
         # C-9a fix1 (REQ-05-32): the rebuild site of the tail-only fallback
-        # surfaces the SAME static visible hint in the memory block (P1) -- in
-        # PREFETCH an empty candidate list IS the tail-only outcome (a confirmed
-        # apply always returns non-empty refs), so a deep/full attach never
-        # carries the hint, and OFF/INLINE/SHADOW never reach this branch.
+        # surfaces the SAME static visible hint in the memory block (P1).
+        # WEFTCTX-08 REQ-08-03: a PREFETCH rebuild now runs the full synchronous
+        # retrieval (the background variant A is phase 03), so the hint marks an
+        # EMPTY retrieval result, and OFF/INLINE/SHADOW never reach this branch.
         decision = getattr(self, "_current_prepare_decision", None)
         if decision is not None and decision.mode is AssemblyMode.PREFETCH and not candidates:
             parts = parts + [TAIL_ONLY_FALLBACK_HINT]
-        elif packet_applied:
-            # Owner decision 2026-12-26 (minimal-fix1): when the prepared packet
-            # is CONSUMED at the rebuild site (refs go into P1 without the reuse
-            # header), the n+1 staleness note must be visible next to them --
-            # the note is rendered EXACTLY ONCE per prompt (the reuse header and
-            # this P1 block are mutually exclusive assembly paths).
-            parts = parts + [PREFETCH_STALENESS_NOTE]
         tok = engine.prompt_builder.tokenizer
         current_events = engine._tail_event_keys(host_messages[current_start:])
         provisional = self._fill_chunks([c for c in candidates if (c.type, c.content or "") not in current_events],
@@ -1329,6 +1312,12 @@ class SawtoothAssembler:
                       budget: int) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
         seed_events = self.engine._tail_event_keys(seed)
         pool = [c for c in candidates if (c.type, c.content or "") not in seed_events]
+        # WEFTCTX-08 REQ-08-04: the ONE tool-cap helper (same as [WEFTCTX RECALL])
+        # caps tool candidates BEFORE the chunk render, so the cap applies ONLY
+        # inside this [RETRIEVED CONTEXT] block. With the default limit 0 the pool
+        # is byte-identical; user/assistant and everything else are untouched.
+        pool = [_dc_replace(c, content=self._truncate_tool_content(c.type, c.content, c.event_id))
+                for c in pool]
         chunks, lost = self._fill_chunks(pool, budget) if budget > 0 else ([], [])
         blocks = list(parts) + (["[RETRIEVED CONTEXT]\n" + "\n".join(chunks)] if chunks else [])
         loss = {"pool": len(pool), "lost": len(lost), "items": lost[:50]}

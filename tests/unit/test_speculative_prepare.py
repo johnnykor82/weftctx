@@ -164,8 +164,11 @@ def _spy_retrieval(eng):
 
 
 def _blocking_retrieval(eng):
-    """Spy whose calls block on `release` (the gather must never run before
-    the test says so); `started` signals the first entry."""
+    """Spy whose BACKGROUND calls block on `release` (the speculative build's
+    gather must never run before the test says so); `started` signals the first
+    background entry. WEFTCTX-08 REQ-08-03: the rebuild site now gathers
+    synchronously on the REQUEST thread -- those calls are NOT blocked (the
+    request path must never queue behind the background build)."""
     calls = []
     started = threading.Event()
     release = threading.Event()
@@ -173,8 +176,9 @@ def _blocking_retrieval(eng):
 
     def spy(query, **kw):
         calls.append((query, kw))
-        started.set()
-        release.wait(5)
+        if threading.current_thread() is not threading.main_thread():
+            started.set()
+            release.wait(5)
         return orig(query, **kw)
 
     eng._gather_retrieval = spy
@@ -200,10 +204,12 @@ def test_speculative_build_starts_at_capture_select_does_not_wait(cleanup, tmp_p
     assert eng._trusted_turn_context is not None          # admitted, typed context set
     release.set()
     assert eng.wait_for_prepare_job(timeout=10)
-    # ONE retrieval for the ordinal, from the REAL path, tail-dedup deferred
-    # to publish time (the admission window is one turn stale)
-    assert len(calls) == 1
-    assert calls[0][1].get("skip_tail_dedup") is True
+    # ONE speculative build for the ordinal, from the REAL path, tail-dedup
+    # deferred to publish time (the admission window is one turn stale); PLUS
+    # the rebuild site's own synchronous retrieval (REQ-08-03)
+    assert len(calls) == 2
+    builds = [c for c in calls if c[1].get("skip_tail_dedup") is True]
+    assert len(builds) == 1
     # the result is the in-memory cache ONLY -- nothing durable, nothing published
     assert eng._speculative_build is not None
     assert eng._speculative_build.ordinal == 1
@@ -229,8 +235,9 @@ def test_publish_after_committed_from_cache_without_second_retrieval(cleanup, tm
     assert _prepared_map(eng) == {}
     _complete(host, [u], status="completed", saved=True)
     assert eng.wait_for_prepare_job(timeout=10)
-    # the publish came from the cache: NO second retrieval for the ordinal
-    assert len(calls) == 1
+    # the publish came from the cache: NO retrieval for it -- the only two are
+    # the rebuild site's own (REQ-08-03) and the one speculative build
+    assert len(calls) == 2
     packet = eng._prepared_packet
     assert isinstance(packet, PreparedPacket)
     assert packet.source.source_uid == "u1" and packet.source.source_ordinal == 1
@@ -264,10 +271,11 @@ def test_next_turn_gets_attach_full_from_speculative_packet(cleanup, tmp_path):
                for t in _prefetch_traces(eng))
     joined = json.dumps(sent2 or [], ensure_ascii=False)
     assert "MEMORY-MARKER-EV1" in joined
-    # turn 1 needed exactly ONE retrieval (the speculative one); turn 2's own
-    # speculative build is a separate ordinal
-    assert len(calls) == 2
-    assert [c[1].get("skip_tail_dedup") for c in calls] == [True, True]
+    # turn 1: the rebuild site's own retrieval (REQ-08-03) + ONE speculative
+    # build; turn 2's own speculative build is a separate ordinal (no rebuild)
+    assert len(calls) == 3
+    assert [c[1].get("skip_tail_dedup") for c in calls
+            if "skip_tail_dedup" in c[1]] == [True, True]
 
 
 # --- REQ-07-02.3 / AC-07-02: fallback -- cache not ready at COMMITTED -> old path --------
@@ -289,8 +297,9 @@ def test_fallback_to_post_commit_job_when_cache_not_ready(cleanup, tmp_path):
     assert _prepared_map(eng) == {}
     release.set()
     assert eng.wait_for_prepare_job(timeout=10)
-    # the OLD path ran (its own retrieval) and produced the SAME result
-    assert len(calls) == 2
+    # the OLD path ran (its own retrieval) and produced the SAME result;
+    # the three calls: rebuild site (REQ-08-03) + speculative + fallback job
+    assert len(calls) == 3
     packet = eng._prepared_packet
     assert isinstance(packet, PreparedPacket)
     assert packet.source.source_uid == "u1" and packet.source.source_ordinal == 1
@@ -336,8 +345,10 @@ def test_repeat_capture_does_not_launch_a_second_build(cleanup, tmp_path):
     _select(host, grown, u, admission=_admission())
     _select(host, grown, u, admission=_admission())
     assert eng.wait_for_prepare_job(timeout=10)
-    # exactly ONE speculative build for the ordinal (re-captures are no-ops)
-    assert len(calls) == 1
+    # exactly ONE speculative build for the ordinal (re-captures are no-ops);
+    # the extra call is the rebuild site's own retrieval (REQ-08-03)
+    assert len(calls) == 2
+    assert len([c for c in calls if c[1].get("skip_tail_dedup") is True]) == 1
     assert eng._speculative_build is not None
     assert eng._speculative_build.ordinal == 1
 
@@ -361,7 +372,8 @@ def test_generation_bump_discards_in_flight_speculative_result(cleanup, tmp_path
     # the in-flight ordinal-1 result was discarded (never cached), the
     # ordinal-2 build (same generation as the current admission) is cached
     assert "superseded during retrieval" in caplog.text
-    assert len(calls) == 2
+    # rebuild site (REQ-08-03) + the two speculative builds (ordinal 1, 2)
+    assert len(calls) == 3
     assert eng._speculative_build is not None
     assert eng._speculative_build.ordinal == 2
 

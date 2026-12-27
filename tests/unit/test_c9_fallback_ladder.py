@@ -49,10 +49,10 @@ from test_c6a_reuse_rebuild import (
     _SteppingMono,
     _tc,
 )
+from test_c10_producer import _seed_indexed
 from test_c7_apply import (
     _admit_committed,
     _bind_next,
-    _seed_event,
 )
 from weftctx_plugin.weftctx.prepare_attach import (
     PreparedPacket,
@@ -91,20 +91,29 @@ def _joined(prompt):
     return json.dumps(prompt, ensure_ascii=False)
 
 
+def _deterministic_index(host):
+    """Deterministic embeddings + the REAL indexed write path, so the rebuild
+    site's full retrieval (REQ-08-03) can surface the seeded marker."""
+    eng = host.engine
+    vec = [1.0] + [0.0] * (eng.indexer.embedding_dim - 1)
+    eng.indexer.get_embedding = lambda text: list(vec)
+    eng.indexer.get_embeddings_batch = lambda texts: [list(vec) for _ in texts]
+
+
 # --- rung 1: deep — confirmed attach renders the recall, NO hint -------------------------
 
 def test_ladder_rung1_deep_attach_renders_recall_no_hint(cleanup, tmp_path):
     """The FULLY admitted flow (as in test_c7_apply): committed head -> packet
-    bound at the NEXT admission -> the real sawtooth path applies it. The refs
-    enter the prompt (rendered) and the fallback hint is ABSENT — a valid packet
-    attached means no degradation to announce. (WEFTCTX-08: the recall render
-    itself is covered producer-driven; see the inline note below.)"""
+    bound at the NEXT admission -> the real sawtooth path applies it. WEFTCTX-08
+    REQ-08-03: the marker reaches the rebuild prompt via the FULL retrieval
+    ([RETRIEVED CONTEXT] in P1) and the reuse-site consult commits the bound
+    packet; the fallback hint is ABSENT on both sites — nothing degraded."""
     clock = Clock()
     host = _host(tmp_path / "c9_deep.db", clock, context_prepare_mode_text="prefetch")
     cleanup(host)
-    store = host.engine.store
-    sid = host.engine.session_id
-    _seed_event(store, sid, "ev1", "MEMORY-MARKER-EV1 alpha content")
+    _deterministic_index(host)
+    _seed_indexed(host.engine, host.engine.session_id, "ev1",
+                  "MEMORY-MARKER-EV1 alpha content")
     gate = _admit_committed(host)
     src = _tc(uid="u0", ordinal=1)
     packet = prepare(src, [{"event_id": "ev1", "message_key": "mk1", "score": 0.9}],
@@ -118,14 +127,15 @@ def test_ladder_rung1_deep_attach_renders_recall_no_hint(cleanup, tmp_path):
     assert any(t.get("canonical_attached") is True and t.get("commit") == "committed"
                for t in traces)
     joined_all = _joined(sent)
-    assert "MEMORY-MARKER-EV1" in joined_all        # the attached ref rendered
-    # WEFTCTX-08: this hand-built packet carries NO recall_lines, and the reuse
-    # site does not re-render content the N+1 prompt already carries (the n+1
-    # dedup filter: `id=ev1]` sits in the rebuild's P1) -- the marker reaches
-    # the prompt via [RETRIEVED CONTEXT]. The deep-run recall render itself
-    # (assembled lines + staleness note) is covered producer-driven:
-    # test_prefetch_minimal_contract (a) and test_weftctx08_phase01.
-    assert "[RETRIEVED CONTEXT]" in joined_all      # the deep attach rendered
+    assert "MEMORY-MARKER-EV1" in joined_all        # the marker rendered
+    # WEFTCTX-08: the marker reaches the prompt via the rebuild's [RETRIEVED
+    # CONTEXT] (the full retrieval); this hand-built packet carries NO
+    # recall_lines, so the reuse-site attached block is empty (the n+1 dedup
+    # would drop the line anyway -- `id=ev1]` sits in the rebuild's P1). The
+    # deep-run recall render itself (assembled lines + staleness note) is
+    # covered producer-driven: test_prefetch_minimal_contract (a) and
+    # test_weftctx08_phase01.
+    assert "[RETRIEVED CONTEXT]" in joined_all      # the full retrieval rendered
     assert HINT not in joined_all                   # deep/full attach: NO hint
     assert HINT not in _joined(sent[0])             # the deep REBUILD prompt: NO hint
 
@@ -134,10 +144,11 @@ def test_ladder_rung1_deep_attach_renders_recall_no_hint(cleanup, tmp_path):
 
 def test_ladder_rung3_rebuild_first_turn_shows_hint_once(cleanup, tmp_path):
     """REVIEW fix1: the FIRST turn of a session is the rebuild. Prefetch with NO
-    packet: the rebuild-site tail-only fallback surfaces the ONE static hint in
-    the assembled prompt EXACTLY ONCE (frozen memory block P1) — the agent
-    learns about the degradation already on the first turn, not only at the
-    next reuse header. No recall/retrieved block, no synchronous heavy gather."""
+    packet: the rebuild runs the FULL synchronous retrieval (REQ-08-03) WITHOUT
+    consulting the packet, and the EMPTY retrieval result surfaces the ONE
+    static hint in the assembled prompt EXACTLY ONCE (frozen memory block P1) —
+    the agent learns about the degradation already on the first turn, not only
+    at the next reuse header. No recall/retrieved block."""
     clock = Clock()
     host = _host(tmp_path / "c9_rebuild.db", clock, context_prepare_mode_text="prefetch")
     cleanup(host)
@@ -145,12 +156,11 @@ def test_ladder_rung3_rebuild_first_turn_shows_hint_once(cleanup, tmp_path):
     spy = _spy_gather(host.engine)
     clock.t += 30.0
     sent = host.call([_big_user(0, words=800)])     # first call -> rebuild
-    assert spy == []
+    assert len(spy) >= 1                # the rebuild-site full retrieval ran
     recs = [r for r in _records(host.engine) if r.get("kind") == "call"]
     assert recs and recs[-1]["call_mode"] == "sawtooth_rebuild"
     traces = _prefetch_traces(host.engine)
-    assert traces and all(t.get("outcome") == "packet_absent_tail_only"
-                          and t.get("canonical_attached") is False for t in traces)
+    assert traces == []                 # the rebuild site does NOT consult the packet
     joined = _joined(sent)
     assert joined.count(HINT) == 1                  # visible on the rebuild, exactly once
     assert "[WEFTCTX MEMORY]" in joined             # mandatory memory block intact
@@ -172,7 +182,7 @@ def test_ladder_rung3_tail_only_hint_visible_once_and_idempotent(cleanup, tmp_pa
     spy = _spy_gather(host.engine)
     chat = []
     sent = _turns(chat, host, clock, 2)
-    assert spy == []                                # no synchronous heavy gather
+    assert len(spy) >= 1                # the rebuild-site full retrieval (REQ-08-03)
     traces = _prefetch_traces(host.engine)
     assert traces and all(t.get("outcome") == "packet_absent_tail_only"
                           and t.get("canonical_attached") is False for t in traces)
@@ -196,8 +206,11 @@ def test_ladder_reuse_header_hint_when_p1_carries_none(cleanup, tmp_path):
     clock = Clock()
     host = _host(tmp_path / "c9_deep_then_tail.db", clock, context_prepare_mode_text="prefetch")
     cleanup(host)
-    store = host.engine.store
-    _seed_event(store, host.engine.session_id, "ev1", "MEMORY-MARKER-EV1 alpha content")
+    # a NON-EMPTY rebuild retrieval (REQ-08-03): the frozen P1 carries the
+    # marker via [RETRIEVED CONTEXT] and NO hint -- the premise of this test.
+    _deterministic_index(host)
+    _seed_indexed(host.engine, host.engine.session_id, "ev1",
+                  "MEMORY-MARKER-EV1 alpha content")
     gate = _admit_committed(host)
     src = _tc(uid="u0", ordinal=1)
     packet = prepare(src, [{"event_id": "ev1", "message_key": "mk1", "score": 0.9}],
@@ -238,7 +251,7 @@ def test_ladder_rung3_deadline_exceeded_still_shows_hint(cleanup, tmp_path, monk
     spy = _spy_gather(host.engine)
     chat = []
     sent = _turns(chat, host, clock, 2)
-    assert spy == []
+    assert len(spy) >= 1                # the rebuild-site full retrieval (REQ-08-03)
     traces = _prefetch_traces(host.engine)
     assert traces and all(t.get("status") == "none"
                           and t.get("outcome") == "deadline_exceeded_tail_only"
@@ -262,7 +275,7 @@ def test_ladder_rung3_not_ready_still_shows_hint(cleanup, tmp_path):
     spy = _spy_gather(host.engine)
     chat = []
     sent = _turns(chat, host, clock, 2)
-    assert spy == []
+    assert len(spy) >= 1                # the rebuild-site full retrieval (REQ-08-03)
     traces = _prefetch_traces(host.engine)
     assert traces and any(t.get("status") == "tail_only"
                           and t.get("outcome") == "prepare_not_ready_tail_only"
@@ -289,7 +302,7 @@ def test_ladder_rung3_decision_error_still_shows_hint(cleanup, tmp_path, monkeyp
     spy = _spy_gather(host.engine)
     chat = []
     sent = _turns(chat, host, clock, 2)
-    assert spy == []
+    assert len(spy) >= 1                # the rebuild-site full retrieval (REQ-08-03)
     traces = _prefetch_traces(host.engine)
     assert traces and all(t.get("outcome") == "decision_error_tail_only"
                           and t.get("canonical_attached") is False for t in traces)

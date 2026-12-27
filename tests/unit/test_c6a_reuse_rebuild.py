@@ -21,7 +21,9 @@ from weftctx_plugin.weftctx.prepare_attach import (
     PreparedPacket, SourceMode, SourceSnapshot, TurnContext, prepare,
 )
 from weftctx_plugin.weftctx.prompt_builder import PromptBudgetExceeded
-from weftctx_plugin.weftctx.sawtooth import IdentityFormat, message_key
+from weftctx_plugin.weftctx.sawtooth import (
+    TAIL_ONLY_FALLBACK_HINT, IdentityFormat, message_key,
+)
 
 WINDOW = 20_000
 # watermarks tuned to this harness: the FIRST (800-word) call rebuilds (estimate
@@ -185,9 +187,9 @@ def test_unknown_source_mode_follows_mode_text_without_cvm(cleanup, tmp_path):
     host = _host(tmp_path / "c.db", clock, context_prepare_mode_text="prefetch")
     cleanup(host)
     host.engine._trusted_turn_context = _tc(source_mode=SourceMode.UNKNOWN)
-    spy = _spy_gather(host.engine)
     _run(host, clock, 2)
-    assert spy == []                                   # consult path, not synchronous gather
+    # REQ-08-03: the rebuild site runs the full synchronous retrieval in every
+    # active mode; the ROUTING marker is the reuse-site consult (traces below).
     traces = _prefetch_traces(host.engine)
     assert traces and all(t.get("outcome") == "packet_absent_tail_only" for t in traces)
 
@@ -202,9 +204,9 @@ def test_unknown_cvm_false_prefetch_runs_consult(cleanup, tmp_path):
     cleanup(host)
     host.engine._trusted_turn_context = _tc(source_mode=SourceMode.UNKNOWN,
                                             chat_voice_mode=False)
-    spy = _spy_gather(host.engine)
     _run(host, clock, 2)
-    assert spy == []                                   # no synchronous heavy gather
+    # REQ-08-03: the rebuild site runs the full synchronous retrieval; the
+    # routing marker is the reuse-site consult (no packet injected).
     traces = _prefetch_traces(host.engine)
     assert traces and all(t.get("outcome") == "packet_absent_tail_only"
                           for t in traces)             # consult path, no packet injected
@@ -236,9 +238,9 @@ def test_voice_follows_mode_text_without_cvm(cleanup, tmp_path):
     host = _host(tmp_path / "d.db", clock, context_prepare_mode_text="prefetch")
     cleanup(host)
     host.engine._trusted_turn_context = _tc(source_mode=SourceMode.VOICE)
-    spy = _spy_gather(host.engine)
     _run(host, clock, 2)
-    assert spy == []                                   # consult path, not synchronous gather
+    # REQ-08-03: the rebuild site runs the full synchronous retrieval; the
+    # routing marker is the reuse-site consult (traces below).
     traces = _prefetch_traces(host.engine)
     assert traces and all(t.get("outcome") == "packet_absent_tail_only" for t in traces)
 
@@ -344,8 +346,9 @@ def test_prefetch_no_packet_safe_fallback(cleanup, tmp_path):
     host.engine._trusted_turn_context = _tc()
     spy = _spy_gather(host.engine)
     sent = _run(host, clock, 2)
-    # NO synchronous optional heavy gather (reuse + rebuild)
-    assert spy == []
+    # REQ-08-03: the rebuild site runs the full synchronous retrieval (the
+    # background variant A is phase 03); the reuse site stays consult-only.
+    assert len(spy) >= 1
     joined = [json.dumps(m, ensure_ascii=False) for prompt in sent for m in prompt]
     assert not any("[WEFTCTX RECALL]" in j for j in joined)
     assert not any("[RETRIEVED CONTEXT]" in j for j in joined)
@@ -369,7 +372,7 @@ def test_prefetch_ready_packet_candidate_only_no_canonical(cleanup, tmp_path):
     host.engine._trusted_turn_context = _live_for(packet)
     spy = _spy_gather(host.engine)
     sent = _run(host, clock, 2)
-    assert spy == []
+    assert len(spy) >= 1              # rebuild-site full retrieval (REQ-08-03)
     traces = _prefetch_traces(host.engine)
     assert traces and any(t.get("status") == "full" and t.get("outcome") == "ok"
                           for t in traces)
@@ -391,9 +394,7 @@ def test_prefetch_n_plus_2_rejected_never_late(cleanup, tmp_path):
     packet = _ready_packet()
     host.engine._prepared_packet = packet
     host.engine._trusted_turn_context = _live_for(packet, ordinal=packet.source.source_ordinal + 2)
-    spy = _spy_gather(host.engine)
     _run(host, clock, 2)
-    assert spy == []
     traces = _prefetch_traces(host.engine)
     assert traces and all(t.get("status") == "none"
                           and t.get("outcome") == "not_immediate_successor" for t in traces)
@@ -411,9 +412,7 @@ def test_prefetch_not_ready_packet_tail_only(cleanup, tmp_path):
                              heavy_done=False, created_at=0.0)
     host.engine._prepared_packet = unready
     host.engine._trusted_turn_context = _live_for(unready)
-    spy = _spy_gather(host.engine)
     _run(host, clock, 2)
-    assert spy == []
     traces = _prefetch_traces(host.engine)
     assert traces and any(t.get("status") == "tail_only"
                           and t.get("outcome") == "prepare_not_ready_tail_only" for t in traces)
@@ -430,31 +429,35 @@ def test_same_turn_tool_loop_no_gather_groups_intact(cleanup, tmp_path):
     chat = [_big_user(0)]
     clock.t += 30.0
     sent1 = host.call(list(chat))  # rebuild
+    after_rebuild = len(spy)       # the rebuild-site full retrieval (REQ-08-03)
     chat.append({"role": "assistant", "content": "",
                  "tool_calls": [{"id": "call_1", "type": "function",
                                  "function": {"name": "memory", "arguments": "{}"}}]})
     chat.append({"role": "tool", "tool_call_id": "call_1", "content": "tool result " + "x" * 50})
     clock.t += 30.0
     sent2 = host.call(list(chat))  # same-turn tool step: no new user occurrence
-    assert spy == []
+    assert len(spy) == after_rebuild   # the tool step itself gathers nothing
     roles = [m.get("role") for m in sent2 if isinstance(m, dict)]
     assert "tool" in roles and "user" in roles  # mandatory groups intact
     assert any("question 0" in json.dumps(m, ensure_ascii=False) for m in sent2)
 
 
-def test_rebuild_prefetch_no_retrieve_no_retrieved_block(cleanup, tmp_path):
-    """A legitimate rebuild (H crossing) in prefetch performs NO synchronous
-    _retrieve and keeps the mandatory tail-only memory block."""
+def test_rebuild_prefetch_retrieves_like_inline(cleanup, tmp_path):
+    """WEFTCTX-08 REQ-08-03: a legitimate rebuild (H crossing) in prefetch runs
+    the SAME synchronous full retrieval as inline (the background variant A is
+    phase 03). With an EMPTY retrieval result the mandatory tail-only memory
+    block stays intact and the C-9a tail-only hint is surfaced."""
     clock = Clock()
     host = _host(tmp_path / "n.db", clock, context_prepare_mode_text="prefetch")
     cleanup(host)
     host.engine._trusted_turn_context = _tc()
     spy = _spy_gather(host.engine)
     sent = host.call([_big_user(0, words=800)])  # first call -> rebuild
-    assert spy == []
+    assert len(spy) >= 1                     # the full retrieval ran (same as inline)
     joined = json.dumps(sent, ensure_ascii=False)
     assert "[WEFTCTX MEMORY]" in joined       # mandatory memory block
-    assert "[RETRIEVED CONTEXT]" not in joined  # tail-only fallback
+    assert "[RETRIEVED CONTEXT]" not in joined  # empty retrieval: nothing rendered
+    assert TAIL_ONLY_FALLBACK_HINT in joined  # empty result: the C-9a hint
     assert "question 0" in joined             # current user preserved
     modes = [r.get("call_mode") for r in _records(host.engine) if r.get("kind") == "call"]
     assert "sawtooth_rebuild" in modes
@@ -481,12 +484,13 @@ def test_rollback_to_inline_after_prefetch(cleanup, tmp_path):
     spy = _spy_gather(host.engine)
     chat, sent = [], []
     sent += _run_to(chat, host, clock, 1)
-    assert spy == []  # prefetch: no gather
+    # the prefetch rebuild already ran the full retrieval (REQ-08-03)
+    gather_after_prefetch = len(spy)
     snapshot = [json.dumps(p, ensure_ascii=False, sort_keys=True) for p in sent]
     # rollback: config back to inline -> legacy synchronous retrieval resumes
     host.engine.config._config["context_prepare_mode_text"] = "inline"
     sent += _run_to(chat, host, clock, 1, start=1)
-    assert len(spy) >= 1
+    assert len(spy) > gather_after_prefetch  # the inline reuse recall gathers again
     # previously sent prompts are NOT retroactively changed
     assert [json.dumps(p, ensure_ascii=False, sort_keys=True) for p in sent[:1]] == snapshot
 
@@ -533,7 +537,7 @@ def test_prefetch_tight_deadline_gates_publish(cleanup, tmp_path, monkeypatch):
     monkeypatch.setattr(time, "monotonic", _SteppingMono(step=0.05))
     spy = _spy_gather(host.engine)
     sent = _run(host, clock, 2)
-    assert spy == []
+    assert len(spy) >= 1              # rebuild-site full retrieval (REQ-08-03)
     traces = _prefetch_traces(host.engine)
     assert traces and all(t.get("status") == "none"
                           and t.get("outcome") == "deadline_exceeded_tail_only"
@@ -558,7 +562,7 @@ def test_prefetch_default_deadline_publishes_under_same_clock(cleanup, tmp_path,
     monkeypatch.setattr(time, "monotonic", _SteppingMono(step=0.05))
     spy = _spy_gather(host.engine)
     _run(host, clock, 2)
-    assert spy == []
+    assert len(spy) >= 1              # rebuild-site full retrieval (REQ-08-03)
     traces = _prefetch_traces(host.engine)
     assert traces and any(t.get("status") == "full" and t.get("outcome") == "ok"
                           and t.get("candidate_refs") == 1 for t in traces)
@@ -605,7 +609,10 @@ def test_optional_fallback_tail64_group_closure(cleanup, tmp_path, mode):
     chat = _long_tool_dialogue()
     clock.t += 30.0
     sent = host.call(list(chat))
-    assert spy == []  # NO synchronous optional heavy gather in either mode
+    if mode == "off":
+        assert spy == []      # off suppresses the retrieval entirely
+    # prefetch: the rebuild-site full retrieval runs (REQ-08-03) -- what this
+    # test pins is the tail/group closure below, not the gather suppression.
 
     def _same(m, c):  # exact message identity (tool_calls/tool_call_id included)
         return (m.get("role") == c["role"] and m.get("content") == c.get("content")
@@ -676,7 +683,10 @@ def test_optional_fallback_hard_cap_typed_refusal(cleanup, tmp_path, mode):
     assert ei.value.budget_tokens == hard
     assert ei.value.actual_tokens > hard
     assert host.sent == []          # nothing was sent to the model
-    assert spy == []                # and no heavy gather ran on the way
+    if mode == "off":
+        assert spy == []            # off: no gather at all
+    # prefetch (REQ-08-03): the rebuild retrieval runs BEFORE the typed refusal
+    # fires; the refusal still precedes any send/persist (asserted above).
     # the core recorded the typed overflow (raised to host -> host-side fallback)
     assert eng._last_budget_overflow is not None
     assert eng._last_budget_overflow["budget_tokens"] == hard
@@ -700,28 +710,31 @@ def _grow_to_savings_window(host, clock, state):
         assert state["i"] <= 25, "savings window not reached"
 
 
-def _assert_tail_only_rebuild(rec, engine, sent, consults_before, current_user_frag):
-    """Shared assertions for a trigger-driven prefetch rebuild: the rebuild went
-    through _rebuild -> _rebuild_retrieve (exactly one NEW prefetch consult on that
-    call, typed tail-only), no synchronous heavy gather, mandatory tail-only content
-    (memory block + current user, no recall/retrieved injection)."""
+def _assert_full_retrieval_rebuild(rec, engine, sent, consults_before, current_user_frag):
+    """Shared assertions for a trigger-driven prefetch rebuild (WEFTCTX-08
+    REQ-08-03): the rebuild went through _rebuild -> _rebuild_retrieve and ran
+    the FULL synchronous retrieval of the current message (the same pipeline as
+    inline) WITHOUT consulting the prepared packet (no NEW prefetch consult on
+    that call); the mandatory content stays (memory block + current user, no
+    recall injection; the empty retrieval result renders no retrieved block)."""
     assert rec["call_mode"] == "sawtooth_rebuild"
     traces = _prefetch_traces(engine)
-    assert len(traces) == consults_before + 1      # the rebuild site consulted prefetch
+    assert len(traces) == consults_before      # the rebuild site does NOT consult
     assert all(t.get("outcome") == "packet_absent_tail_only" for t in traces)
     assert all(t.get("canonical_attached") is False for t in traces)
     joined = json.dumps(sent, ensure_ascii=False)
     assert "[WEFTCTX MEMORY]" in joined            # mandatory memory block
     assert "[WEFTCTX RECALL]" not in joined        # optional recall suppressed
-    assert "[RETRIEVED CONTEXT]" not in joined     # tail-only fallback
+    assert "[RETRIEVED CONTEXT]" not in joined     # empty retrieval: nothing rendered
     assert current_user_frag in joined             # current user preserved
 
 
-def test_prefetch_drift_rebuild_tail_only(cleanup, tmp_path):
+def test_prefetch_drift_rebuild_full_retrieval(cleanup, tmp_path):
     """Blocker 1 (drift): a host-side rewrite of a message inside the frozen cycle
     window forces a rebuild in prefetch mode (legacy trigger, prefetch routing):
-    the rebuild goes through _rebuild -> _rebuild_retrieve, NO synchronous heavy
-    gather runs, and the fallback keeps the mandatory tail-only content."""
+    the rebuild goes through _rebuild -> _rebuild_retrieve and runs the FULL
+    synchronous retrieval (REQ-08-03; no packet consult), and the mandatory
+    content is kept."""
     clock = Clock()
     host = _host(tmp_path / "drift.db", clock, context_prepare_mode_text="prefetch")
     cleanup(host)
@@ -747,14 +760,14 @@ def test_prefetch_drift_rebuild_tail_only(cleanup, tmp_path):
     sent = host.call(edited)
     rec = [r for r in _records(host.engine) if r.get("kind") == "call"][-1]
     assert rec["reason"] == "host_drift"
-    assert spy == []  # NO synchronous heavy gather anywhere (reuse + rebuild)
-    _assert_tail_only_rebuild(rec, host.engine, sent, consults_before, "next question")
+    assert spy        # the rebuild-site full retrieval ran (REQ-08-03)
+    _assert_full_retrieval_rebuild(rec, host.engine, sent, consults_before, "next question")
 
 
-def test_prefetch_idle_rebuild_tail_only(cleanup, tmp_path):
+def test_prefetch_idle_rebuild_full_retrieval(cleanup, tmp_path):
     """Blocker 1 (idle): a cache-cold pause with savings forces the idle rebuild in
-    prefetch mode (legacy trigger, prefetch routing): _rebuild -> _rebuild_retrieve,
-    no synchronous heavy gather, mandatory tail-only fallback."""
+    prefetch mode (legacy trigger, prefetch routing): _rebuild -> _rebuild_retrieve
+    runs the FULL synchronous retrieval (REQ-08-03), mandatory content kept."""
     clock = Clock()
     host = _host(tmp_path / "idle.db", clock, context_prepare_mode_text="prefetch",
                  assembly_cache_cold_after_seconds=600, assembly_idle_min_savings_ratio=0.0)
@@ -769,15 +782,15 @@ def test_prefetch_idle_rebuild_tail_only(cleanup, tmp_path):
     sent = host.call(list(chat))
     rec = [r for r in _records(host.engine) if r.get("kind") == "call"][-1]
     assert rec["reason"] == "idle"
-    assert spy == []  # NO synchronous heavy gather anywhere
-    _assert_tail_only_rebuild(rec, host.engine, sent, consults_before, f"question {i} ")
+    assert spy        # the rebuild-site full retrieval ran (REQ-08-03)
+    _assert_full_retrieval_rebuild(rec, host.engine, sent, consults_before, f"question {i} ")
 
 
-def test_prefetch_resume_cold_rebuild_tail_only(cleanup, tmp_path):
+def test_prefetch_resume_cold_rebuild_full_retrieval(cleanup, tmp_path):
     """Blocker 1 (resume): restarting on the same DB after a long pause resumes the
     session cold and forces the resume rebuild in prefetch mode (legacy trigger,
-    prefetch routing): _rebuild -> _rebuild_retrieve, no synchronous heavy gather,
-    mandatory tail-only fallback."""
+    prefetch routing): _rebuild -> _rebuild_retrieve runs the FULL synchronous
+    retrieval (REQ-08-03), mandatory content kept."""
     clock = Clock()
     knobs = {"assembly_cache_cold_after_seconds": 3600, "assembly_idle_min_savings_ratio": 0.0}
     db = tmp_path / "resume.db"
@@ -798,8 +811,8 @@ def test_prefetch_resume_cold_rebuild_tail_only(cleanup, tmp_path):
     sent = h2.call(list(chat))
     rec = [r for r in _records(h2.engine) if r.get("kind") == "call"][-1]
     assert rec["reason"] == "resume_cold"
-    assert spy1 == [] and spy2 == []  # NO synchronous heavy gather on either side
-    _assert_tail_only_rebuild(rec, h2.engine, sent, consults_before, f"question {i} ")
+    assert spy2        # the resume rebuild ran the full retrieval (REQ-08-03)
+    _assert_full_retrieval_rebuild(rec, h2.engine, sent, consults_before, f"question {i} ")
 
 
 # --- 10. coverage fix1 (C6 full review): topic shift in PREFETCH -------------------------
@@ -847,7 +860,6 @@ def test_prefetch_topic_switch_suppressed_tail_only(cleanup, tmp_path):
                  **_TOPIC_KNOBS)
     cleanup(host)
     host.engine._trusted_turn_context = _tc()
-    spy = _spy_gather(host.engine)
     tracker = host.engine.sawtooth.topic
     topic_calls = []
     orig_switched, orig_plan = tracker.switched, tracker.plan
@@ -861,7 +873,8 @@ def test_prefetch_topic_switch_suppressed_tail_only(cleanup, tmp_path):
     reasons = [r.get("reason") for r in _records(host.engine) if r.get("kind") == "call"]
     assert "topic" not in reasons              # topic-switch early rebuild suppressed
     assert topic_calls == []                   # no synchronous topic-embedding work
-    assert spy == []                           # no synchronous heavy gather
+    # (the rebuild-site retrieval itself now runs in prefetch -- REQ-08-03;
+    #  the topic gates above are what this test pins until phase 03)
     traces = _prefetch_traces(host.engine)
     assert traces and all(t.get("outcome") == "packet_absent_tail_only" for t in traces)
     assert all(t.get("canonical_attached") is False for t in traces)

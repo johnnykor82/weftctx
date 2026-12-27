@@ -132,8 +132,9 @@ def test_c8_rollback_prefetch_to_inline_legacy_layout_one_migration(cleanup, tmp
     spy_a = _spy_gather(host.engine)
     chat = []
     sent_a = [_turn(chat, host, clock, 0, words=800), _turn(chat, host, clock, 1)]
-    # prefetch phase: no synchronous heavy gather anywhere
-    assert spy_a == []
+    # prefetch phase: the rebuild site runs the full synchronous retrieval
+    # (REQ-08-03); the reuse site stays consult-only
+    assert len(spy_a) >= 1
     row_a = host.engine.store.load_latest_assembly_cycle(SID)
     cid_a = row_a["cycle_id"]
     assert row_a["snapshot"]["layout_format"] == int(LayoutFormat.TAIL_STATE_V1)
@@ -229,13 +230,15 @@ def test_c8_disable_after_prefetch_pending_discarded_overrides_kept(cleanup, tmp
     gate = _admit_committed(host)
     src = _tc(uid="u0", ordinal=1)
     packet = prepare(src, [{"event_id": "ev1", "message_key": "mk1", "score": 0.9}],
-                     "hint", limit=5)
+                     "hint", limit=5,
+                     recall_lines=(("ev1", "[user_message id=ev1] MEMORY-MARKER-EV1 durable content"),))
     live, res = _bind_next(host, gate, packet)          # bound, consult NOT yet run
     host.engine._trusted_turn_context = live
     host.engine._prepared_packet = packet               # pending packet on the engine
 
     chat = []
-    sent_on = _turn(chat, host, clock, 0, words=800)    # rebuild consult -> confirmed commit
+    _turn(chat, host, clock, 0, words=800)              # rebuild: no consult (REQ-08-03)
+    sent_on = _turn(chat, host, clock, 1)               # reuse consult -> confirmed commit
     traces_on = _prefetch_traces(host.engine)
     assert any(t.get("canonical_attached") is True and t.get("commit") == "committed"
                for t in traces_on)
@@ -254,7 +257,7 @@ def test_c8_disable_after_prefetch_pending_discarded_overrides_kept(cleanup, tmp
     host.engine._prepared_packet = packet2
     host.engine._trusted_turn_context = _tc(uid="u_off", ordinal=src2.admission_ordinal + 1)
     spy = _spy_gather(host.engine)
-    sent_off = _turn(chat, host, clock, 1)
+    sent_off = _turn(chat, host, clock, 2)
 
     # no synchronous heavy gather and NO consult at all under off (suppression,
     # not a fallback): the pending packet is discarded, nothing attaches
@@ -311,14 +314,16 @@ def test_c8_prefetch_attach_valid_refs_only(cleanup, tmp_path):
     src = _tc(uid="u0", ordinal=1)
     packet = prepare(src, [{"event_id": "ev1", "message_key": "mk1", "score": 0.9},
                            {"event_id": "ev-gone", "message_key": "mk2"}],
-                     "hint", limit=5)
+                     "hint", limit=5,
+                     recall_lines=(("ev1", "[user_message id=ev1] MEMORY-MARKER-EV1 valid ref"),))
     # at admission bind both refs are well-formed ids -> FULL; the store-level
     # resolution (C7 apply) is what drops the invalid ref
     live, res = _bind_next(host, gate, packet, status=AttachStatus.FULL)
     host.engine._trusted_turn_context = live
     host.engine._prepared_packet = packet
     chat = []
-    sent = _turn(chat, host, clock, 0, words=800)
+    _turn(chat, host, clock, 0, words=800)              # rebuild: no consult (REQ-08-03)
+    sent = _turn(chat, host, clock, 1)                  # reuse consult -> confirmed commit
     traces = _prefetch_traces(host.engine)
     assert any(t.get("canonical_attached") is True and t.get("commit") == "committed"
                for t in traces)

@@ -184,10 +184,12 @@ def _gen_rows(store):
 
 def test_c7_apply_refs_enter_prompt_after_admission(cleanup, tmp_path):
     """The FULLY admitted flow: committed head -> packet bound at the NEXT
-    admission -> the real sawtooth path applies it. Refs enter the prompt (the
-    rebuild site renders them; the reuse site renders the ephemeral recall),
-    the durable commit exists exactly once, and the candidate refs themselves
-    are NEVER persisted as canonical content (refs-only, ephemeral render)."""
+    admission -> the real sawtooth path applies it. WEFTCTX-08 REQ-08-03: the
+    rebuild site no longer consumes the packet -- the REUSE site consult,
+    commits and renders the ephemeral recall (the packet's assembled
+    `recall_lines` + the staleness note). The durable commit exists exactly
+    once, and the candidate refs themselves are NEVER persisted as canonical
+    content (refs-only, ephemeral render)."""
     clock = Clock()
     host = _host(tmp_path / "apply.db", clock, context_prepare_mode_text="prefetch")
     cleanup(host)
@@ -197,32 +199,25 @@ def test_c7_apply_refs_enter_prompt_after_admission(cleanup, tmp_path):
     gate = _admit_committed(host)
     src = _tc(uid="u0", ordinal=1)
     packet = prepare(src, [{"event_id": "ev1", "message_key": "mk1", "score": 0.9}],
-                     "hint", limit=5)
+                     "hint", limit=5,
+                     recall_lines=(("ev1", "[user_message id=ev1] MEMORY-MARKER-EV1 alpha content"),))
     live, res = _bind_next(host, gate, packet)
     host.engine._trusted_turn_context = live
     host.engine._prepared_packet = packet
     sent = _run(host, clock, 2)
     traces = _prefetch_traces(host.engine)
-    # the rebuild-site consult applied it; the reuse-site consult re-committed
-    # idempotently (same generation, no duplicate)
+    # the reuse-site consult applied it (the rebuild site does NOT consult --
+    # REQ-08-03), so there is exactly ONE confirmed commit
     assert any(t.get("canonical_attached") is True and t.get("commit") == "committed"
                for t in traces)
-    assert any(t.get("canonical_attached") is True and t.get("commit") == "already_committed"
-               for t in traces)
-    # refs entered the prompt: the rebuild rendered them in P1. WEFTCTX-08:
-    # this hand-built packet carries NO recall_lines and the reuse site no
-    # longer re-renders content the N+1 prompt ALREADY carries (the n+1 dedup
-    # filter drops the line -- `id=ev1]` sits in the rebuild's P1), so the
-    # marker reaches the prompt exactly ONCE via [RETRIEVED CONTEXT]. The
-    # reuse-site recall render (block == the packet's assembled lines + the
-    # staleness note) is covered producer-driven: test_prefetch_minimal_contract
-    # (a) and test_weftctx08_phase01.
+    # refs entered the prompt: the reuse site rendered the attached recall
+    # block (the assembled lines + the staleness note). The producer-driven
+    # render coverage: test_prefetch_minimal_contract (a) and test_weftctx08_phase01.
     joined = [json.dumps(m, ensure_ascii=False) for prompt in sent for m in prompt]
     assert any("MEMORY-MARKER-EV1" in j for j in joined)
-    assert any("[RETRIEVED CONTEXT]" in j for j in joined)     # rebuild site
+    assert any("[WEFTCTX RECALL]" in j and "MEMORY-MARKER-EV1" in j
+               for j in joined)                            # the attached recall block
     assert sum(1 for j in joined if "MEMORY-MARKER-EV1" in j) >= 1
-    assert not any("[WEFTCTX RECALL]" in j and "MEMORY-MARKER-EV1" in j
-                   for j in joined)                            # n+1 dedup: no duplicate
     # exactly ONE durable confirmed commit under the bound generation
     rows = _gen_rows(store)
     assert [r[0] for r in rows] == [res.generation] and rows[0][1] == "full"
@@ -247,12 +242,15 @@ def test_c7_apply_missing_id_partial_without_error(cleanup, tmp_path):
     # ev2 exists as a ref but NOT in the store; ev9 is flagged missing at prepare
     packet = prepare(src, [{"event_id": "ev1", "message_key": "mk1"},
                            {"event_id": "ev2", "message_key": "mk2"},
-                           {"message_key": "mk9"}], "hint", limit=5)
+                           {"message_key": "mk9"}], "hint", limit=5,
+                     recall_lines=(("ev1", "[user_message id=ev1] MEMORY-MARKER-EV1 present"),))
     live, res = _bind_next(host, gate, packet, status=AttachStatus.PARTIAL)
     # ev9 missing -> PARTIAL at the admission bind, no error
     host.engine._trusted_turn_context = live
     host.engine._prepared_packet = packet
-    sent = _run(host, clock, 1)                      # the rebuild-site consult applies
+    # turn 1 rebuild (no packet consult -- REQ-08-03), turn 2 reuse: the
+    # reuse-site consult applies it
+    sent = _run(host, clock, 2)
     traces = _prefetch_traces(host.engine)
     assert any(t.get("canonical_attached") is True and t.get("commit") == "committed"
                for t in traces)
@@ -358,13 +356,16 @@ def test_c7_no_retroactive_rewrite_after_commit(cleanup, tmp_path):
     host.engine._prepared_packet = packet
     chat = [_big_user(0, words=800)]
     clock.t += 30.0
-    host.call(list(chat))                               # rebuild consult -> commit
+    host.call(list(chat))                               # rebuild: no consult (REQ-08-03)
     chat.append({"role": "assistant", "content": "answer 0 " + "ipsum " * 20})
+    chat.append(_big_user(1, words=20))
+    clock.t += 30.0
+    host.call(list(chat))                               # reuse consult -> commit
     before = _gen_rows(store)
     assert len(before) == 1 and before[0][2] == 3 and before[0][3] == 2
     # a rights change afterwards: the next consult fails closed ...
     host.engine._trusted_turn_context = dataclasses.replace(live, forget_revision=5)
-    chat.append(_big_user(1, words=20))
+    chat.append(_big_user(2, words=20))
     clock.t += 30.0
     host.call(list(chat))                               # a new user turn -> reuse consult
     traces = _prefetch_traces(host.engine)

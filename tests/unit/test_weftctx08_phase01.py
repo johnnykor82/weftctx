@@ -158,7 +158,11 @@ def test_apply_at_n_plus_1_renders_block_with_staleness_note(cleanup, tmp_path):
     the build result) under the `PREFETCH_STALENESS_NOTE`; the marker enters
     the N+1 prompt exactly through that block."""
     clock = Clock()
-    host = _host(tmp_path / "nplus1.db", clock)
+    # r_budget = 0: the turn-1 rebuild renders NO [RETRIEVED CONTEXT] (REQ-08-03:
+    # the rebuild now runs the full retrieval), so the marker is NOT already in
+    # the N+1 prompt and the attached block is its only carrier (no dedup drop).
+    host = _host(tmp_path / "nplus1.db", clock,
+                 assembly_retrieved_min_ratio=0, assembly_retrieved_max_ratio=0)
     cleanup(host)
     eng = host.engine
     _seed_indexed(eng, eng.session_id, "ev_marker", "MEMORY-MARKER-EV1 alpha content")

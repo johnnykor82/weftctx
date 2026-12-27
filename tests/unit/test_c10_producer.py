@@ -196,9 +196,11 @@ def test_c10_absent_metadata_synthesizes_with_prefetch_config(cleanup, tmp_path)
     assert tc.durable_uid == "u1" and tc.turn_id == "u1"
     rows = _admission_rows(eng.store)
     assert len(rows) == 1 and rows[0][1] == "u1" and rows[0][2] == "unknown"
-    # first admitted turn, no packet yet -> the typed absent path (not legacy inline)
+    # first admitted turn, no packet yet; the turn routed to the PREFETCH
+    # pipeline (REQ-08-03: the rebuild site consults nothing -- no trace)
     assert eng._prepared_packet is None
-    assert any(t.get("outcome") == "packet_absent_tail_only" for t in _prefetch_traces(eng))
+    assert eng.sawtooth._current_prepare_decision.mode is AssemblyMode.PREFETCH
+    assert _prefetch_traces(eng) == []
 
 
 def test_c10_unknown_metadata_clears_and_never_captures(cleanup, tmp_path, monkeypatch):
@@ -256,9 +258,10 @@ def test_c10_trusted_admission_sets_typed_context_and_admits(cleanup, tmp_path):
     assert tc.admission_ordinal == 1 and tc.predecessor_uid is None
     rows = _admission_rows(eng.store)
     assert len(rows) == 1 and rows[0][1] == "u1" and rows[0][2] == "explicit_text"
-    # first admitted turn, no packet yet -> the consult is the typed absent path
-    assert any(t.get("outcome") == "packet_absent_tail_only"
-               and t.get("canonical_attached") is False for t in _prefetch_traces(eng))
+    # first admitted turn, no packet yet; the turn routed to the PREFETCH
+    # pipeline (REQ-08-03: the rebuild site consults nothing -- no trace)
+    assert eng.sawtooth._current_prepare_decision.mode is AssemblyMode.PREFETCH
+    assert _prefetch_traces(eng) == []
 
 
 def test_c10_voice_text_voice_per_turn_classification(cleanup, tmp_path):
@@ -316,8 +319,10 @@ def test_c10_chat_voice_mode_true_forces_prefetch_despite_inline_text(cleanup, t
     # durable admission -> the producer engaged (inline text config would not)
     rows = _admission_rows(eng.store)
     assert len(rows) == 1 and rows[0][1] == "u1"
-    # the C6a decision routed the turn to the PREFETCH consult (not legacy inline)
-    assert any(t.get("outcome") == "packet_absent_tail_only" for t in _prefetch_traces(eng))
+    # the C6a decision routed the turn to PREFETCH (not legacy inline);
+    # REQ-08-03: the rebuild site itself consults nothing (no trace)
+    assert eng.sawtooth._current_prepare_decision.mode is AssemblyMode.PREFETCH
+    assert _prefetch_traces(eng) == []
 
 
 def test_c10_chat_voice_mode_true_voice_turn_also_prefetch(cleanup, tmp_path):
@@ -399,9 +404,10 @@ def test_c10_modern_host_absent_admission_synthesizes_unknown(cleanup, tmp_path)
     rows = _admission_rows(eng.store)
     assert len(rows) == 1 and rows[0][0] == 1 and rows[0][1] == "u1"
     assert rows[0][2] == "unknown"
-    # first admitted turn, no packet yet -> the typed absent path (not legacy inline)
-    assert any(t.get("outcome") == "packet_absent_tail_only"
-               and t.get("canonical_attached") is False for t in _prefetch_traces(eng))
+    # first admitted turn, no packet yet; the turn routed to the PREFETCH
+    # pipeline (REQ-08-03: the rebuild site consults nothing -- no trace)
+    assert eng.sawtooth._current_prepare_decision.mode is AssemblyMode.PREFETCH
+    assert _prefetch_traces(eng) == []
 
 
 def test_c10_legacy_host_none_cvm_synthesizes_with_prefetch_config(cleanup, tmp_path):
@@ -421,7 +427,10 @@ def test_c10_legacy_host_none_cvm_synthesizes_with_prefetch_config(cleanup, tmp_
     assert tc.durable_uid == "u1" and tc.turn_id == "u1"
     assert eng._prepared_packet is None               # first turn: no packet yet
     assert len(_admission_rows(eng.store)) == 1
-    assert any(t.get("outcome") == "packet_absent_tail_only" for t in _prefetch_traces(eng))
+    # routed to the PREFETCH pipeline (REQ-08-03: the rebuild site consults
+    # nothing -- no trace)
+    assert eng.sawtooth._current_prepare_decision.mode is AssemblyMode.PREFETCH
+    assert _prefetch_traces(eng) == []
 
 
 def test_c10_cvm_true_without_admission_synthesizes_and_prefetches(cleanup, tmp_path):
@@ -439,8 +448,10 @@ def test_c10_cvm_true_without_admission_synthesizes_and_prefetches(cleanup, tmp_
     assert tc.source_mode.value == "unknown"          # honest synthesized classification
     assert tc.chat_voice_mode is True
     assert len(_admission_rows(eng.store)) == 1
-    # forced PREFETCH even with mode_text=inline (the config would NOT engage)
-    assert any(t.get("outcome") == "packet_absent_tail_only" for t in _prefetch_traces(eng))
+    # forced PREFETCH even with mode_text=inline (the config would NOT engage);
+    # REQ-08-03: the rebuild site consults nothing -- no trace
+    assert eng.sawtooth._current_prepare_decision.mode is AssemblyMode.PREFETCH
+    assert _prefetch_traces(eng) == []
 
 
 def test_c10_no_uid_host_with_prefetch_config_is_not_a_dead_end(cleanup, tmp_path):
@@ -648,7 +659,11 @@ def test_c10_repeated_select_same_turn_is_idempotent(cleanup, tmp_path):
     INLINE fallback), the turn still commits + prepares, and the NEXT new uid
     advances to ordinal 2 and attaches the packet (`[WEFTCTX RECALL]`)."""
     clock = Clock()
-    host = _host(tmp_path / "repeat.db", clock)
+    # r_budget = 0: the rebuild renders NO [RETRIEVED CONTEXT] (REQ-08-03), so
+    # the seed window stays at the baseline shape and the FINAL turn is the
+    # reuse consult that binds+applies the packet.
+    host = _host(tmp_path / "repeat.db", clock,
+                 assembly_retrieved_min_ratio=0, assembly_retrieved_max_ratio=0)
     cleanup(host)
     eng = host.engine
     _seed_indexed(eng, eng.session_id, "ev_marker", "MEMORY-MARKER-EV1 alpha content")
@@ -698,9 +713,13 @@ def test_c10_repeated_select_same_turn_is_idempotent(cleanup, tmp_path):
     assert eng._prepared_packet.source.source_ordinal == 1
     rows = _admission_rows(eng.store)
     assert len(rows) == 1 and rows[0][5] == "committed"
-    # the NEXT new uid: ordinal 2 (progress not broken) binds + applies
+    # the NEXT new uid: ordinal 2 (progress not broken) binds + applies.
+    # The history stays COHERENT with the tool-loop window (the assistant
+    # message the last assembly actually sent): a rewritten middle message
+    # would drift the cycle into a rebuild, and the rebuild site no longer
+    # consumes the packet (REQ-08-03) -- only the reuse consult applies it.
     u2 = _user(1, uid="u2")
-    hist = [u1, {"role": "assistant", "content": "answer 0"}, u2]
+    hist = [u1, {"role": "assistant", "content": "tool iteration 1"}, u2]
     sent2 = _select(host, hist, u2, admission=None, chat_voice_mode=False)
     tc2 = eng._trusted_turn_context
     assert isinstance(tc2, TurnContext)

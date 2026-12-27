@@ -1,10 +1,13 @@
 """WEFTCTX-06 phase 04 / REQ-06-03 (AC-06-03): managed truncation of tool
-candidates (tool_call/tool_output) ONLY inside the [WEFTCTX RECALL] block.
+candidates (tool_call/tool_output) inside the [WEFTCTX RECALL] block.
+WEFTCTX-08 REQ-08-04 extends the SAME helper to [RETRIEVED CONTEXT] (the
+block-level contract is pinned in section 5; the full matrix lives in
+test_weftctx08_phase02).
 
 `context_tool_output_max_chars` (default 0) = no truncation (byte-identical);
 N > 0 caps the tool-candidate content at N chars + one note line carrying the
 event id usable with fetch_event. user/assistant replies are never truncated;
-tail/seed outside [WEFTCTX RECALL] (and the existing oversized-message cap)
+tail/seed outside the memory blocks (and the existing oversized-message cap)
 stay untouched.
 """
 import pytest
@@ -198,14 +201,35 @@ def test_attached_recall_drops_lines_already_in_prompt(cleanup, tmp_path):
     assert eng.sawtooth._render_attached_recall(packet, [], "") == ""
 
 
-# --- 5. outside [WEFTCTX RECALL]: retrieved block + the existing oversized cap -----------
+# --- 5. [RETRIEVED CONTEXT] + the existing oversized cap ---------------------------------
+# WEFTCTX-08 REQ-08-04: the tool cap applies INSIDE [RETRIEVED CONTEXT] too --
+# the same ONE helper as [WEFTCTX RECALL] (the full per-case matrix lives in
+# test_weftctx08_phase02; here the block-level contract is pinned).
 
-def test_retrieved_context_block_not_truncated(cleanup, tmp_path):
+def test_retrieved_context_block_tool_capped(cleanup, tmp_path):
     eng = cleanup(_engine(tmp_path, context_tool_output_max_chars=500))
     saw = eng.sawtooth
     msg, _loss = saw._memory_block(["[WEFTCTX MEMORY]"], [_cand("tool_output", "ev_t", "T" * 1200)],
                                    [], 100_000)
-    assert "T" * 1200 in msg["content"]        # [RETRIEVED CONTEXT] keeps the full content
+    assert "[RETRIEVED CONTEXT]" in msg["content"]
+    assert "[tool_output id=ev_t] " + "T" * 500 + "\n" + NOTE_TPL.format("ev_t") \
+        in msg["content"]
+    assert "T" * 501 not in msg["content"]
+    assert msg["content"].count("ответ обрезан") == 1
+
+
+def test_retrieved_context_block_default_zero_byte_identical(cleanup, tmp_path):
+    eng = cleanup(_engine(tmp_path))          # default limit 0
+    saw = eng.sawtooth
+    cands = [_cand("user_message", "ev_u", "U" * 1200),
+             _cand("tool_output", "ev_t", "T" * 1200)]
+    msg, _loss = saw._memory_block(["[WEFTCTX MEMORY]"], cands, [], 100_000)
+    # golden legacy format: header + one "[type id=event_id] content" line per
+    # candidate, nothing truncated
+    expected = ("[WEFTCTX MEMORY]\n\n[RETRIEVED CONTEXT]\n"
+                + "\n".join(f"[{c.type} id={c.event_id}] {c.content}"
+                            for c in sorted(cands, key=lambda c: (-c.score, c.event_id))))
+    assert msg["content"] == expected
     assert "ответ обрезан" not in msg["content"]
 
 
