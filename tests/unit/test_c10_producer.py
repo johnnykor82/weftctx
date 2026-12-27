@@ -634,6 +634,151 @@ def test_synthesized_retry_no_catchup_then_successor_commits(cleanup, tmp_path):
     assert len(gen) == 1 and gen[0][1] in ("full", "partial")
 
 
+# --- idempotent re-capture: repeated select_context within ONE turn (same uid) -----------
+
+def test_c10_repeated_select_same_turn_is_idempotent(cleanup, tmp_path):
+    """Live defect 2026-12-27 (host tool-loop): the host calls select_context
+    on EVERY LLM iteration of one turn with the SAME incoming_message (same
+    durable message_uid). Before the fix the repeat allocated ordinal last+1
+    -> the 1:1 UID CAS refused it (uid_reused_different_ordinal) -> the
+    fail-closed clear lost the in-flight turn (no COMMITTED, no prepare-job).
+    The repeat must be idempotent: exactly ONE admission row, the ordinal
+    never grows, every call keeps the PREFETCH decision (consult, never the
+    INLINE fallback), the turn still commits + prepares, and the NEXT new uid
+    advances to ordinal 2 and attaches the packet (`[WEFTCTX RECALL]`)."""
+    clock = Clock()
+    host = _host(tmp_path / "repeat.db", clock)
+    cleanup(host)
+    eng = host.engine
+    _seed_indexed(eng, eng.session_id, "ev_marker", "MEMORY-MARKER-EV1 alpha content")
+    u1 = _user(0, words=800, uid="u1")
+    # iteration 1: the first capture admits at ordinal 1
+    _select(host, [u1], u1, admission=None, chat_voice_mode=False)
+    tc = eng._trusted_turn_context
+    assert isinstance(tc, TurnContext)
+    assert tc.admission_ordinal == 1 and tc.durable_uid == "u1"
+    # iterations 2..N: the tool-loop re-presents the SAME incoming_message
+    for _ in range(3):
+        _select(host, [u1], u1, admission=None, chat_voice_mode=False)
+        # no second admission row, the ordinal never grows
+        rows = _admission_rows(eng.store)
+        assert len(rows) == 1 and rows[0][1] == "u1"
+        snap = eng.store.load_admission_state(
+            profile_id=eng.agent, host_scope="native", session_id=eng.session_id)
+        assert snap["last_ordinal"] == 1
+        # the SAME admitted ordinal, the typed context survives every repeat
+        tc = eng._trusted_turn_context
+        assert isinstance(tc, TurnContext)
+        assert tc.admission_ordinal == 1 and tc.durable_uid == "u1"
+        assert eng._trusted_turn is not None and eng._trusted_turn[0] is tc
+        # the decision stays PREFETCH (consult traces) -- never the INLINE
+        # fallback, never a synchronous heavy gather
+        decision = eng.sawtooth._current_prepare_decision
+        assert decision.mode is AssemblyMode.PREFETCH
+        assert decision.reason != "no_trusted_turn_prefetch_fallback_inline"
+    # a real tool-loop iteration with a GROWN history (assistant message
+    # appended, cache miss -> full assembly) re-presents the same incoming
+    # uid: still one row, the same ordinal, still no INLINE fallback
+    grown = [u1, {"role": "assistant", "content": "tool iteration 1"}]
+    _select(host, grown, u1, admission=None, chat_voice_mode=False)
+    rows = _admission_rows(eng.store)
+    assert len(rows) == 1 and rows[0][1] == "u1"
+    tc = eng._trusted_turn_context
+    assert isinstance(tc, TurnContext)
+    assert tc.admission_ordinal == 1 and tc.durable_uid == "u1"
+    decision = eng.sawtooth._current_prepare_decision
+    assert decision.mode is AssemblyMode.PREFETCH
+    assert decision.reason != "no_trusted_turn_prefetch_fallback_inline"
+    # the turn completes: COMMITTED + the prepare-job builds the packet
+    _complete(host, [u1], status="completed", saved=True)
+    assert eng.wait_for_prepare_job(timeout=10)
+    assert eng._prepared_packet is not None
+    assert eng._prepared_packet.source.source_uid == "u1"
+    assert eng._prepared_packet.source.source_ordinal == 1
+    rows = _admission_rows(eng.store)
+    assert len(rows) == 1 and rows[0][5] == "committed"
+    # the NEXT new uid: ordinal 2 (progress not broken) binds + applies
+    u2 = _user(1, uid="u2")
+    hist = [u1, {"role": "assistant", "content": "answer 0"}, u2]
+    sent2 = _select(host, hist, u2, admission=None, chat_voice_mode=False)
+    tc2 = eng._trusted_turn_context
+    assert isinstance(tc2, TurnContext)
+    assert tc2.admission_ordinal == 2 and tc2.durable_uid == "u2"
+    assert tc2.predecessor_uid == "u1"
+    joined = json.dumps(sent2 or [], ensure_ascii=False)
+    assert "MEMORY-MARKER-EV1" in joined
+    assert "[WEFTCTX RECALL]" in joined or "[RETRIEVED CONTEXT]" in joined
+    gen = _gen_rows(eng.store)
+    assert len(gen) == 1 and gen[0][1] in ("full", "partial")
+
+
+def test_c10_repeated_select_trusted_admission_same_turn_is_idempotent(cleanup, tmp_path):
+    """The SAME live defect through the TRUSTED host path (a bound-admission
+    dict instead of config-first synthesis): both paths run through
+    `_capture_trusted_turn`, so the repeat reuses the admitted ordinal there
+    too -- one row, no ordinal growth, the typed context survives, and the
+    turn still commits + prepares."""
+    clock = Clock()
+    host = _host(tmp_path / "repeat_trusted.db", clock)
+    cleanup(host)
+    eng = host.engine
+    _seed_indexed(eng, eng.session_id, "ev_marker_t", "MEMORY-MARKER-EV2 alpha content")
+    u1 = _user(0, words=800, uid="u1")
+    _select(host, [u1], u1, admission=_admission(turn_id="t1"))
+    tc = eng._trusted_turn_context
+    assert isinstance(tc, TurnContext)
+    assert tc.admission_ordinal == 1 and tc.durable_uid == "u1"
+    for _ in range(2):
+        _select(host, [u1], u1, admission=_admission(turn_id="t1"))
+        rows = _admission_rows(eng.store)
+        assert len(rows) == 1 and rows[0][1] == "u1"      # no second row
+        tc = eng._trusted_turn_context
+        assert isinstance(tc, TurnContext)
+        assert tc.admission_ordinal == 1 and tc.durable_uid == "u1"
+        assert tc.turn_id == "t1" and tc.source_mode.value == "explicit_text"
+        decision = eng.sawtooth._current_prepare_decision
+        assert decision.mode is AssemblyMode.PREFETCH
+        assert decision.reason != "no_trusted_turn_prefetch_fallback_inline"
+    _complete(host, [u1], status="completed", saved=True)
+    assert eng.wait_for_prepare_job(timeout=10)
+    assert eng._prepared_packet is not None
+    rows = _admission_rows(eng.store)
+    assert len(rows) == 1 and rows[0][5] == "committed"
+    # the next new uid still advances (progress not broken)
+    u2 = _user(1, uid="u2")
+    hist = [u1, {"role": "assistant", "content": "answer 0"}, u2]
+    sent2 = _select(host, hist, u2, admission=_admission(turn_id="t2"))
+    tc2 = eng._trusted_turn_context
+    assert isinstance(tc2, TurnContext)
+    assert tc2.admission_ordinal == 2 and tc2.durable_uid == "u2"
+    joined = json.dumps(sent2 or [], ensure_ascii=False)
+    assert "MEMORY-MARKER-EV2" in joined
+    assert "[WEFTCTX RECALL]" in joined or "[RETRIEVED CONTEXT]" in joined
+
+
+def test_c10_new_uid_mid_turn_still_advances_ordinal(cleanup, tmp_path):
+    """The idempotent reuse must NOT swallow a genuinely NEW uid presented
+    before the previous turn resolved: a distinct durable uid at the head is
+    a different turn -- it admits at ordinal last+1 (strict +1 successor,
+    predecessor = the head uid), so ordinal progress is never broken."""
+    clock = Clock()
+    host = _host(tmp_path / "newuid_midturn.db", clock)
+    cleanup(host)
+    eng = host.engine
+    u1 = _user(0, uid="u1")
+    _select(host, [u1], u1, admission=None, chat_voice_mode=False)
+    u2 = _user(1, uid="u2")
+    _select(host, [u1, u2], u2, admission=None, chat_voice_mode=False)
+    rows = _admission_rows(eng.store)
+    assert len(rows) == 2
+    assert rows[0][0] == 1 and rows[0][1] == "u1"
+    assert rows[1][0] == 2 and rows[1][1] == "u2"
+    tc = eng._trusted_turn_context
+    assert isinstance(tc, TurnContext)
+    assert tc.admission_ordinal == 2 and tc.durable_uid == "u2"
+    assert tc.predecessor_uid == "u1"
+
+
 # --- AC-05-21c / AC-05-53a: no job without a TRUE committed success ----------------------
 
 def test_c10_no_prepare_without_committed_success(cleanup, tmp_path, monkeypatch):

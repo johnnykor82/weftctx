@@ -1176,6 +1176,41 @@ class WeftCore:
             return None
         return mode, turn_id
 
+    def _make_turn_context(self, uid: str, ordinal: int, predecessor_uid: Optional[str],
+                           mode: prepare_attach.SourceMode, turn_id: str,
+                           cvm: Optional[bool]) -> prepare_attach.TurnContext:
+        """Build the per-turn TurnContext for an admission at ``ordinal`` --
+        the fresh CAS position on the normal path, the durable admitted
+        identity on the idempotent re-capture (restore) path. The append-only
+        admitted-uid watermark (the TurnContext prefix boundary) grows
+        monotonically, so a rebuilt/reset session invalidates old packets by
+        prefix mismatch instead of silently reusing them."""
+        snap = self.store.load_admission_state(
+            profile_id=self.agent, host_scope=_C10_HOST_SCOPE,
+            session_id=self.session_id) or {}
+        prefix_keys = tuple(str(r["uid"]) for r in
+                            sorted(snap.get("records", []), key=lambda r: int(r["ordinal"])))
+        cycle = self.sawtooth.cycle
+        return prepare_attach.TurnContext(
+            profile_id=self.agent, host_scope=_C10_HOST_SCOPE,
+            session_id=self.session_id, durable_uid=uid,
+            predecessor_uid=predecessor_uid, admission_ordinal=ordinal,
+            source_mode=mode,
+            cycle_id=int(cycle["cycle_id"]) if cycle else 0,
+            anchor_key=str(cycle["snapshot"]["anchor_key"]) if cycle else "",
+            prefix_keys=prefix_keys,
+            model=self._hermes_llm.get("model") or "",
+            route="",  # the engine does not track a route/effort axis (both sides equal)
+            # The engine has no ACL/forget revision tracking yet: declared
+            # constant, equal on both sides; the C7 store CAS still validates
+            # equality against the bound authority at confirm time.
+            acl_revision=0, forget_revision=0,
+            watermark_high=int(self.config.get("assembly_high_watermark_tokens") or 0)
+                           or self._budget_tokens,
+            watermark_low=int(self.config.get("assembly_low_watermark_tokens") or 0),
+            hard_max=int(self.config.get("assembly_hard_max_tokens") or 0),
+            turn_id=turn_id, chat_voice_mode=cvm)
+
     def _capture_trusted_turn(self, incoming_message: Dict[str, Any],
                               trusted_admission: Optional[Dict[str, Any]],
                               chat_voice_mode: Optional[bool] = None) -> None:
@@ -1206,6 +1241,38 @@ class WeftCore:
         trusted "unknown" answer: it CLEARS the context (no stale cross-turn flag,
         REQ-05-50) and is NEVER synthesized."""
         uid = incoming_message.get("message_uid") if isinstance(incoming_message, dict) else None
+        # Idempotent re-capture (live defect 2026-12-27): the host calls
+        # select_context again on later LLM iterations of the SAME unfinished
+        # turn, re-presenting the same durable message_uid. Re-admitting at
+        # last+1 is refused by the 1:1 UID CAS (uid_reused_different_ordinal)
+        # and the fail-closed clear would lose the in-flight prefetch turn
+        # (no COMMITTED outcome, no prepare-job mid-turn). When the head
+        # admission record already carries this uid WITHOUT a terminal
+        # outcome, it IS the same turn: reuse the admitted ordinal -- never a
+        # new admission, a new ordinal, a generation bump or a query append.
+        gate = prior = None
+        if isinstance(uid, str) and uid and self.session_id:
+            gate = admission.StoreBackedGate.restore(
+                self.store, profile_id=self.agent, host_scope=_C10_HOST_SCOPE,
+                session_id=self.session_id)
+            last = gate.last_ordinal
+            prior = gate.record(last) if last is not None else None
+            if prior is not None and prior.uid == uid and prior.outcome is None:
+                if (self._trusted_turn is not None
+                        and self._trusted_turn[0].durable_uid == uid):
+                    return          # already captured in this process: pure no-op
+                # In-memory state lost (restart/cleared): restore the SAME
+                # admitted identity from the durable record (no new admit).
+                tc = self._make_turn_context(
+                    uid, prior.ordinal, prior.predecessor_uid, prior.source_mode,
+                    prior.turn_id,
+                    chat_voice_mode if isinstance(chat_voice_mode, bool) else None)
+                self._trusted_turn_context = tc
+                query = incoming_message.get("content")
+                self._trusted_turn = (tc, query if isinstance(query, str) else "")
+                logger.info(f"weftctx: trusted admission reused uid={uid} "
+                            f"ordinal={prior.ordinal} (repeat capture, same turn)")
+                return
         if trusted_admission is None:
             if not isinstance(uid, str) or not uid or not self.session_id:
                 return                          # no durable uid -> nothing synthesized,
@@ -1230,41 +1297,11 @@ class WeftCore:
             # inline/shadow/off: the exact legacy path; the producer stays out.
             self._trusted_turn = None
             return
-        gate = admission.StoreBackedGate.restore(
-            self.store, profile_id=self.agent, host_scope=_C10_HOST_SCOPE,
-            session_id=self.session_id)
-        last = gate.last_ordinal
+        # gate/prior/last were resolved by the idempotent re-capture check
+        # above (this point is only reached with a durable uid + session).
         ordinal = (last or 0) + 1
-        prior = gate.record(last) if last is not None else None
         predecessor_uid = prior.uid if prior is not None else None
-        # Append-only admitted-uid watermark (the TurnContext prefix boundary):
-        # grows monotonically, so a rebuilt/reset session invalidates old
-        # packets by prefix mismatch instead of silently reusing them.
-        snap = self.store.load_admission_state(
-            profile_id=self.agent, host_scope=_C10_HOST_SCOPE,
-            session_id=self.session_id) or {}
-        prefix_keys = tuple(str(r["uid"]) for r in
-                            sorted(snap.get("records", []), key=lambda r: int(r["ordinal"])))
-        cycle = self.sawtooth.cycle
-        tc = prepare_attach.TurnContext(
-            profile_id=self.agent, host_scope=_C10_HOST_SCOPE,
-            session_id=self.session_id, durable_uid=uid,
-            predecessor_uid=predecessor_uid, admission_ordinal=ordinal,
-            source_mode=mode,
-            cycle_id=int(cycle["cycle_id"]) if cycle else 0,
-            anchor_key=str(cycle["snapshot"]["anchor_key"]) if cycle else "",
-            prefix_keys=prefix_keys,
-            model=self._hermes_llm.get("model") or "",
-            route="",  # the engine does not track a route/effort axis (both sides equal)
-            # The engine has no ACL/forget revision tracking yet: declared
-            # constant, equal on both sides; the C7 store CAS still validates
-            # equality against the bound authority at confirm time.
-            acl_revision=0, forget_revision=0,
-            watermark_high=int(self.config.get("assembly_high_watermark_tokens") or 0)
-                           or self._budget_tokens,
-            watermark_low=int(self.config.get("assembly_low_watermark_tokens") or 0),
-            hard_max=int(self.config.get("assembly_hard_max_tokens") or 0),
-            turn_id=turn_id, chat_voice_mode=cvm)
+        tc = self._make_turn_context(uid, ordinal, predecessor_uid, mode, turn_id, cvm)
         budget_ms = float(self.config.get("context_prepare_attach_deadline_ms") or 200)
         result = admission.attach_at_admission(
             gate, self._prepared_packet, tc, policy_config, [], budget_ms,

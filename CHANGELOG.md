@@ -38,6 +38,9 @@ truncation. Stage branch `stage-05/prepare-attach` only — no release, no tag.
   mode still follows `mode_text`; only `prefetch` falls back to inline
   (`no_trusted_turn_prefetch_fallback_inline`), never a prefetch dead-end.
   Owner decision 2026-12-27 (no separate spec; recorded here).
+- Repeated `select_context` calls within one turn (same durable `message_uid`) are
+  idempotent: the already-admitted ordinal is reused instead of being re-admitted
+  (`uid_reused_different_ordinal`), so prefetch commit/prepare is not lost mid-turn.
 
 ### Removed
 

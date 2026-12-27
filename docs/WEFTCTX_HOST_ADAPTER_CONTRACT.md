@@ -91,6 +91,9 @@ value follows `context_prepare.mode_text`. With no admitted trusted turn the mod
 (`no_trusted_turn_prefetch_fallback_inline`) — the packet pipeline cannot run without an
 admitted turn, so a prefetch-configured host without a durable uid never dead-ends.
 Explicit-but-invalid admission payloads still clear the turn (never synthesized).
+Repeated `select_context` calls within one unfinished turn (the same durable `message_uid`
+re-presented, e.g. per LLM iteration) are idempotent: the already-admitted ordinal is
+reused, never re-admitted, so the prefetch commit/prepare survives the whole turn.
 
 ## 6. Данные и настройки
 
