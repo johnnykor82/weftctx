@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased — WEFTCTX-07
+
+Speculative prefetch prepare: the heavy gather/build for the next turn's
+prefetch packet now runs in the background at turn admission (inside
+`select_context`, while the LLM generates the reply) and the durable publish
+stays after COMMITTED. Stage branch `stage-05/prepare-attach` only — no
+release, no tag.
+
+### Changed
+
+- `weftctx/core.py`: `_run_prepare_job` is split into gather/build
+  (`_gather_and_build_query`: combined query + retrieval + `prepare(...)`) and
+  publish (`_publish_prepared`: publish-time prefix/fingerprint re-snapshot,
+  generation re-check under the lifecycle lock, `mark_prepared`,
+  `_prepared_packet`). With the PREFETCH policy (including
+  `chat_voice_mode=True`) the speculative build is submitted in the background
+  at admission (`_capture_trusted_turn`); the result is kept in an in-memory
+  per-ordinal cache. `_record_turn_outcome` on COMMITTED publishes from the
+  cache without a second retrieval, or falls back to the previous
+  post-COMMITTED path (`_submit_prepare_job`); a non-COMMITTED turn discards
+  the speculative result and never calls `mark_prepared`. Invariants unchanged:
+  successor claim (+1 / predecessor), freeze-on-admit, late-never-attach,
+  generation CAS, committed-head requirement for `mark_prepared`.
+  Non-PREFETCH policies and legacy hosts behave as before.
+
 ## Unreleased — WEFTCTX-06
 
 Consolidation of the stage 05 prepare→attach pipeline: context assembly identity

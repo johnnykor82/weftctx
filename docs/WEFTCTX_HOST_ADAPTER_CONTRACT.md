@@ -109,6 +109,16 @@ admission snapshot raises inside the engine on ANY turn (including inline/off-co
 hosts) — the exception is not caught by `select_context` (the only engine-side exception
 handled there is `PromptBudgetExceeded`), so the turn fails closed within the engine.
 
+### Speculative prepare timing (WEFTCTX-07)
+
+The host contract is unchanged (`select_context` before the LLM call,
+`on_turn_complete` after the turn is persisted). Inside the plugin, the
+prefetch packet is now built speculatively in the background at admission
+(inside `select_context`, PREFETCH policy only) and published durably only
+after the turn is COMMITTED (`on_turn_complete`). If the speculative build is
+not ready at commit time, the previous post-commit prepare path runs as a
+fallback; a non-committed turn discards the speculative result.
+
 ## 6. Данные и настройки
 
 - Каталог данных (`config.yaml`, `db/plugin.db`, `trace.jsonl`): переменная `WEFTCTX_HOME`; по умолчанию — папка, содержащая пакет `weftctx/` (для Hermes это папка плагина, данные прежних версий остаются на месте).
