@@ -850,11 +850,13 @@ def _topic_shift_dialogue():
 
 
 def test_prefetch_topic_switch_suppressed_tail_only(cleanup, tmp_path):
-    """Blocker 2: a topic switch in prefetch mode runs NO synchronous topic-embedding
-    work (the topic.switched / topic.plan gates `not self._optional_mode_active()`
-    hold -- the spies stay empty), the topic-switch early rebuild is suppressed (no
-    "topic" rebuild reason anywhere), and the fallback stays tail-only with the
-    mandatory part intact."""
+    """Blocker 2 (WEFTCTX-08 phase 03 updated): the topic-switch EARLY trigger in
+    select() stays suppressed in prefetch (topic.switched is never consulted, no
+    "topic" rebuild reason anywhere -- REQ-05-34: no synchronous heavy
+    topic-embedding work on the request path), while the REBUILD-SITE topic
+    planning (topic.plan inside _rebuild) now runs in prefetch exactly like in
+    inline (AC-08-05: topic-aware seed and [TOPIC HISTORY] are not disabled for
+    prefetch). The fallback stays tail-only with the mandatory part intact."""
     clock = Clock()
     host = _host(tmp_path / "topic_pf.db", clock, context_prepare_mode_text="prefetch",
                  **_TOPIC_KNOBS)
@@ -872,9 +874,9 @@ def test_prefetch_topic_switch_suppressed_tail_only(cleanup, tmp_path):
         sent = host.call(chat[: i + 1])
     reasons = [r.get("reason") for r in _records(host.engine) if r.get("kind") == "call"]
     assert "topic" not in reasons              # topic-switch early rebuild suppressed
-    assert topic_calls == []                   # no synchronous topic-embedding work
-    # (the rebuild-site retrieval itself now runs in prefetch -- REQ-08-03;
-    #  the topic gates above are what this test pins until phase 03)
+    assert "switched" not in topic_calls       # the EARLY trigger stays gated (REQ-05-34)
+    # phase 03 (AC-08-05): the rebuild-site topic planning runs in prefetch like
+    # in inline -- topic.plan fires from _rebuild, never from the request path.
     traces = _prefetch_traces(host.engine)
     assert traces and all(t.get("outcome") == "packet_absent_tail_only" for t in traces)
     assert all(t.get("canonical_attached") is False for t in traces)

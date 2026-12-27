@@ -284,6 +284,13 @@ class SawtoothAssembler:
         self._tokens: "OrderedDict[str, int]" = OrderedDict()
         self._invalid_logged = False
         self.topic = topic_mod.TopicTracker(engine)
+        # WEFTCTX-08 REQ-08-05 (variant A): ONE in-memory slot for the deferred
+        # PREFETCH rebuild -- the heavy retrieval of the watermark-triggering
+        # turn N runs in the background (engine prepare executor), the rebuilt
+        # prompt is applied at the NEXT select (turn N+1). Filled by
+        # `_defer_prefetch_rebuild`, consumed in `select()`; invalidated by
+        # any synchronous rebuild and by `reset()`.
+        self._deferred_rebuild: Optional[Dict[str, Any]] = None
 
     # --- config & budget ----------------------------------------------------
 
@@ -354,6 +361,8 @@ class SawtoothAssembler:
 
     def reset(self) -> None:
         self.cycle, self.overrides = None, {}
+        # WEFTCTX-08 REQ-08-05: a session reset kills any pending deferred rebuild
+        self._deferred_rebuild = None
 
     # --- main entry -----------------------------------------------------------
 
@@ -474,6 +483,25 @@ class SawtoothAssembler:
         elif cold and savings_ok:
             return self._rebuild("idle", host_messages, keys, system_prompt, request_prefix, head_hash,
                                  current_user_message, marks, now)
+        # WEFTCTX-08 REQ-08-05 (variant A): apply a READY deferred PREFETCH rebuild
+        # at this turn (N+1). The heavy retrieval was prepared in the background at
+        # the watermark trigger of turn N -- the LLM of turn N never waited for it.
+        # Validity: mode still PREFETCH + same session + same cycle (any synchronous
+        # rebuild or reset clears the slot, so a stale slot can never apply). Not
+        # done yet -> keep the slot; this turn stays on the old snapshot (reuse).
+        deferred = self._deferred_rebuild
+        if deferred is not None:
+            decision = getattr(self, "_current_prepare_decision", None)
+            if (decision is None or decision.mode is not AssemblyMode.PREFETCH
+                    or deferred["session_id"] != self._session()
+                    or deferred["cycle_id"] != self.cycle["cycle_id"]):
+                self._deferred_rebuild = None      # stale: safe fallback (reuse)
+            elif deferred["done"]:
+                self._deferred_rebuild = None
+                return self._rebuild(deferred["reason"], host_messages, keys, system_prompt,
+                                     request_prefix, head_hash, current_user_message, marks, now,
+                                     detail={"deferred_apply": True},
+                                     prepared_candidates=deferred["result"] or [])
         out = self._render(snap, tail, tail_keys, set(sent), request_prefix, current_user_message, marks, now)
         effective = self.calibrated(self._estimate_out(snap, out, tail_keys))
         if effective >= marks["high"]:
@@ -495,8 +523,21 @@ class SawtoothAssembler:
             return self._rebuild("topic", host_messages, keys, system_prompt, request_prefix, head_hash,
                                  current_user_message, marks, now)
         if effective >= marks["high"] and min_steps_ok:
-            return self._rebuild("watermark", host_messages, keys, system_prompt, request_prefix, head_hash,
-                                 current_user_message, marks, now)
+            # WEFTCTX-08 REQ-08-05 (variant A): in PREFETCH the heavy rebuild
+            # retrieval is prepared IN THE BACKGROUND (turn N's message), the LLM
+            # does not wait -- this turn keeps the old snapshot (reuse below) and
+            # the prepared rebuild is applied at the NEXT select (turn N+1).
+            # INLINE/SHADOW/OFF and the non-threshold triggers stay synchronous.
+            # OVERFLOW stays synchronous in every mode: the reuse path has NO
+            # hard-cap check (the typed PromptBudgetExceeded refusal lives inside
+            # `_rebuild`), so deferring it would silently send a past-hard prompt.
+            decision = getattr(self, "_current_prepare_decision", None)
+            if (decision is not None and decision.mode is AssemblyMode.PREFETCH
+                    and self._defer_prefetch_rebuild(current_user_message, "watermark")):
+                pass  # fall through to the reuse path: old snapshot on turn N
+            else:
+                return self._rebuild("watermark", host_messages, keys, system_prompt, request_prefix, head_hash,
+                                     current_user_message, marks, now)
         if effective > marks["hard"]:
             return self._rebuild("overflow", host_messages, keys, system_prompt, request_prefix, head_hash,
                                  current_user_message, marks, now)
@@ -828,6 +869,58 @@ class SawtoothAssembler:
             return "" if TAIL_ONLY_FALLBACK_HINT in prompt_text else TAIL_ONLY_FALLBACK_HINT
         return ""
 
+    def _defer_prefetch_rebuild(self, query: str, reason: str) -> bool:
+        """WEFTCTX-08 REQ-08-05 (variant A): launch the background preparation of
+        a PREFETCH rebuild -- the heavy retrieval (`_retrieve`, the same pipeline
+        step the synchronous rebuild runs) over the CURRENT user message of turn
+        N, on the engine's single prepare executor. The LLM never waits: the
+        caller falls through to the reuse path (old snapshot) and the prepared
+        result is applied by `_rebuild` at the NEXT select (turn N+1, with the
+        `PREFETCH_STALENESS_NOTE`). Returns True when the preparation is pending
+        (or already pending for this cycle -- no second launch), False when it
+        could NOT be launched and the caller must rebuild synchronously.
+
+        The background job runs ONLY the retrieval; the prompt-present filter,
+        tool-cap, `_fill_chunks(r_budget)` and render stay in `_rebuild` at
+        apply time -- they depend on the N+1 prompt state and budget, and the
+        filter against the N+1 prompt is mandatory (the N+1 tail may already
+        carry an event the N retrieval surfaced)."""
+        if not query or self.cycle is None:
+            return False
+        session = self._session()
+        cycle_id = self.cycle["cycle_id"]
+        existing = self._deferred_rebuild
+        if existing is not None and existing["session_id"] == session \
+                and existing["cycle_id"] == cycle_id:
+            return True                              # already pending: wait for it
+        now = self.clock()
+        slot: Dict[str, Any] = {"query": query, "reason": reason,
+                                "session_id": session, "cycle_id": cycle_id,
+                                "done": False, "result": None}
+        self._deferred_rebuild = slot
+        executor = getattr(self.engine, "_prepare_executor", None)
+        if executor is None:
+            self._deferred_rebuild = None
+            return False
+        def _job():
+            try:
+                result = self._retrieve(query, now)
+            except Exception as e:
+                logger.warning(f"sawtooth: deferred rebuild retrieval failed: {e}")
+                result = []
+            # publish ONLY while the slot is still ours (never resurrect a
+            # slot cleared by reset()/a sync rebuild/a replaced launch)
+            if self._deferred_rebuild is slot:
+                slot["result"] = result
+                slot["done"] = True
+        try:
+            executor.submit(_job)
+        except Exception as e:
+            logger.warning(f"sawtooth: deferred rebuild submit failed: {e}")
+            self._deferred_rebuild = None
+            return False
+        return True
+
     def _rebuild_retrieve(self, query: str, now: float) -> List[Any]:
         """C6a routing of the REBUILD optional-retrieval site (_retrieve). The same
         shared decision as the reuse site. WEFTCTX-08 REQ-08-03: ONE pipeline in
@@ -1082,8 +1175,12 @@ class SawtoothAssembler:
     # --- rebuild ----------------------------------------------------------------
 
     def _rebuild(self, reason, host_messages, keys, system_prompt, request_prefix, head_hash,
-                 current_user_message, marks, now, detail=None):
+                 current_user_message, marks, now, detail=None,
+                 prepared_candidates: Optional[List[Any]] = None):
         started = time.perf_counter()
+        # WEFTCTX-08 REQ-08-05: ANY rebuild (synchronous or the deferred apply)
+        # supersedes a pending deferred preparation -- one slot, one truth.
+        self._deferred_rebuild = None
         engine = self.engine
         p0 = {"role": "system", "content": "\n\n".join(
             part for part in (system_prompt, SAWTOOTH_HINT if self._cfg("memory_access_hint_enabled") else None)
@@ -1112,7 +1209,13 @@ class SawtoothAssembler:
         t0 = sum(self.tokens(tok_keys[k], host_messages[k]) for k in range(current_start, len(host_messages)))
         r_budget = max(r_min, min(r_max, low - s_tokens - t0))
         parts = self._memory_parts()
-        candidates = self._rebuild_retrieve(current_user_message, now)
+        # WEFTCTX-08 REQ-08-05 (variant A): the deferred PREFETCH apply passes the
+        # background-prepared retrieval candidates; every other path runs the
+        # synchronous retrieval (`_rebuild_retrieve` -> `_retrieve`, REQ-08-03).
+        if prepared_candidates is not None:
+            candidates = prepared_candidates
+        else:
+            candidates = self._rebuild_retrieve(current_user_message, now)
         # C-9a fix1 (REQ-05-32): the rebuild site of the tail-only fallback
         # surfaces the SAME static visible hint in the memory block (P1).
         # WEFTCTX-08 REQ-08-03: a PREFETCH rebuild now runs the full synchronous
@@ -1121,6 +1224,9 @@ class SawtoothAssembler:
         decision = getattr(self, "_current_prepare_decision", None)
         if decision is not None and decision.mode is AssemblyMode.PREFETCH and not candidates:
             parts = parts + [TAIL_ONLY_FALLBACK_HINT]
+        # The deferred apply rebuilds from turn N's retrieval at turn N+1: mark
+        # the lag next to [RETRIEVED CONTEXT] (REQ-08-05.2, invariant 8).
+        staleness_note = PREFETCH_STALENESS_NOTE if prepared_candidates is not None else ""
         tok = engine.prompt_builder.tokenizer
         current_events = engine._tail_event_keys(host_messages[current_start:])
         provisional = self._fill_chunks([c for c in candidates if (c.type, c.content or "") not in current_events],
@@ -1128,10 +1234,14 @@ class SawtoothAssembler:
         memory_estimate = tok("\n\n".join(parts + provisional)) + 8
         seed_limit = max(0, low - s_tokens - memory_estimate)
         start = self._seed_start(host_messages, tok_keys, limit=seed_limit)
-        # C6a: optional modes (off/prefetch) run NO synchronous heavy topic-embedding
-        # planning (REQ-05-34); the seed choice stays actual via the plain _seed_start.
+        # WEFTCTX-08 REQ-08-05 (AC-08-05): topic-aware seed and [TOPIC HISTORY]
+        # run in PREFETCH exactly like in INLINE -- only OFF suppresses them
+        # (invariant 11). The early topic-REBUILD trigger in select() stays
+        # gated for optional modes (REQ-05-34: no synchronous heavy topic-embedding
+        # work on the request path); the rebuild-site planning here is part of the
+        # rebuild itself, synchronous in every mode by REQ-08-05.2.
         topic_info: Dict[str, Any] = {"enabled": bool(self._cfg("topic_aware_seed"))
-                                      and not self._optional_mode_active()}
+                                      and (decision is None or decision.mode is not AssemblyMode.OFF)}
         if topic_info["enabled"]:
             plan = self.topic.plan(host_messages, keys, current_start, 0)
             boundary = plan["boundary"]
@@ -1152,7 +1262,8 @@ class SawtoothAssembler:
             topic_info["history_turns"] = len(plan["history_turns"])
         seed, seed_keys = host_messages[start:], keys[start:]
         t_tokens = sum(self.tokens(k, m) for k, m in zip(tok_keys[start:], seed))
-        p1, loss = self._memory_block(parts, candidates, seed, r_budget)
+        p1, loss = self._memory_block(parts, candidates, seed, r_budget,
+                                      staleness_note=staleness_note)
         p1_tokens = engine.prompt_builder.count_message_tokens(p1) if p1 else 0
 
         out = [p0] + list(request_prefix) + ([p1] if p1 else []) + list(seed)
@@ -1309,7 +1420,7 @@ class SawtoothAssembler:
         return parts
 
     def _memory_block(self, parts: List[str], candidates: List[Any], seed: List[Dict[str, Any]],
-                      budget: int) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
+                      budget: int, staleness_note: str = "") -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
         seed_events = self.engine._tail_event_keys(seed)
         pool = [c for c in candidates if (c.type, c.content or "") not in seed_events]
         # WEFTCTX-08 REQ-08-04: the ONE tool-cap helper (same as [WEFTCTX RECALL])
@@ -1319,7 +1430,13 @@ class SawtoothAssembler:
         pool = [_dc_replace(c, content=self._truncate_tool_content(c.type, c.content, c.event_id))
                 for c in pool]
         chunks, lost = self._fill_chunks(pool, budget) if budget > 0 else ([], [])
-        blocks = list(parts) + (["[RETRIEVED CONTEXT]\n" + "\n".join(chunks)] if chunks else [])
+        # WEFTCTX-08 REQ-08-05.2: the deferred apply marks the 1-turn lag next to
+        # [RETRIEVED CONTEXT]; synchronous rebuilds render the block unchanged.
+        if chunks:
+            header = "[RETRIEVED CONTEXT]" + (("\n" + staleness_note) if staleness_note else "")
+            blocks = list(parts) + [header + "\n" + "\n".join(chunks)]
+        else:
+            blocks = list(parts)
         loss = {"pool": len(pool), "lost": len(lost), "items": lost[:50]}
         return {"role": "user", "content": "\n\n".join(blocks)}, loss
 
