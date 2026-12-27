@@ -79,6 +79,12 @@ The signal is a separate per-turn chat flag (`agent._turn_chat_voice_mode`, take
 admission boundary before `_voice_turn_pending` is consumed); it is not inferred from message
 text or from `source_mode`.
 
+Tri-state for an absent `trusted_admission` (owner decision 2026-12-27): a modern host always
+passes `chat_voice_mode` as a literal bool (`False` = text turn), so a text turn without a
+trusted admission (desktop submit, `source_mode=unknown`) gets a synthesized local `unknown`
+admission and follows `context_prepare.mode_text`; `chat_voice_mode=None` (legacy host /
+offline) stays legacy inline. A literal `True` without a payload is never synthesized.
+
 ## 6. Данные и настройки
 
 - Каталог данных (`config.yaml`, `db/plugin.db`, `trace.jsonl`): переменная `WEFTCTX_HOME`; по умолчанию — папка, содержащая пакет `weftctx/` (для Hermes это папка плагина, данные прежних версий остаются на месте).

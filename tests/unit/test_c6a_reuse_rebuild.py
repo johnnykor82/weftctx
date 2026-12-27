@@ -177,7 +177,8 @@ def test_explicit_inline_mode_legacy_unchanged(cleanup, tmp_path):
 
 
 def test_unknown_source_mode_legacy_inline(cleanup, tmp_path):
-    """Trusted context but source_mode=UNKNOWN -> legacy inline even with prefetch."""
+    """Trusted context but source_mode=UNKNOWN -> legacy inline even with prefetch
+    (tri-state (c): no literal chat_voice_mode -- legacy host / offline)."""
     clock = Clock()
     host = _host(tmp_path / "c.db", clock, context_prepare_mode_text="prefetch")
     cleanup(host)
@@ -186,6 +187,41 @@ def test_unknown_source_mode_legacy_inline(cleanup, tmp_path):
     _run(host, clock, 2)
     assert len(spy) >= 1
     assert _prefetch_traces(host.engine) == []  # no optional consult at all
+
+
+def test_unknown_cvm_false_prefetch_runs_consult(cleanup, tmp_path):
+    """Tri-state (b), owner decision 2026-12-27: UNKNOWN + LITERAL
+    chat_voice_mode=False (modern host text turn) follows mode_text -- with
+    mode_text=prefetch the turn routes to the consult, never the synchronous
+    heavy gather."""
+    clock = Clock()
+    host = _host(tmp_path / "c_cvmfalse.db", clock, context_prepare_mode_text="prefetch")
+    cleanup(host)
+    host.engine._trusted_turn_context = _tc(source_mode=SourceMode.UNKNOWN,
+                                            chat_voice_mode=False)
+    spy = _spy_gather(host.engine)
+    _run(host, clock, 2)
+    assert spy == []                                   # no synchronous heavy gather
+    traces = _prefetch_traces(host.engine)
+    assert traces and all(t.get("outcome") == "packet_absent_tail_only"
+                          for t in traces)             # consult path, no packet injected
+
+
+def test_unknown_cvm_false_off_suppresses(cleanup, tmp_path):
+    """Tri-state (b) + mode_text=off: the literal-False UNKNOWN turn ALSO follows
+    the text config -- off is a deliberate suppression (new behaviour, pinned
+    explicitly; today UNKNOWN would stay inline)."""
+    clock = Clock()
+    host = _host(tmp_path / "c_cvmoff.db", clock, context_prepare_mode_text="off")
+    cleanup(host)
+    host.engine._trusted_turn_context = _tc(source_mode=SourceMode.UNKNOWN,
+                                            chat_voice_mode=False)
+    spy = _spy_gather(host.engine)
+    sent = _run(host, clock, 2)
+    assert spy == []                                   # optional auto retrieval suppressed
+    joined = [json.dumps(m, ensure_ascii=False) for prompt in sent for m in prompt]
+    assert not any("[WEFTCTX RECALL]" in j for j in joined)
+    assert _prefetch_traces(host.engine) == []         # suppression, not a fallback
 
 
 def test_voice_legacy_inline(cleanup, tmp_path):

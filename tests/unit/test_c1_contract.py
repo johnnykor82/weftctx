@@ -238,7 +238,16 @@ def test_policy_voice_without_chat_voice_mode_is_legacy_inline():
 def test_policy_text_and_unknown():
     assert resolve_policy(SourceMode.EXPLICIT_TEXT, _config(mode_text="prefetch")).optional_allowed
     assert not resolve_policy(SourceMode.EXPLICIT_TEXT, _config(mode_text="inline")).optional_allowed
+    # UNKNOWN tri-state (owner decision 2026-12-27): chat_voice_mode=None (legacy
+    # host / offline) stays legacy inline ...
     assert resolve_policy(SourceMode.UNKNOWN, _config()).mode is AssemblyMode.INLINE
+    assert resolve_policy(SourceMode.UNKNOWN, _config(), None).reason == "source_unknown_legacy_inline"
+    # ... a LITERAL chat_voice_mode=False (modern host, text turn without a trusted
+    # admission -> synthesized local UNKNOWN admission) follows mode_text ...
+    pol = resolve_policy(SourceMode.UNKNOWN, _config(mode_text="prefetch"), False)
+    assert pol.mode is AssemblyMode.PREFETCH and pol.optional_allowed is True
+    assert pol.reason == "mode_prefetch"
+    assert not resolve_policy(SourceMode.UNKNOWN, _config(mode_text="inline"), False).optional_allowed
     # chat_voice_mode=False keeps the exact text-configured behaviour
     assert resolve_policy(SourceMode.EXPLICIT_TEXT, _config(mode_text="prefetch"), False).optional_allowed
     assert not resolve_policy(SourceMode.EXPLICIT_TEXT, _config(mode_text="inline"), False).optional_allowed

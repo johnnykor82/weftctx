@@ -186,6 +186,28 @@ def test_text_modes_resolve_and_unknown_source_is_legacy():
     assert d.mode is pa.AssemblyMode.INLINE and d.reason == "source_unknown_legacy_inline"
 
 
+def test_unknown_source_follows_mode_text_with_cvm_false():
+    """UNKNOWN tri-state (owner decision 2026-12-27): a LITERAL chat_voice_mode=False
+    (modern host, text turn -- the producer synthesizes a local UNKNOWN admission)
+    resolves `mode_text` like EXPLICIT_TEXT; chat_voice_mode=None (legacy host /
+    offline) stays legacy inline regardless of the config."""
+    pa = _prepare_attach()
+    for mode, expected in (("inline", pa.AssemblyMode.INLINE),
+                           ("shadow", pa.AssemblyMode.SHADOW),
+                           ("prefetch", pa.AssemblyMode.PREFETCH),
+                           ("off", pa.AssemblyMode.OFF)):
+        d = pa.resolve_policy(pa.SourceMode.UNKNOWN,
+                              _policy_from_config(_cfg(context_prepare_mode_text=mode)), False)
+        assert d.mode is expected, mode
+    # a bogus mode_text degrades to legacy inline, exactly as for EXPLICIT_TEXT
+    d = pa.resolve_policy(pa.SourceMode.UNKNOWN, pa.PolicyConfig(mode_text="bogus"), False)
+    assert d.mode is pa.AssemblyMode.INLINE and d.reason == "text_mode_unknown_legacy_inline"
+    # cvm=None (legacy host / offline): legacy inline even with mode_text=prefetch
+    d = pa.resolve_policy(pa.SourceMode.UNKNOWN,
+                          _policy_from_config(_cfg(context_prepare_mode_text="prefetch")), None)
+    assert d.mode is pa.AssemblyMode.INLINE and d.reason == "source_unknown_legacy_inline"
+
+
 # --- independence: B flag vs the C modes -----------------------------------------
 
 @pytest.mark.parametrize("over", [

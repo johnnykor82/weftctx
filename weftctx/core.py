@@ -1190,24 +1190,37 @@ class WeftCore:
         head) are enforced by the store, not by this code. A CAS refusal fails
         closed: no context is set (legacy inline), the reason is logged.
 
-        ABSENT metadata (None -- a legacy host, or an offline test injecting the
-        context directly) leaves `_trusted_turn_context`/`_prepared_packet`
-        untouched: the producer only ever acts on an explicit C10 contract.
-        That is safe in production because a packet can only exist for the
-        NEXT successor ordinal, so a stale context can never claim it
+        ABSENT metadata (None) is TRI-STATE (owner decision 2026-12-27): the
+        modern host always passes `chat_voice_mode` as a
+        literal bool (False = text turn, True = voice), a legacy host / offline
+        caller passes None. Absent admission + literal non-True bool ->
+        synthesize a LOCAL UNKNOWN admission (`turn_id` = host message_uid), so
+        the text turn follows `context_prepare.mode_text` instead of legacy
+        inline. Absent admission + cvm=None (or cvm=True voice without a
+        payload) leaves `_trusted_turn_context`/`_trusted_turn` untouched: the
+        producer only ever acts on an explicit C10 contract or the modern-host
+        proof. That is safe in production because a packet can only exist for
+        the NEXT successor ordinal, so a stale context can never claim it
         (``not_immediate_successor``). Explicit-but-invalid metadata (unknown
         source_mode / missing turn_id) is a trusted tri-state answer of
         "unknown": it CLEARS the context (legacy inline, no stale cross-turn
-        flag, REQ-05-50)."""
-        if trusted_admission is None:
-            return
-        self._trusted_turn_context = None
-        self._trusted_turn = None
-        meta = self._trusted_admission_metadata(trusted_admission)
+        flag, REQ-05-50) and is NEVER synthesized."""
         uid = incoming_message.get("message_uid") if isinstance(incoming_message, dict) else None
-        if meta is None or not isinstance(uid, str) or not uid or not self.session_id:
-            return                              # cleared above: unknown -> legacy inline
-        mode, turn_id = meta
+        if trusted_admission is None:
+            if not isinstance(chat_voice_mode, bool) or chat_voice_mode is True:
+                return                          # legacy host / voice w/o payload: untouched
+            self._trusted_turn_context = None
+            self._trusted_turn = None
+            if not isinstance(uid, str) or not uid or not self.session_id:
+                return                          # no durable uid -> no synthesized admission
+            mode, turn_id = prepare_attach.SourceMode.UNKNOWN, uid
+        else:
+            self._trusted_turn_context = None
+            self._trusted_turn = None
+            meta = self._trusted_admission_metadata(trusted_admission)
+            if meta is None or not isinstance(uid, str) or not uid or not self.session_id:
+                return                          # cleared above: unknown -> legacy inline
+            mode, turn_id = meta
         # WEFTCTX-06 REQ-06-04: the separate per-turn host input; only a literal
         # bool is trusted (anything else -> None -> ordinary text configuration).
         cvm = chat_voice_mode if isinstance(chat_voice_mode, bool) else None

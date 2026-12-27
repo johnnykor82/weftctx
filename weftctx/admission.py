@@ -645,7 +645,7 @@ def attach_at_admission(gate: AdmissionGate, packet: Optional[PreparedPacket], l
                 or live.anchor_key != auth.anchor_key or live.cycle_id != auth.cycle_id
                 or tuple(live.prefix_keys) != auth.prefix_keys):
             return AttachResult(AttachStatus.NONE, "retry_authority_changed")
-        if resolve_policy(live.source_mode, config).reason != auth.policy_reason:
+        if resolve_policy(live.source_mode, config, live.chat_voice_mode).reason != auth.policy_reason:
             return AttachResult(AttachStatus.NONE, "retry_policy_changed")
         if op_now is None:
             op_now = time.monotonic()
@@ -698,7 +698,7 @@ def attach_at_admission(gate: AdmissionGate, packet: Optional[PreparedPacket], l
     authority = None
     if result.status in (AttachStatus.FULL, AttachStatus.PARTIAL):
         authority = RetryAuthority.from_context(
-            live, resolve_policy(live.source_mode, config).reason)
+            live, resolve_policy(live.source_mode, config, live.chat_voice_mode).reason)
     bound = BoundAttach.from_attach_result(result, fingerprint, exact_fingerprint, authority)
     decision = gate.admit(uid=live.durable_uid, ordinal=ordinal,
                           predecessor_uid=live.predecessor_uid, turn_id=live.turn_id,

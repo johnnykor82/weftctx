@@ -272,20 +272,25 @@ def resolve_policy(source_mode: SourceMode, config: PolicyConfig,
     -> FORCED ``PREFETCH`` regardless of ``mode_text``/source mode. False/None ->
     the ordinary text configuration: EXPLICIT_TEXT resolves ``mode_text``; VOICE
     without a literal chat-voice flag stays **legacy inline** (``source_mode``
-    alone never enables the fast mode); UNKNOWN -> legacy inline. An explicitly
-    enabled ``off`` is a deliberate optional-memory suppression -- not a silent
-    default and not golden-equal to inline retrieval.
+    alone never enables the fast mode). UNKNOWN is tri-state (owner decision
+    2026-12-27): with a LITERAL ``chat_voice_mode=False`` the
+    modern host proved a text turn without a trusted admission, so a synthesized
+    local UNKNOWN admission follows ``mode_text`` like EXPLICIT_TEXT; with
+    ``chat_voice_mode=None`` (legacy host / offline) UNKNOWN stays legacy inline.
+    An explicitly enabled ``off`` is a deliberate optional-memory suppression --
+    not a silent default and not golden-equal to inline retrieval.
     """
     if chat_voice_mode is True:
         return PolicyDecision(AssemblyMode.PREFETCH, True, "chat_voice_forced_prefetch")
     if source_mode is SourceMode.VOICE:
         # REQ-06-04.1/3: source_mode=VOICE alone does NOT enable the fast mode.
         return PolicyDecision(AssemblyMode.INLINE, False, "voice_disabled_legacy_inline")
-    if source_mode is SourceMode.EXPLICIT_TEXT:
+    if source_mode is SourceMode.EXPLICIT_TEXT or (
+            source_mode is SourceMode.UNKNOWN and chat_voice_mode is False):
         mode = AssemblyMode.parse(config.mode_text)
         if mode is None:
             return PolicyDecision(AssemblyMode.INLINE, False, "text_mode_unknown_legacy_inline")
-    else:  # UNKNOWN -> legacy inline
+    else:  # UNKNOWN + chat_voice_mode=None -> legacy inline (legacy host / offline)
         return PolicyDecision(AssemblyMode.INLINE, False, "source_unknown_legacy_inline")
 
     optional_allowed = mode in (AssemblyMode.SHADOW, AssemblyMode.PREFETCH)

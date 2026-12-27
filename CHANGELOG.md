@@ -24,6 +24,12 @@ truncation. Stage branch `stage-05/prepare-attach` only — no release, no tag.
   position (`bind_message_uid` matches by a stable message signature); unchanged messages keep
   their keys when host lists differ (system line, merged messages, request prefix), so no false
   `host_drift` / rebuild is produced; a positional mismatch at equal length fails safe.
+- Desktop text turns (`source_mode=unknown`, no `trusted_admission`) now follow
+  `context_prepare.mode_text` instead of always falling back to legacy inline: the modern host
+  always passes `chat_voice_mode` as a literal bool (`False` = text turn), which lets WeftCtx
+  synthesize a local `unknown` admission (`turn_id` = host `message_uid`). Legacy hosts (no
+  `chat_voice_mode`) stay legacy inline; `source_mode=voice` still never enables the fast mode.
+  Owner decision 2026-12-27 (no separate spec; recorded here).
 
 ### Removed
 

@@ -107,6 +107,8 @@ Mode keys for the prepare→attach memory pipeline (REQ-05-28/31, ADR-C-05). All
 
 Voice (WEFTCTX-06 phase 01): the voice config keys (`mode_voice`, `voice_enabled`, `mnemosyne_skip_voice`) were removed. Voice turns resolve to legacy inline through the C1 contract defaults until the host-provided `chat_voice_mode` policy arrives (WEFTCTX-06 phase 03) — no competing voice switch remains.
 
+`mode_text` also governs desktop text turns without a trusted admission (`source_mode=unknown`): a modern host that passes a literal `chat_voice_mode=False` gets a synthesized local `unknown` admission and follows `mode_text` (owner decision 2026-12-27); a legacy host that passes no `chat_voice_mode` stays legacy inline.
+
 Independence and rollback: `layout.tail_state` (phase B) is independent of all C modes — a C-off/inline rollback does **not** undo B, and toggling C modes does not change the B flag. The static memory-access hint prefix changes once, at activation — not per turn.
 
 Migration/read: configs written before C5 carry no `context_prepare.*` keys and resolve to the defaults above (= legacy inline behaviour); old configs, unknown values and old hosts all fall back to the safe legacy path. Values are read from the usual `PLUGIN_DIR/config.yaml` → `~/.weftctx/config.yaml` chain with the standard `WEFTCTX_<KEY>` / `HERMES_CTX_<KEY>` environment overrides; enum/int/bool validation happens at load time (invalid → warning + default, never a crash).
