@@ -148,3 +148,7 @@ section failure can never break plugin loading.
 - **Execution Graph**: Edge writing not fully implemented in MVP.
 - **Delta Extraction**: Disabled by default.
 - **Cross-layer Conflict Resolver**: Not implemented.
+
+## Режимы сборки контекста
+
+Как собирается память в промпт в режимах `inline`/`shadow`/`prefetch`/`off` (инварианты, бюджеты, обрезка tool-событий, отставание пакета на 1 ход): [`docs/CONTEXT_ASSEMBLY_MODES.md`](CONTEXT_ASSEMBLY_MODES.md).
