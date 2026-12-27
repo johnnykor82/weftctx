@@ -98,13 +98,16 @@ On such a repeat the durable admission record is authoritative: a drifted or inv
 `trusted_admission` payload (different `turn_id`, unknown `source_mode`) does NOT clear
 the in-flight turn; after a restart (in-memory state lost) the admitted identity
 (`turn_id`/`source_mode`/predecessor/ordinal) is restored from the durable record.
-`chat_voice_mode` is NOT stored in the admission record: a repeat re-reads the host's
-CURRENT per-turn `chat_voice_mode` — the decision follows the current cvm + current
-`mode_text` (admission is never re-run; a mid-turn cvm/config flip can change the
-resolved mode without touching the admitted ordinal).
+`chat_voice_mode` is NOT stored in the admission record. A no-op repeat (in-memory
+state intact) leaves the admitted context untouched — `tc.chat_voice_mode` stays the
+ADMITTED value. Only the restore path (state lost, e.g. after a restart) re-reads the
+host's CURRENT per-turn `chat_voice_mode` (the durable record does not store it). In a
+real host the cvm is constant within a turn, so the difference is observable only when
+the flag flips mid-turn; admission is never re-run either way.
 The idempotency check restores the durable gate before the policy gate: a corrupt
-admission snapshot fails closed on ANY turn (including inline/off-configured hosts) —
-`select_context` raises and the host's fail-open fallback serves the raw request.
+admission snapshot raises inside the engine on ANY turn (including inline/off-configured
+hosts) — the exception is not caught by `select_context` (the only engine-side exception
+handled there is `PromptBudgetExceeded`), so the turn fails closed within the engine.
 
 ## 6. Данные и настройки
 

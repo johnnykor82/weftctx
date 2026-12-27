@@ -868,6 +868,34 @@ def test_c10_repeat_after_restore_uses_current_chat_voice_mode(cleanup, tmp_path
     assert decision.reason == "chat_voice_forced_prefetch"
 
 
+def test_c10_noop_repeat_keeps_admitted_chat_voice_mode(cleanup, tmp_path):
+    """REVIEW-2 point 1: the NO-OP repeat (in-memory state intact) leaves the
+    admitted context untouched -- `tc.chat_voice_mode` stays the ADMITTED value
+    (the current cvm is re-read ONLY by the restore path). Pins the actual
+    behaviour: admitted cvm=False, repeat with cvm=True WITHOUT state loss ->
+    tc.cvm stays False, one row, decision reason `mode_prefetch`."""
+    clock = Clock()
+    host = _host(tmp_path / "cvm_noop.db", clock)
+    cleanup(host)
+    eng = host.engine
+    u1 = _user(0, words=800, uid="u1")
+    _select(host, [u1], u1, admission=None, chat_voice_mode=False)
+    assert eng._trusted_turn_context.chat_voice_mode is False
+    tc_first = eng._trusted_turn_context
+    # repeat with cvm=True, NO state loss -> pure no-op: admitted cvm kept
+    grown = [u1, {"role": "assistant", "content": "tool iteration"}]
+    _select(host, grown, u1, admission=None, chat_voice_mode=True)
+    rows = _admission_rows(eng.store)
+    assert len(rows) == 1 and rows[0][1] == "u1"
+    tc = eng._trusted_turn_context
+    assert tc is tc_first                     # the SAME admitted context object
+    assert tc.chat_voice_mode is False        # admitted value, not the repeat's True
+    assert tc.admission_ordinal == 1 and tc.durable_uid == "u1"
+    decision = eng.sawtooth._current_prepare_decision
+    assert decision.mode is AssemblyMode.PREFETCH
+    assert decision.reason == "mode_prefetch"  # NOT chat_voice_forced_prefetch
+
+
 def test_c10_repeat_with_drifted_or_invalid_payload_reuses_admission(cleanup, tmp_path):
     """REVIEW point 3 (trust-metadata drift): on a repeat of the same uid the
     durable admission record is authoritative -- a DIFFERENT turn_id or an
@@ -908,8 +936,8 @@ def test_c10_repeat_with_drifted_or_invalid_payload_reuses_admission(cleanup, tm
 def test_c10_corrupt_admission_snapshot_fails_closed_before_policy_gate(
         cleanup, tmp_path, monkeypatch):
     """REVIEW point 4: the idempotency check restores the durable gate BEFORE
-    the policy gate -- a corrupt admission snapshot propagates (fail closed;
-    the host's fail-open fallback serves the raw request) even on an
+    the policy gate -- a corrupt admission snapshot raises inside the engine
+    (the exception is not caught by `select_context`) even on an
     inline-configured turn that previously returned cleanly."""
     clock = Clock()
     host = _host(tmp_path / "corrupt.db", clock)
