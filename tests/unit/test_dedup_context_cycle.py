@@ -99,10 +99,19 @@ def _inline(eng, query, candidates, prompt=(), marks=None):
 
 
 def _build(eng, query, candidates, skip_tail_dedup=False):
+    """The capture half of the prefetch build (fix2): retrieval + ranking ONLY
+    -- the retained ranked pool, no filtering and no budget fill at capture."""
     _stub_gather(eng, candidates)
     built = eng._run_recall_build(query, skip_tail_dedup)
     assert built is not None
     return built
+
+
+def _finalize(eng, pool, exclude_ids=frozenset()):
+    """The ONE publish-time selection (fix2): sawtooth `_recall_finalize` --
+    the shared inline filter+fill over the whole pool (the DB64 window is the
+    caller's `exclude_ids`)."""
+    return eng.sawtooth._recall_finalize(pool, exclude_ids=exclude_ids)
 
 
 def _ledger(eng, cycle_id=None):
@@ -143,16 +152,14 @@ def _turn_context(eng, cycle_id=0):
                        turn_id="t1")
 
 
-def _publish(eng, events, lines, cycle_id=0):
+def _publish(eng, pool, cycle_id=0):
+    """The durable publish (fix2): the ONE final selection runs INSIDE
+    `_publish_prepared` from the retained ranked pool."""
     gate = _Gate()
     ok = eng._publish_prepared(gate, _turn_context(eng, cycle_id), "query",
-                               list(events), tuple(lines), eng._prepare_generation)
+                               tuple(pool), eng._prepare_generation)
     assert ok
     return eng._prepared_packet
-
-
-def _ev(eid, score=0.9):
-    return {"event_id": eid, "message_key": f"mk_{eid}", "score": score}
 
 
 # --- D-T01 / AC-10-D01: repeat after leaving protected tail (inline + prefetch) ---------
@@ -179,21 +186,27 @@ def test_dt01_inline_repeat_after_protected_tail_exit(cleanup, tmp_path):
 def test_dt01_prefetch_repeat_after_protected_tail_exit(cleanup, tmp_path):
     eng = cleanup(_engine(tmp_path))
     _do_rebuild(eng, [{"role": "user", "content": "current question for cycle"}])
-    events, lines, _pool = _build(eng, "q", [
+    # the capture retains the ranked pool untouched (fix2: no filtering at capture)
+    pool = _build(eng, "q", [
         _cand("user_message", "ev1", "E1-already-shown-in-this-cycle"),
         _cand("user_message", "ev2", "E2-also-shown-in-this-cycle", score=0.8),
     ])
-    assert {e["event_id"] for e in events} == {"ev1", "ev2"}
+    assert {c.event_id for c in pool} == {"ev1", "ev2"}
+    packet = _publish(eng, pool)
+    assert {r.event_id for r in packet.refs} == {"ev1", "ev2"}
     text = eng.sawtooth._render_attached_recall(
-        _packet(lines), ["ev1", "ev2"], "")
+        _packet(packet.recall_lines), [r.event_id for r in packet.refs], "")
     assert text.startswith(PREFETCH_STALENESS_NOTE) and "E1-already-shown" in text
-    events2, lines2, _pool = _build(eng, "q", [
+    # ev1/ev2 are now in the cycle ledger: the next publish-time selection drops
+    # them and the freed budget goes to the new candidate
+    pool2 = _build(eng, "q", [
         _cand("user_message", "ev1", "E1-already-shown-in-this-cycle"),
         _cand("user_message", "ev2", "E2-also-shown-in-this-cycle", score=0.8),
         _cand("user_message", "ev3", "E3-new-candidate", score=0.7),
     ])
-    assert [e["event_id"] for e in events2] == ["ev3"]
-    assert "E3-new-candidate" in "\n".join(line for _, line in lines2)
+    packet2 = _publish(eng, pool2)
+    assert [r.event_id for r in packet2.refs] == ["ev3"]
+    assert "E3-new-candidate" in "\n".join(line for _, line in packet2.recall_lines)
 
 
 # --- D-T02 / AC-10-D02: snapshot P1, seed and ordinary history ---------------------------
@@ -336,7 +349,7 @@ def test_dt06_inline_and_prefetch_same_allowed_set(cleanup, tmp_path):
     _do_rebuild(eng_inline, msgs)
     _do_rebuild(eng_pref, msgs)
     inline_block = _inline(eng_inline, "q", cands)
-    _events, lines, _pool = _build(eng_pref, "q", cands)
+    lines, _events = _finalize(eng_pref, _build(eng_pref, "q", cands))
     prefetch_block = RECALL_HEADER + "\n" + "\n".join(line for _, line in lines)
     assert inline_block == prefetch_block
     assert "ev_new1" in inline_block and "ev_new2" in inline_block
@@ -364,7 +377,7 @@ def test_dt07_budget_lost_and_unapplied_not_recorded(cleanup, tmp_path):
     eng2 = cleanup(_engine(tmp_path, name="build.db"))
     _do_rebuild(eng2, [{"role": "user", "content": "current question"}])
     eng2.sawtooth._turn_recall_budget = lambda marks: 30
-    _events, lines, _pool = _build(eng2, "q", [short, long_])
+    lines, _events = _finalize(eng2, _build(eng2, "q", [short, long_]))
     assert [eid for eid, _ in lines] == ["ev_short"]
     assert _ledger(eng2)["event_ids"] == set()
     eng2.sawtooth._turn_recall_budget = lambda marks: 2000
@@ -375,13 +388,11 @@ def test_dt07_budget_lost_and_unapplied_not_recorded(cleanup, tmp_path):
 def test_dt08_publish_and_render_recheck_against_current_ledger(cleanup, tmp_path):
     eng = cleanup(_engine(tmp_path, name="race.db"))
     _do_rebuild(eng, [{"role": "user", "content": "current question"}])
-    l1 = _line("user_message", "ev1", "E1 appeared between prepare and apply")
-    l2 = _line("user_message", "ev2", "E2 must still be shown")
-    events, lines, _pool = _build(eng, "q", [
+    lines, _events = _finalize(eng, _build(eng, "q", [
         _cand("user_message", "ev1", "E1 appeared between prepare and apply", score=0.9),
         _cand("user_message", "ev2", "E2 must still be shown", score=0.8),
-    ])
-    assert [e["event_id"] for e in events] == ["ev1", "ev2"]
+    ]))
+    assert [eid for eid, _ in lines] == ["ev1", "ev2"]
     assert _ledger(eng)["event_ids"] == set()             # build recorded nothing
     # E1 already became visible in this cycle before the N+1 attach
     eng.store.append_cycle_context_events(PROFILE, SCOPE, eng.session_id, 0,
@@ -390,12 +401,15 @@ def test_dt08_publish_and_render_recheck_against_current_ledger(cleanup, tmp_pat
     assert "E2 must still be shown" in text
     assert "E1 appeared" not in text
     assert "ev2" in _ledger(eng)["event_ids"]
-    # _publish_prepared re-check for the prefetch packet
+    # the publish-time selection re-checks the CURRENT ledger over the whole pool
     eng2 = cleanup(_engine(tmp_path, name="publish_race.db"))
     _do_rebuild(eng2, [{"role": "user", "content": "current question"}])
     eng2.store.append_cycle_context_events(PROFILE, SCOPE, eng2.session_id, 0,
                                            event_ids=["ev1"], source="inline_recall")
-    packet = _publish(eng2, [_ev("ev1"), _ev("ev2")], [("ev1", l1), ("ev2", l2)])
+    packet = _publish(eng2, _build(eng2, "q", [
+        _cand("user_message", "ev1", "E1 appeared between prepare and apply", score=0.9),
+        _cand("user_message", "ev2", "E2 must still be shown", score=0.8),
+    ]))
     assert [r.event_id for r in packet.refs] == ["ev2"]
     assert [eid for eid, _ in packet.recall_lines] == ["ev2"]
 
@@ -415,12 +429,13 @@ def test_dt09_all_duplicates_empty_recall_is_normal(cleanup, tmp_path):
     # a new relevant candidate still lands (freed budget)
     block = _inline(eng, "q", cands + [_cand("user_message", "ev3", "E3-new", score=0.7)])
     assert "E3-new" in block and "E1-dup" not in block
-    # prefetch: all duplicates -> empty build result, no crash
+    # prefetch: all duplicates -> the first render records them, the next
+    # publish-time selection is empty, no crash
     eng2 = cleanup(_engine(tmp_path, name="empty_pref.db"))
     _do_rebuild(eng2, [{"role": "user", "content": "current question"}])
-    _events, lines, _pool = _build(eng2, "q", cands)
+    lines, _events = _finalize(eng2, _build(eng2, "q", cands))
     eng2.sawtooth._render_attached_recall(_packet(lines), ["ev1", "ev2"], "")
-    events2, lines2, _pool = _build(eng2, "q", cands)
+    lines2, events2 = _finalize(eng2, _build(eng2, "q", cands))
     assert events2 == [] and lines2 == ()
     assert eng2.sawtooth._render_attached_recall(_packet(()), [], "") == ""
     assert eng2.sawtooth.cycle["cycle_id"] == 0
@@ -552,11 +567,12 @@ def test_dt15_old_cycle_without_ledger_conservative_and_tail_kept(cleanup, tmp_p
     assert "E_ALLOWED-new-information" in block
     assert "PROTECTED-TAIL" not in block
     assert _ledger(eng)["active"] is False              # old cycle: nothing recorded
-    # publish-side protected-tail barrier still applies when the ledger is absent
+    # the publish-side protected-tail barrier (DB64 window) still applies when
+    # the ledger is absent -- and it excludes from the WHOLE pool before the fill
     eng.store.add_event(eng.session_id, f"seg_{eng.session_id}_1", "user_message",
                         "user", "E_TAIL recent event", event_id="ev_tail")
-    packet = _publish(eng, [_ev("ev_tail"), _ev("ev_other")], [
-        ("ev_tail", _line("user_message", "ev_tail", "E_TAIL recent event")),
-        ("ev_other", _line("user_message", "ev_other", "E_OTHER visible")),
-    ])
+    packet = _publish(eng, _build(eng, "q", [
+        _cand("user_message", "ev_tail", "E_TAIL recent event"),
+        _cand("user_message", "ev_other", "E_OTHER visible"),
+    ]))
     assert [r.event_id for r in packet.refs] == ["ev_other"]

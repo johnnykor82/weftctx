@@ -209,18 +209,17 @@ class PreparedPacket:
     renders EXACTLY these lines (with the staleness note); there is no unbudgeted
     attached render.
 
-    BUGFIX prefetch-recall-visibility-prefilter (REQ-08-01/02.4, AC-08-01):
-    ``refill_pool`` retains the build's visibility-filtered, tool-capped ranked
-    candidate pool -- ``(event_id, type, content, score)`` tuples, in-memory only
-    (the packet is never persisted) -- so the N+1 render can top up rows dropped
-    by the publish/apply filters up to the inline budget WITHOUT a second
-    retrieval/rerank/LLM. It never affects refs, the fingerprint or the commit."""
+    BUGFIX prefetch-recall-visibility-prefilter (fix2): the lines and refs are
+    the FINAL confirmed set -- selected ONCE at publish (after COMMITTED turn N,
+    before this packet is built), from the whole retained ranked pool through
+    the shared inline filter+fill pipeline. The N+1 render only filters/trims
+    these lines; nothing is added after the CAS, so every displayed id is a
+    subset of the confirmed refs (C7/B4 boundary)."""
     source: SourceSnapshot
     refs: Tuple[CandidateRef, ...]
     heavy_done: bool            # heavy prepare (extraction/sort/topic-embeddings) completed
     created_at: float
     recall_lines: Tuple[Tuple[str, str], ...] = ()
-    refill_pool: Tuple[Tuple[str, str, str, float], ...] = ()
 
 
 class AttachStatus(enum.Enum):
@@ -536,7 +535,6 @@ def materialize_override(packet: PreparedPacket, live_tail: Sequence[Dict[str, A
 
 def prepare(source: "TurnContext", events: Sequence[Dict[str, Any]], hint: str,
             limit: Optional[int] = None, recall_lines: Sequence[Tuple[str, str]] = (),
-            refill_pool: Sequence[Tuple[str, str, str, float]] = (),
             now: Optional[float] = None) -> PreparedPacket:
     """Build the ref-only candidate packet for the *previous committed* admission ``source``
     (no canonical mutation, no future UID). C6 supplies ``events`` from real retrieval (heavy
@@ -544,12 +542,13 @@ def prepare(source: "TurnContext", events: Sequence[Dict[str, Any]], hint: str,
     successful successor claim (B1).
 
     WEFTCTX-08: ``recall_lines`` carries the FULL assembled recall block result (the inline
-    operation's budgeted/tool-capped rendered lines) -- the packet artifact applied at N+1."""
+    operation's budgeted/tool-capped rendered lines) -- the packet artifact applied at N+1.
+    BUGFIX fix2: ``events``/``recall_lines`` are the FINAL publish-time selection -- the
+    packet never carries a refill pool."""
     if now is None:
         now = time.monotonic()
     refs = build_candidate_refs(events, hint, limit)
     heavy_done = bool(events)
     return PreparedPacket(source=SourceSnapshot.from_context(source), refs=refs,
                           heavy_done=heavy_done, created_at=now,
-                          recall_lines=tuple(recall_lines),
-                          refill_pool=tuple(refill_pool))
+                          recall_lines=tuple(recall_lines))

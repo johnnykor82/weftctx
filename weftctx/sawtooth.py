@@ -96,6 +96,13 @@ RECALL_HEADER = ("[WEFTCTX RECALL] Найдено в памяти по этом�
 # (the isolation scope of the existing admission tables).
 CYCLE_CONTEXT_PREFIX_CHARS = 500
 _CYCLE_LEDGER_HOST_SCOPE = "native"
+# BUGFIX prefetch-recall-visibility-prefilter (fix2): the bounded retention of
+# the prefetch candidate pool between capture and publish (in-memory only, the
+# pool dies with the publish): ranked order, the tail is cut first. M=20000
+# tokens is ~80k chars -- a pool ~10x the budget covers any refill after
+# publish-time exclusions and caps memory on huge user/assistant events.
+_PREFETCH_POOL_MAX_CANDIDATES = 200
+_PREFETCH_POOL_MAX_CHARS = 800_000
 _TYPE_ROLES = {"user_message": "user", "assistant_message": "assistant",
                "tool_call": "assistant", "tool_output": "tool"}
 
@@ -495,6 +502,10 @@ class SawtoothAssembler:
         # `_defer_prefetch_rebuild`, consumed in `select()`; invalidated by
         # any synchronous rebuild and by `reset()`.
         self._deferred_rebuild: Optional[Dict[str, Any]] = None
+        # BUGFIX fix2: the event ids actually shown by the last confirmed
+        # attached render (`_render_attached_recall`) -- the trace reports the
+        # factual display next to the confirmed `candidate_refs`.
+        self._last_attached_displayed: List[str] = []
 
     # --- config & budget ----------------------------------------------------
 
@@ -1108,7 +1119,7 @@ class SawtoothAssembler:
         WEFTCTX-08: a thin wrapper over the ONE recall operation (`_recall_operation`) --
         the inline site and the background prefetch build run the SAME pipeline."""
         try:
-            text, lines, _events, _pool = self._recall_operation(query, prompt, marks, now)
+            text, lines, _events = self._recall_operation(query, prompt, marks, now)
         except Exception as e:
             logger.warning(f"sawtooth: turn recall failed: {e}")
             return ""
@@ -1116,64 +1127,46 @@ class SawtoothAssembler:
             self._record_injected_lines(self._ledger_cycle_id(), lines, source="inline_recall")
         return text
 
-    def _recall_operation(self, query: str, prompt: List[Dict[str, Any]],
-                          marks: Dict[str, int], now: float, *,
-                          skip_tail_dedup: bool = False):
-        """WEFTCTX-08 REQ-08-01: the ONE recall pipeline -- gather -> prompt-present
-        filter -> same-text dedup -> tool cap -> recall-budget fill -> render -- over
-        the CURRENT user message. Called by the inline `_turn_recall` (synchronous,
-        turn N) and by the background prefetch build (core `_run_recall_build`,
-        started at the capture of turn N, applied at N+1): same operations, same
-        input, same bytes -- only the ORDER relative to the LLM answer differs.
-
-        Returns ``(block_text, lines, events, pool)``: ``block_text`` the rendered
-        [WEFTCTX RECALL] block ("" when nothing fits), ``lines`` the budget
-        survivors as ``(event_id, rendered_line)`` pairs (the prefetch packet
-        artifact -- no ref-count limit, bounded only by the budget), ``events``
-        the survivors as ``{event_id, score}`` dicts (the packet refs source),
-        ``pool`` the visibility-filtered, tool-capped candidates BEFORE the
-        budget fill (the refill source: the N+1 render tops up rows dropped by
-        the publish/apply filters from this retained ordered pool -- no second
-        retrieval).
-
-        `skip_tail_dedup` (the speculative gather only): the shared retrieval's
-        protected-tail exclusion is stale at admission -- the exclusion is
-        re-applied at publish time (core `_publish_prepared`).
-
-        BUGFIX prefetch-recall-visibility-prefilter (REQ-08-01.1/05, REQ-08-02.4,
-        AC-08-01): the prefetch build passes the capture-time visibility view
-        (`_capture_visibility_view` -- P1 + shown overrides) instead of an empty
-        prompt, so the SAME visibility filter runs BEFORE the budget fill and the
-        budget is never spent on candidates the N context already shows."""
+    def _recall_budget_reserve(self, marks: Dict[str, int]) -> Tuple[int, int]:
+        """The recall budget after the REQ-10-05.3 framing reserve (header,
+        staleness note, separators) when the absolute cap M is active. Returns
+        ``(budget, line_overhead)``; budget 0 = recall disabled."""
         budget = self._turn_recall_budget(marks)
-        if budget <= 0 or not query:
-            return "", (), [], []
-        cap = self._recall_max_tokens()
         line_overhead = 0
+        cap = self._recall_max_tokens()
         if cap > 0:
             # SPEC-WEFTCTX-10 REQ-10-05.3: reserve the block framing (header,
             # staleness note, separators) from M before the chunk fill; the
-            # rendered block is guarded below (REQ-10-05.6).
+            # rendered block is guarded in `_select_fill` (REQ-10-05.6).
             overhead = self._recall_overhead_tokens()
             if budget + overhead > cap:
                 budget = cap - overhead
                 line_overhead = self.engine.prompt_builder.tokenizer("\n")
             if budget <= 0:
-                return "", (), [], []
+                return 0, 0
+        if budget <= 0:
+            return 0, 0
+        return budget, line_overhead
+
+    def _select_fill(self, candidates, prompt: List[Dict[str, Any]], budget: int,
+                     line_overhead: int, exclude_ids=frozenset()):
+        """BUGFIX prefetch-recall-visibility-prefilter (fix2): the ONE shared
+        selection+fill helper -- used by BOTH the inline `_recall_operation` and
+        the publish-time `_recall_finalize`: visibility filter (present keys +
+        `id=<eid>]` markers + cycle ledger + same-text) -> tool cap -> ONE
+        budget fill from the head of the ranked list (`_fill_chunks`, sort
+        ``(-score, event_id)``) -> M guard (REQ-10-05.6). `exclude_ids` (publish
+        only): event ids that must NEVER be shown (the DB64 committed-tail
+        window) -- applied to the WHOLE pool BEFORE the fill, so an excluded id
+        cannot return through selection at any later point. Returns
+        ``(lines, events)`` -- the budget survivors."""
         engine = self.engine
-        engine.context_router.reference_time = _dt.datetime.fromtimestamp(now or self.clock(), _dt.timezone.utc)
-        try:
-            if skip_tail_dedup:
-                candidates = self._with_tail_dropped(
-                    *engine._gather_retrieval(query, skip_tail_dedup=True))
-            else:
-                candidates = self._with_tail_dropped(*engine._gather_retrieval(query))
-        finally:
-            engine.context_router.reference_time = None
         present = engine._tail_event_keys(prompt)
         text_in_prompt = "".join(m["content"] for m in prompt if isinstance(m.get("content"), str))
         pool = [c for c in candidates
-                if (c.type, c.content or "") not in present and f"id={c.event_id}]" not in text_in_prompt]
+                if c.event_id not in exclude_ids
+                and (c.type, c.content or "") not in present
+                and f"id={c.event_id}]" not in text_in_prompt]
         # SPEC-WEFTCTX-10 REQ-10-02: cycle context ledger filter, BEFORE the
         # budget fill so freed room goes to new relevant candidates; the ONE
         # shared pipeline for inline and the background prefetch build.
@@ -1195,31 +1188,106 @@ class SawtoothAssembler:
         chunks, _lost, pairs = self._fill_chunks(pool, budget, with_pairs=True,
                                                  line_overhead=line_overhead)
         if not chunks:
-            return "", (), [], []
+            return (), []
+        cap = self._recall_max_tokens()
         if cap > 0:
             # SPEC-WEFTCTX-10 REQ-10-05.6: defensive render guard -- the final
             # block never exceeds M by the plugin tokenizer.
-            tok = self.engine.prompt_builder.tokenizer
+            tok = engine.prompt_builder.tokenizer
             prefix = RECALL_HEADER + "\n"
             while chunks and tok(prefix + "\n".join(chunks)) > cap:
                 chunks.pop()
                 pairs.pop()
             if not chunks:
-                return "", (), [], []
+                return (), []
         lines = tuple((c.event_id, text) for c, text in zip(pairs, chunks))
         events = [{"event_id": c.event_id, "score": c.score} for c in pairs]
-        return RECALL_HEADER + "\n" + "\n".join(chunks), lines, events, pool
+        return lines, events
 
-    def _capture_visibility_view(self) -> List[Dict[str, Any]]:
-        """BUGFIX prefetch-recall-visibility-prefilter: the prompt visibility
-        available to the background prefetch build at CAPTURE time (turn N, no
-        assembled prompt yet): the frozen P1 of the current cycle + the message
-        overrides already shown (turn headers carrying earlier recall blocks).
+    def _recall_operation(self, query: str, prompt: List[Dict[str, Any]],
+                          marks: Dict[str, int], now: float, *,
+                          skip_tail_dedup: bool = False):
+        """WEFTCTX-08 REQ-08-01: the ONE inline recall pipeline -- gather ->
+        shared selection+fill (`_select_fill`: visibility filter -> same-text
+        dedup -> tool cap -> recall-budget fill -> M guard) -> render -- over
+        the CURRENT user message, at the inline site (synchronous, turn N).
+
+        Returns ``(block_text, lines, events)``: ``block_text`` the rendered
+        [WEFTCTX RECALL] block ("" when nothing fits), ``lines`` the budget
+        survivors as ``(event_id, rendered_line)`` pairs, ``events`` the
+        survivors as ``{event_id, score}`` dicts.
+
+        `skip_tail_dedup` (the speculative gather only): the shared retrieval's
+        protected-tail exclusion is stale at admission -- the exclusion is
+        re-applied at publish time (core `_publish_prepared`).
+
+        BUGFIX prefetch-recall-visibility-prefilter (fix2): the background
+        prefetch build no longer runs this operation at capture -- it retains
+        the ranked candidate pool (`_recall_candidate_pool`) and the ONE
+        selection+fill runs at publish (`_recall_finalize`) against the
+        publish-time visibility view, BEFORE prepare/CAS."""
+        budget, line_overhead = self._recall_budget_reserve(marks)
+        if budget <= 0 or not query:
+            return "", (), []
+        engine = self.engine
+        engine.context_router.reference_time = _dt.datetime.fromtimestamp(now or self.clock(), _dt.timezone.utc)
+        try:
+            if skip_tail_dedup:
+                candidates = self._with_tail_dropped(
+                    *engine._gather_retrieval(query, skip_tail_dedup=True))
+            else:
+                candidates = self._with_tail_dropped(*engine._gather_retrieval(query))
+        finally:
+            engine.context_router.reference_time = None
+        lines, events = self._select_fill(candidates, prompt, budget, line_overhead)
+        if not lines:
+            return "", (), []
+        return RECALL_HEADER + "\n" + "\n".join(line for _, line in lines), lines, events
+
+    def _recall_candidate_pool(self, query: str, *, skip_tail_dedup: bool = False):
+        """BUGFIX prefetch-recall-visibility-prefilter (fix2): the heavy half of
+        the background prefetch build -- retrieval + ranking ONLY, no
+        prompt-dependent filter and NO budget fill at capture (candidates are
+        never dropped irrevocably there): the ordered ranked candidate pool is
+        retained until publish, the ONE selection point. Bounded retention
+        (in-memory only, dies with the publish): `_PREFETCH_POOL_MAX_CANDIDATES`
+        / `_PREFETCH_POOL_MAX_CHARS`, ranked order -- the tail is cut first."""
+        if not query:
+            return ()
+        engine = self.engine
+        engine.context_router.reference_time = _dt.datetime.fromtimestamp(self.clock(), _dt.timezone.utc)
+        try:
+            if skip_tail_dedup:
+                candidates = self._with_tail_dropped(
+                    *engine._gather_retrieval(query, skip_tail_dedup=True))
+            else:
+                candidates = self._with_tail_dropped(*engine._gather_retrieval(query))
+        finally:
+            engine.context_router.reference_time = None
+        ranked = sorted(candidates, key=lambda c: (-c.score, c.event_id))
+        pool, chars = [], 0
+        for c in ranked:
+            if len(pool) >= _PREFETCH_POOL_MAX_CANDIDATES:
+                break
+            n = len(c.content or "")
+            if pool and chars + n > _PREFETCH_POOL_MAX_CHARS:
+                break
+            pool.append(c)
+            chars += n
+        return tuple(pool)
+
+    def _publish_visibility_view(self) -> List[Dict[str, Any]]:
+        """BUGFIX prefetch-recall-visibility-prefilter (fix2): the prompt
+        visibility available to the publish-time selection (after COMMITTED turn
+        N): cold-restore aware (`_ensure_loaded` restores P1/overrides after a
+        restart) + the frozen P1 of the current cycle + the message overrides
+        actually shown -- INCLUDING turn N's own override when it is already
+        written (publish runs after N's render; there is no capture-time race).
         The cycle ledger is read fresh inside `_cycle_filter_candidates`; the
-        host tail / request prefix are not sawtooth state at capture -- the
-        committed-tail exclusion stays at publish (core `_publish_prepared`,
-        DB64 window unchanged) and the N+1 render refills what those filters
-        drop from the retained candidate pool."""
+        host tail / request prefix are not sawtooth state -- the committed-tail
+        exclusion is the DB64 window passed as `exclude_ids` (core
+        `_publish_prepared`, window unchanged)."""
+        self._ensure_loaded()
         view: List[Dict[str, Any]] = []
         cycle = self.cycle
         if cycle:
@@ -1230,6 +1298,26 @@ class SawtoothAssembler:
             if isinstance(msg, dict):
                 view.append(msg)
         return view
+
+    def _recall_finalize(self, pool, *, exclude_ids=frozenset()):
+        """BUGFIX prefetch-recall-visibility-prefilter (fix2): the ONE final
+        selection at publish (after COMMITTED turn N, BEFORE prepare/CAS).
+        Applies to the WHOLE retained ranked pool: the publish-time visibility
+        view (`_publish_visibility_view`), the DB64 exclusion (`exclude_ids`),
+        the ledger / same-text / `id=`-marker filters and ONE budget fill from
+        the head of the ranked list -- the SAME shared `_select_fill` helper the
+        inline path uses (M=20000 framing reserve, tool cap, same-text 79/80
+        included). Returns ``(lines, events)`` -- the FINAL confirmed set: only
+        it goes into the packet and the CAS; nothing is added after the commit
+        (the N+1 render only filters/trims these lines)."""
+        marks = self.watermarks()
+        if marks is None:
+            return (), []
+        budget, line_overhead = self._recall_budget_reserve(marks)
+        if budget <= 0:
+            return (), []
+        return self._select_fill(pool, self._publish_visibility_view(),
+                                 budget, line_overhead, exclude_ids=exclude_ids)
 
     # --- C6a: shared prepare-policy routing (both optional-retrieval sites) --------------
 
@@ -1432,6 +1520,10 @@ class SawtoothAssembler:
                                   {**base, "canonical_attached": True,
                                    "status": result.status.value, "outcome": result.reason,
                                    "candidate_refs": len(result.attached_refs),
+                                   # BUGFIX fix2: the factual display next to the
+                                   # confirmed candidates (the render only
+                                   # filters the confirmed set -- never adds)
+                                   "displayed_refs": len(self._last_attached_displayed),
                                    "generation": result.generation, "commit": commit_reason})
                 return applied
             # not confirmed (no admission / frozen opportunity / stale generation /
@@ -1531,16 +1623,13 @@ class SawtoothAssembler:
                 k = _router.text_key(content)
                 return len(k) >= 80 and k in prompt_key  # short texts match by accident
             lines = [(eid, l) for eid, l in lines if not _shown(l)]
-        # BUGFIX prefetch-recall-visibility-prefilter (REQ-08-01/02.4, AC-08-01):
-        # the filters above may drop rows (already visible at N+1 / ledger /
-        # revoked) -- top the block up from the packet's retained ranked pool up
-        # to the SAME budget the inline fill uses. No retrieval, no rerank, no LLM.
-        refill_pool = tuple(getattr(packet, "refill_pool", ()) or ())
-        if refill_pool:
-            lines = self._refill_attached_lines(
-                lines, refill_pool, prompt_text, live_tail or (),
-                (active, ledger_events, prefix_keys))
+        # BUGFIX prefetch-recall-visibility-prefilter (fix2): NO refill -- the
+        # confirmed set is final (selected ONCE at publish, before the CAS).
+        # The render only filters/trims these confirmed lines (rights, already
+        # visible at N+1, ledger); it NEVER adds a new event id. The trace
+        # reports the factual display (`_last_attached_displayed`).
         if not lines:
+            self._last_attached_displayed = []
             return ""
         cap = self._recall_max_tokens()
         if cap > 0:
@@ -1551,98 +1640,16 @@ class SawtoothAssembler:
             while lines and tok(prefix + "\n".join(line for _, line in lines)) > cap:
                 lines.pop()
             if not lines:
+                self._last_attached_displayed = []
                 return ""
         self._record_injected_lines(cycle_id, lines, source="prefetch_attach")
+        self._last_attached_displayed = [eid for eid, _ in lines]
         # Minimal scheme (owner decision 2026-12-26): the attached recall is
         # built from the PREVIOUS turn's query -- the note carries the one-turn
         # (n+1) lag and the search mandate. Reached ONLY by the confirmed packet
         # apply (_c7_apply): never inline/shadow/off.
         return (PREFETCH_STALENESS_NOTE + "\n" + RECALL_HEADER + "\n"
                 + "\n".join(line for _, line in lines))
-
-    def _refill_attached_lines(self, lines: List[Tuple[str, str]],
-                               pool: Tuple[Tuple[str, str, str, float], ...],
-                               prompt_text: str, live_tail: List[Dict[str, Any]],
-                               ledger) -> List[Tuple[str, str]]:
-        """BUGFIX prefetch-recall-visibility-prefilter: the N+1 refill of the
-        attached recall block. ``pool`` is the packet's retained ranked candidate
-        pool -- visibility-filtered and tool-capped at build time, kept until the
-        final packaging. Rows dropped by the publish/apply filters (already
-        visible at N+1, ledger, revoked) free budget; this tops the block up with
-        the next suitable NEW candidates up to the SAME budget the inline fill
-        uses (`_turn_recall_budget` + the REQ-10-05 overhead reserve), then the
-        caller's M guard still applies. NO retrieval / rerank / LLM here.
-
-        Pool entries are ``(event_id, type, content, score)`` tuples (the content
-        is already tool-capped). Skipped: ids already shown, ledger event ids /
-        exact prefix-key matches, `id=<eid>]` markers in the N+1 prompt,
-        (type, content) present in the live tail, same-text duplicates
-        (``recall_dedup_same_text``, key >= 80), and events that no longer
-        resolve in the store (rights -- one batched query). Empty result stays
-        empty (normal)."""
-        marks = self.watermarks()
-        if marks is None:
-            return lines
-        budget = self._turn_recall_budget(marks)
-        if budget <= 0:
-            return lines
-        cap = self._recall_max_tokens()
-        line_overhead = 0
-        if cap > 0:
-            # same reserve as `_recall_operation` (REQ-10-05.3): the rendered
-            # block carries the staleness note + header, not just the lines
-            overhead = self._recall_overhead_tokens()
-            if budget + overhead > cap:
-                budget = cap - overhead
-                line_overhead = self.engine.prompt_builder.tokenizer("\n")
-            if budget <= 0:
-                return lines
-        engine = self.engine
-        tok = engine.prompt_builder.tokenizer
-        room = budget - sum(tok(line) + line_overhead for _, line in lines)
-        if room <= 0:
-            return lines
-        active, ledger_events, prefix_keys = ledger
-        shown_ids = {eid for eid, _ in lines}
-        present = engine._tail_event_keys(live_tail)
-        cands = []
-        for eid, ctype, content, score in pool:
-            if eid in shown_ids:
-                continue
-            if active:
-                if eid in ledger_events:
-                    continue
-                role = _TYPE_ROLES.get(ctype, "")
-                h = _prefix_key_hash(role, content)
-                if h and h in prefix_keys:
-                    continue
-            if f"id={eid}]" in prompt_text:
-                continue
-            if (ctype, content) in present:
-                continue
-            cands.append(_router.RetrievalCandidate(event_id=eid, score=score,
-                                                    content=content, type=ctype,
-                                                    timestamp=""))
-        if self._cfg("recall_dedup_same_text") and cands:
-            prompt_key = _router.text_key(prompt_text)
-            def _shown(c):
-                k = _router.text_key(str(c.content or ""))
-                return len(k) >= 80 and k in prompt_key  # short texts match by accident
-            cands = [c for c in cands if not _shown(c)]
-        if not cands:
-            return lines
-        # rights: only events that still resolve may be shown (batched, ONE query)
-        try:
-            resolved = engine.store.fetch_events_by_ids([c.event_id for c in cands])
-        except Exception as e:
-            logger.warning(f"sawtooth: refill rights check failed: {e}")
-            resolved = {}
-        cands = [c for c in cands if c.event_id in resolved]
-        if not cands:
-            return lines
-        chunks, _lost, pairs = self._fill_chunks(cands, room, with_pairs=True,
-                                                 line_overhead=line_overhead)
-        return lines + [(c.event_id, text) for c, text in zip(pairs, chunks)]
 
     def _candidate_for_event(self, packet: PreparedPacket, row: Dict[str, Any]):
         """A rebuild-site candidate from a resolved attached ref (score from the

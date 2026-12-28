@@ -46,3 +46,38 @@ Report source: независимая проверка №45 (`artifacts/REPORT-
 ## Review gate
 
 - Diagnosis reviewed before fix: yes — owner approval 2026-12-28 («выполняй», предложение A по независимой проверке №45; TASK-ID 2026-12-28-weftctx-prefetch-visibility-fix1).
+
+## Ревизия 2026-12-29 — вердикт Dot CHANGES_REQUIRED по fix1 (`bef83290…`) и направление fix2
+
+Независимое ревью Dot (Субагент №46, 28.12.2026) не приняло `bef83290…`: первый
+слой (prefilter до fill) признан полезным, второй слой (dobor на N+1 из
+`refill_pool`) — нет. Блокеры:
+
+1. **DB64 не действует на резерв.** `recent_ids` (`core._publish_prepared`)
+   вычитаются только из первичных events/lines; pool передаётся в пакет целиком,
+   а `_refill_attached_lines` на N+1 знает только live_tail, а не DB64-окно.
+   Исключённый на publish ID может вернуться при доборе (неактивный ledger +
+   отсутствие `id=`-маркера в N+1 prompt).
+2. **Добор вне подтверждённого набора.** Строки добора попадают в header/ledger
+   N+1, но не в `packet.refs`/`result.attached_refs`/materialize/trace — нарушение
+   границы подтверждённого набора C7/B4 (показанное должно быть подмножеством
+   подтверждённого и материализованного).
+3. **Потеря всех первичных refs делает валидный следующий недостижимым.** Если
+   publish исключил всех победителей, `heavy_done=bool(events)=False` →
+   try_attach tail-only ещё до render, и добор даже не запускается (случай
+   «в бюджет влезает A или B; A выше и исключён — должен показаться B»).
+
+Существенные наблюдения Dot, учтённые в fix2: гонка capture-view/override хода N
+и cold restore (Q1); refill дописывает новые строки в конец, оставляя старые
+срезы — не общий fill с начала (Q3); неограниченный пул + `fetchall()` на N+1
+(Q4); аннотация `_run_recall_build` и позиционная совместимость `prepare` (Q5).
+
+**Выбранное направление (fix2):** весь отбор/фильтрация/заполнение бюджета
+выполняется ОДИН раз на publish (после COMMITTED хода N, до `prepare`/CAS) из
+сохранённого ранжированного пула: capture делает только retrieval+ранжирование
+(bounded pool); publish применяет к всему пулу publish-view (P1 + реально
+показанные overrides, включая override самого N, с `_ensure_loaded`), DB64
+`recent_ids`, ledger, same-text, `id=`-маркеры, tool-cap — и один раз заполняет
+бюджет с начала списка тем же shared-helper, что и inline. В пакет и на N+1 идёт
+только финальный подтверждённый набор; `refill_pool`/`_refill_attached_lines`
+удаляются; N+1 render только фильтрует/сокращает подтверждённые строки.
