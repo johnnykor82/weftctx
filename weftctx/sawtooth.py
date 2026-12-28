@@ -1073,6 +1073,21 @@ class SawtoothAssembler:
                 f"чтобы поместиться в окно; полный текст есть в памяти — fetch_event / context_search]")
         return dict(message, content=content[:keep_chars] + note)
 
+    def _recall_max_tokens(self) -> int:
+        """SPEC-WEFTCTX-10 REQ-10-04/05: absolute fresh-recall cap M (0 = off)."""
+        value = self._cfg("layout_turn_recall_max_tokens")
+        try:
+            return max(0, int(value or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    def _recall_overhead_tokens(self) -> int:
+        """SPEC-WEFTCTX-10 REQ-10-05.3: tokens of the recall block framing
+        (header, prefetch staleness note, trailing newline), measured by the
+        plugin tokenizer from the actual render strings."""
+        tok = self.engine.prompt_builder.tokenizer
+        return tok(PREFETCH_STALENESS_NOTE + "\n" + RECALL_HEADER + "\n")
+
     def _turn_recall_budget(self, marks: Dict[str, int]) -> int:
         """The fresh-recall token budget -- ONE formula shared by the legacy
         synchronous recall and the C-9b partial RRF rung (no drift)."""
@@ -1080,7 +1095,12 @@ class SawtoothAssembler:
         # a floor in absolute tokens: chunk sizes do not shrink with the window, and a
         # recall smaller than a few chunks is useless on small windows
         budget = max(int(marks["high"] * ratio), int(self._cfg("layout_turn_recall_min_tokens") or 0)) if ratio > 0 else 0
-        return min(budget, max(0, marks["high"] - marks["low"]) // 2)
+        budget = min(budget, max(0, marks["high"] - marks["low"]) // 2)
+        # SPEC-WEFTCTX-10 REQ-10-05.1/2: absolute cap M; R=0 -> 0; M=0/absent -> unchanged.
+        cap = self._recall_max_tokens()
+        if cap > 0 and budget > cap:
+            budget = cap
+        return budget
 
     def _turn_recall(self, prompt: List[Dict[str, Any]], query: str, marks: Dict[str, int], now: float) -> str:
         """Fresh retrieval for a new user turn, written once into its turn header (append-only,
@@ -1118,6 +1138,18 @@ class SawtoothAssembler:
         budget = self._turn_recall_budget(marks)
         if budget <= 0 or not query:
             return "", (), []
+        cap = self._recall_max_tokens()
+        line_overhead = 0
+        if cap > 0:
+            # SPEC-WEFTCTX-10 REQ-10-05.3: reserve the block framing (header,
+            # staleness note, separators) from M before the chunk fill; the
+            # rendered block is guarded below (REQ-10-05.6).
+            overhead = self._recall_overhead_tokens()
+            if budget + overhead > cap:
+                budget = cap - overhead
+                line_overhead = self.engine.prompt_builder.tokenizer("\n")
+            if budget <= 0:
+                return "", (), []
         engine = self.engine
         engine.context_router.reference_time = _dt.datetime.fromtimestamp(now or self.clock(), _dt.timezone.utc)
         try:
@@ -1150,9 +1182,20 @@ class SawtoothAssembler:
         # -- stay untouched). With the default limit 0 the pool is unchanged.
         pool = [_dc_replace(c, content=self._truncate_tool_content(c.type, c.content, c.event_id))
                 for c in pool]
-        chunks, _lost, pairs = self._fill_chunks(pool, budget, with_pairs=True)
+        chunks, _lost, pairs = self._fill_chunks(pool, budget, with_pairs=True,
+                                                 line_overhead=line_overhead)
         if not chunks:
             return "", (), []
+        if cap > 0:
+            # SPEC-WEFTCTX-10 REQ-10-05.6: defensive render guard -- the final
+            # block never exceeds M by the plugin tokenizer.
+            tok = self.engine.prompt_builder.tokenizer
+            prefix = RECALL_HEADER + "\n"
+            while chunks and tok(prefix + "\n".join(chunks)) > cap:
+                chunks.pop()
+                pairs.pop()
+            if not chunks:
+                return "", (), []
         lines = tuple((c.event_id, text) for c, text in zip(pairs, chunks))
         events = [{"event_id": c.event_id, "score": c.score} for c in pairs]
         return RECALL_HEADER + "\n" + "\n".join(chunks), lines, events
@@ -1459,6 +1502,16 @@ class SawtoothAssembler:
             lines = [(eid, l) for eid, l in lines if not _shown(l)]
         if not lines:
             return ""
+        cap = self._recall_max_tokens()
+        if cap > 0:
+            # SPEC-WEFTCTX-10 REQ-10-05.6: a prepared packet built with a larger
+            # budget must not be attached above the active cap M.
+            prefix = PREFETCH_STALENESS_NOTE + "\n" + RECALL_HEADER + "\n"
+            tok = self.engine.prompt_builder.tokenizer
+            while lines and tok(prefix + "\n".join(line for _, line in lines)) > cap:
+                lines.pop()
+            if not lines:
+                return ""
         self._record_injected_lines(cycle_id, lines, source="prefetch_attach")
         # Minimal scheme (owner decision 2026-12-26): the attached recall is
         # built from the PREVIOUS turn's query -- the note carries the one-turn
@@ -1484,12 +1537,13 @@ class SawtoothAssembler:
                                           content=row["content"] or "", type=row["type"],
                                           timestamp=row["timestamp"] or "")
 
-    def _fill_chunks(self, pool, budget: int, with_pairs: bool = False):
+    def _fill_chunks(self, pool, budget: int, with_pairs: bool = False, line_overhead: int = 0):
         """Deterministic budgeted rendering of candidates: whole chunks, then one head slice.
         WEFTCTX-08: ``with_pairs=True`` additionally returns the consumed candidates
         (aligned 1:1 with ``chunks``) -- the recall operation needs the event ids of
         the budget survivors; the default two-tuple return is unchanged for the
-        other callers."""
+        other callers. ``line_overhead`` (SPEC-WEFTCTX-10, default 0 = unchanged)
+        charges the per-line separator tokens of the joined recall block."""
         engine = self.engine
         pool = sorted(pool, key=lambda c: (-c.score, c.event_id))
         chunks, used, lost, pairs = [], 0, [], []
@@ -1498,20 +1552,20 @@ class SawtoothAssembler:
         for cand in pool:
             header = f"[{cand.type} id={cand.event_id}] "
             text = header + (cand.content or "")
-            cost = tok(text)
+            cost = tok(text) + line_overhead
             if used + cost <= budget:
                 chunks.append(text)
                 used += cost
                 pairs.append(cand)
                 continue
             room = budget - used
-            if room >= min_partial:
+            if room - line_overhead >= min_partial:
                 sliced = (cand.content or "")[: room * 3]
-                while sliced and tok(header + sliced) > room:
+                while sliced and tok(header + sliced) + line_overhead > room:
                     sliced = sliced[: int(len(sliced) * 0.9)]
                 if sliced:
                     chunks.append(header + sliced)
-                    used += tok(header + sliced)
+                    used += tok(header + sliced) + line_overhead
                     pairs.append(cand)
                     continue
             lost.append({"event_id": cand.event_id, "reason": "retrieved_budget"})

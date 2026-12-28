@@ -95,6 +95,16 @@ memory_tool_names:
 
 [`config.yaml.example`](../config.yaml.example) lists every setting in grouped form with a plain-Russian explanation, the default value and the old flat name. Copy it to `config.yaml` and keep only the lines you change. The file is generated from `config.py` and `config_docs.py` (`python scripts/gen_config_example.py`; `--check` fails when it is stale) and a unit test keeps it in sync, so edit the texts in `config_docs.py`, not the example.
 
+## Fresh turn recall (`layout.turn_header`)
+
+The fresh recall inserted into each new user turn header (`[WEFTCTX RECALL]`) is bounded by one formula shared by inline and background prefetch (SPEC-WEFTCTX-10 REQ-10-04/05). All three keys live under `layout.turn_header` (flat names `layout_turn_recall_*` are still accepted):
+
+| YAML key | Type | Default | Description |
+|---|---|---|---|
+| `layout.turn_header.recall_ratio` | float | `0.05` | Share of H allocated to fresh recall under each new user message; `0` disables fresh recall between rebuilds. |
+| `layout.turn_header.recall_min_tokens` | int | `4000` | Absolute floor in tokens for small windows. Never exceeds half of the growth gap `(H − L) // 2`. |
+| `layout.turn_header.recall_max_tokens` | int | `0` | Absolute cap M in tokens for the whole fresh-recall block, including the `[WEFTCTX RECALL]` header, `PREFETCH_STALENESS_NOTE` and separators. If the computed budget is larger than M, M is used; otherwise the computed budget is unchanged. `0` = cap disabled (previous behaviour). Must be a non-negative integer; negative, fractional, non-numeric or bool values are rejected with a warning and fall back to `0`. The cap is not a relevance threshold and does not touch P0/P1, `[RETRIEVED CONTEXT]`, protected tail, current turn, tool results outside recall, manual search, H/L or hard_max. Read once at gateway start; a restart is required to change it. |
+
 ## Context preparation modes (`context_prepare`, SPEC-WEFTCTX-05 C5)
 
 Mode keys for the prepare→attach memory pipeline (REQ-05-28/31, ADR-C-05). All defaults are safe: they reproduce the previous legacy behaviour with **no hidden activation** — the shipped configuration is golden byte-identical to the pre-C baseline. The keys are configuration-only for now; wiring into `prepare`/`try_attach` behaviour arrives with C6+ and changes no default.
