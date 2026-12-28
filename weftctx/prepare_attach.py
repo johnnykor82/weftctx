@@ -207,12 +207,20 @@ class PreparedPacket:
     -- the budgeted, tool-capped rendered block lines as ``(event_id, rendered_line)``
     pairs (no ref-count limit; bounded only by the recall budget). The N+1 apply
     renders EXACTLY these lines (with the staleness note); there is no unbudgeted
-    attached render."""
+    attached render.
+
+    BUGFIX prefetch-recall-visibility-prefilter (REQ-08-01/02.4, AC-08-01):
+    ``refill_pool`` retains the build's visibility-filtered, tool-capped ranked
+    candidate pool -- ``(event_id, type, content, score)`` tuples, in-memory only
+    (the packet is never persisted) -- so the N+1 render can top up rows dropped
+    by the publish/apply filters up to the inline budget WITHOUT a second
+    retrieval/rerank/LLM. It never affects refs, the fingerprint or the commit."""
     source: SourceSnapshot
     refs: Tuple[CandidateRef, ...]
     heavy_done: bool            # heavy prepare (extraction/sort/topic-embeddings) completed
     created_at: float
     recall_lines: Tuple[Tuple[str, str], ...] = ()
+    refill_pool: Tuple[Tuple[str, str, str, float], ...] = ()
 
 
 class AttachStatus(enum.Enum):
@@ -528,6 +536,7 @@ def materialize_override(packet: PreparedPacket, live_tail: Sequence[Dict[str, A
 
 def prepare(source: "TurnContext", events: Sequence[Dict[str, Any]], hint: str,
             limit: Optional[int] = None, recall_lines: Sequence[Tuple[str, str]] = (),
+            refill_pool: Sequence[Tuple[str, str, str, float]] = (),
             now: Optional[float] = None) -> PreparedPacket:
     """Build the ref-only candidate packet for the *previous committed* admission ``source``
     (no canonical mutation, no future UID). C6 supplies ``events`` from real retrieval (heavy
@@ -542,4 +551,5 @@ def prepare(source: "TurnContext", events: Sequence[Dict[str, Any]], hint: str,
     heavy_done = bool(events)
     return PreparedPacket(source=SourceSnapshot.from_context(source), refs=refs,
                           heavy_done=heavy_done, created_at=now,
-                          recall_lines=tuple(recall_lines))
+                          recall_lines=tuple(recall_lines),
+                          refill_pool=tuple(refill_pool))

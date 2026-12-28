@@ -179,7 +179,7 @@ def test_dt01_inline_repeat_after_protected_tail_exit(cleanup, tmp_path):
 def test_dt01_prefetch_repeat_after_protected_tail_exit(cleanup, tmp_path):
     eng = cleanup(_engine(tmp_path))
     _do_rebuild(eng, [{"role": "user", "content": "current question for cycle"}])
-    events, lines = _build(eng, "q", [
+    events, lines, _pool = _build(eng, "q", [
         _cand("user_message", "ev1", "E1-already-shown-in-this-cycle"),
         _cand("user_message", "ev2", "E2-also-shown-in-this-cycle", score=0.8),
     ])
@@ -187,7 +187,7 @@ def test_dt01_prefetch_repeat_after_protected_tail_exit(cleanup, tmp_path):
     text = eng.sawtooth._render_attached_recall(
         _packet(lines), ["ev1", "ev2"], "")
     assert text.startswith(PREFETCH_STALENESS_NOTE) and "E1-already-shown" in text
-    events2, lines2 = _build(eng, "q", [
+    events2, lines2, _pool = _build(eng, "q", [
         _cand("user_message", "ev1", "E1-already-shown-in-this-cycle"),
         _cand("user_message", "ev2", "E2-also-shown-in-this-cycle", score=0.8),
         _cand("user_message", "ev3", "E3-new-candidate", score=0.7),
@@ -336,7 +336,7 @@ def test_dt06_inline_and_prefetch_same_allowed_set(cleanup, tmp_path):
     _do_rebuild(eng_inline, msgs)
     _do_rebuild(eng_pref, msgs)
     inline_block = _inline(eng_inline, "q", cands)
-    _events, lines = _build(eng_pref, "q", cands)
+    _events, lines, _pool = _build(eng_pref, "q", cands)
     prefetch_block = RECALL_HEADER + "\n" + "\n".join(line for _, line in lines)
     assert inline_block == prefetch_block
     assert "ev_new1" in inline_block and "ev_new2" in inline_block
@@ -364,7 +364,7 @@ def test_dt07_budget_lost_and_unapplied_not_recorded(cleanup, tmp_path):
     eng2 = cleanup(_engine(tmp_path, name="build.db"))
     _do_rebuild(eng2, [{"role": "user", "content": "current question"}])
     eng2.sawtooth._turn_recall_budget = lambda marks: 30
-    _events, lines = _build(eng2, "q", [short, long_])
+    _events, lines, _pool = _build(eng2, "q", [short, long_])
     assert [eid for eid, _ in lines] == ["ev_short"]
     assert _ledger(eng2)["event_ids"] == set()
     eng2.sawtooth._turn_recall_budget = lambda marks: 2000
@@ -377,7 +377,7 @@ def test_dt08_publish_and_render_recheck_against_current_ledger(cleanup, tmp_pat
     _do_rebuild(eng, [{"role": "user", "content": "current question"}])
     l1 = _line("user_message", "ev1", "E1 appeared between prepare and apply")
     l2 = _line("user_message", "ev2", "E2 must still be shown")
-    events, lines = _build(eng, "q", [
+    events, lines, _pool = _build(eng, "q", [
         _cand("user_message", "ev1", "E1 appeared between prepare and apply", score=0.9),
         _cand("user_message", "ev2", "E2 must still be shown", score=0.8),
     ])
@@ -418,9 +418,9 @@ def test_dt09_all_duplicates_empty_recall_is_normal(cleanup, tmp_path):
     # prefetch: all duplicates -> empty build result, no crash
     eng2 = cleanup(_engine(tmp_path, name="empty_pref.db"))
     _do_rebuild(eng2, [{"role": "user", "content": "current question"}])
-    _events, lines = _build(eng2, "q", cands)
+    _events, lines, _pool = _build(eng2, "q", cands)
     eng2.sawtooth._render_attached_recall(_packet(lines), ["ev1", "ev2"], "")
-    events2, lines2 = _build(eng2, "q", cands)
+    events2, lines2, _pool = _build(eng2, "q", cands)
     assert events2 == [] and lines2 == ()
     assert eng2.sawtooth._render_attached_recall(_packet(()), [], "") == ""
     assert eng2.sawtooth.cycle["cycle_id"] == 0

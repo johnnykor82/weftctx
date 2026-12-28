@@ -112,12 +112,17 @@ class _SpeculativeBuild(NamedTuple):
     [WEFTCTX RECALL] block lines ((event_id, rendered_line) pairs -- the full
     operation result, bounded only by the recall budget), `generation` the
     admission generation the build was launched under -- a bump (new admission,
-    session reset/end) invalidates the result and it is never published."""
+    session reset/end) invalidates the result and it is never published.
+    BUGFIX prefetch-recall-visibility-prefilter: `pool` retains the build's
+    visibility-filtered, tool-capped ranked candidate pool -- published with the
+    packet (`refill_pool`) so the N+1 render can refill dropped rows without a
+    second retrieval."""
     ordinal: int
     events: List[Dict[str, Any]]
     query: str
     generation: int
     lines: Tuple[Tuple[str, str], ...] = ()
+    pool: Tuple[Tuple[str, str, str, float], ...] = ()
 
 # One LIMITED-mode warning per process: a host creates several cores (plugin,
 # worker, one per MCP server) and the message is about the installation, not
@@ -1359,26 +1364,35 @@ class WeftCore:
         tool cap -> recall budget -> render). No durable write; the callers own
         the generation re-check and the error handling.
 
-        The assembled prompt does not exist yet at admission, so the build-time
-        present filter is vacuous here -- the mandatory re-filter against the
-        N+1 prompt happens at the apply (`_render_attached_recall`), and the
-        committed-tail exclusion at publish (`_publish_prepared`).
+        BUGFIX prefetch-recall-visibility-prefilter (REQ-08-01.1/05, REQ-08-02.4,
+        AC-08-01): the assembled prompt does not exist yet at admission, but the
+        capture-time visibility view DOES (frozen P1 + shown overrides --
+        sawtooth `_capture_visibility_view`): it is passed to the shared
+        operation so the SAME visibility filter as inline runs BEFORE the budget
+        fill (the budget is never spent on candidates the N context already
+        shows). The remaining filters stay where they are: the mandatory re-filter
+        against the N+1 prompt at the apply (`_render_attached_recall`, with the
+        pool refill) and the committed-tail exclusion at publish
+        (`_publish_prepared`).
 
-        Returns ``(events, lines)`` -- the budget survivors and the assembled
-        block lines -- or None when the sawtooth watermarks are invalid (the
-        sawtooth is disabled for the session; a packet could never be claimed)."""
+        Returns ``(events, lines, pool)`` -- the budget survivors, the assembled
+        block lines and the retained ranked candidate pool (the refill source) --
+        or None when the sawtooth watermarks are invalid (the sawtooth is
+        disabled for the session; a packet could never be claimed)."""
         saw = self.sawtooth
         marks = saw.watermarks()
         if marks is None:
             return None
-        _text, lines, events = saw._recall_operation(query or "", [], marks,
-                                                     saw.clock(),
-                                                     skip_tail_dedup=skip_tail_dedup)
-        return events, lines
+        _text, lines, events, pool = saw._recall_operation(
+            query or "", saw._capture_visibility_view(), marks, saw.clock(),
+            skip_tail_dedup=skip_tail_dedup)
+        return events, lines, tuple(
+            (c.event_id, c.type, c.content or "", c.score) for c in pool)
 
     def _publish_prepared(self, gate, tc: prepare_attach.TurnContext, query_text: str,
                           events: List[Dict[str, Any]],
-                          lines: Tuple[Tuple[str, str], ...], generation: int) -> bool:
+                          lines: Tuple[Tuple[str, str], ...], generation: int,
+                          pool: Tuple[Tuple[str, str, str, float], ...] = ()) -> bool:
         """WEFTCTX-07 (07-1.1б): claim + publish -- the durable half shared by
         the post-commit job and the publish-from-speculative-cache path.
 
@@ -1450,8 +1464,11 @@ class WeftCore:
         try:
             # WEFTCTX-08: no ref-count limit -- the packet carries the FULL
             # operation result (bounded only by the recall budget).
+            # BUGFIX prefetch-recall-visibility-prefilter: `pool` is retained
+            # for the N+1 refill (the publish filters above may drop rows; the
+            # render tops them up from the pool -- no second retrieval).
             packet = prepare_attach.prepare(job_tc, events, query_text,
-                                            recall_lines=lines)
+                                            recall_lines=lines, refill_pool=pool)
         except Exception as e:
             logger.warning(f"weftctx: prepare-job failed: {e}")
             return False
@@ -1512,9 +1529,9 @@ class WeftCore:
                             f"{tc.admission_ordinal} superseded during retrieval -- "
                             f"result discarded")
             return
-        events, lines = built
+        events, lines, pool = built
         self._speculative_build = _SpeculativeBuild(
-            tc.admission_ordinal, events, query or "", generation, lines)
+            tc.admission_ordinal, events, query or "", generation, lines, pool)
 
     def _run_prepare_job(self, gate, tc: prepare_attach.TurnContext, query: str,
                           generation: int) -> None:
@@ -1551,12 +1568,12 @@ class WeftCore:
             return
         if built is None:
             return                              # sawtooth disabled: no packet to publish
-        events, lines = built
+        events, lines, pool = built
         if generation != self._prepare_generation:
             logger.info(f"weftctx: prepare-job for ordinal {tc.admission_ordinal} "
                         f"superseded during retrieval -- result discarded")
             return
-        self._publish_prepared(gate, tc, query or "", events, lines, generation)
+        self._publish_prepared(gate, tc, query or "", events, lines, generation, pool)
 
     def _record_turn_outcome(self, turn_status: Optional[str], turn_saved: bool) -> None:
         """C10 producer lifecycle (REQ-05-21/53): map the host's durable-success
@@ -1605,7 +1622,7 @@ class WeftCore:
                         and cached.generation == self._prepare_generation
                         and self._publish_prepared(gate, tc, cached.query,
                                                    cached.events, cached.lines,
-                                                   cached.generation)):
+                                                   cached.generation, cached.pool)):
                     pass
                 else:
                     self._submit_prepare_job(gate, tc, query)

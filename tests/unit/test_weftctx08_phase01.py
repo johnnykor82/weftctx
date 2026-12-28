@@ -87,7 +87,7 @@ def test_prefetch_build_equals_inline_turn_recall(cleanup, tmp_path):
     # SAME state, SAME message: the prefetch build path vs the inline site
     built = eng._run_recall_build(u1["content"], skip_tail_dedup=False)
     assert built is not None
-    _events, lines = built
+    _events, lines, _pool = built
     prefetch_block = _block_from_lines(lines)
     marks = eng.sawtooth.watermarks()
     inline_block = eng.sawtooth._turn_recall([], u1["content"], marks, clock.t)

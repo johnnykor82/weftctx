@@ -179,7 +179,7 @@ def test_rt07_ratio_zero_disables_recall_regardless_of_cap(cleanup, tmp_path):
     _do_rebuild(eng, [{"role": "user", "content": "current question"}])
     cands = [_cand("user_message", "ev1", "SHOULD-NOT-APPEAR")]
     assert _inline(eng, "q", cands) == ""
-    events, lines = _build(eng, "q", cands)
+    events, lines, _pool = _build(eng, "q", cands)
     assert events == [] and lines == ()
 
 
@@ -207,7 +207,7 @@ def test_rt09_final_block_with_formatting_fits_cap(cleanup, tmp_path):
     # prefetch render of the same pipeline also fits M including the note
     eng2 = cleanup(_engine(tmp_path, name="fit_p.db", layout_turn_recall_max_tokens=20000))
     _do_rebuild(eng2, [{"role": "user", "content": "current question"}])
-    _events, lines = _build(eng2, "q", cands)
+    _events, lines, _pool = _build(eng2, "q", cands)
     text = eng2.sawtooth._render_attached_recall(
         _packet(lines), [eid for eid, _ in lines], "")
     assert text.startswith(PREFETCH_STALENESS_NOTE + "\n" + RECALL_HEADER)
@@ -220,7 +220,7 @@ def test_cap_includes_prefetch_staleness_note(cleanup, tmp_path):
     cands = [_cand("user_message", f"ev{i}",
                    f"NOTE-{i} " + "alpha beta gamma delta " * 10,
                    score=1.0 - i * 0.1) for i in range(5)]
-    _events, lines = _build(eng, "q", cands)
+    _events, lines, _pool = _build(eng, "q", cands)
     assert lines
     text = eng.sawtooth._render_attached_recall(
         _packet(lines), [eid for eid, _ in lines], "")
@@ -254,7 +254,7 @@ def test_rt11_inline_and_prefetch_same_cap_and_lines(cleanup, tmp_path):
     _do_rebuild(eng_inline, msgs)
     _do_rebuild(eng_pref, msgs)
     inline_block = _inline(eng_inline, "q", cands)
-    _events, lines = _build(eng_pref, "q", cands)
+    _events, lines, _pool = _build(eng_pref, "q", cands)
     prefetch_block = eng_pref.sawtooth._render_attached_recall(
         _packet(lines), [eid for eid, _ in lines], "")
     assert inline_block == RECALL_HEADER + "\n" + "\n".join(l for _, l in lines)
@@ -270,7 +270,7 @@ def test_rt12_prepared_packet_above_cap_is_trimmed_at_render(cleanup, tmp_path):
     cands = [_cand("user_message", f"ev{i}",
                    f"PAYLOAD-{i} " + "alpha beta gamma delta " * 80,
                    score=1.0 - i * 0.05) for i in range(10)]
-    _events, lines = _build(eng, "q", cands)
+    _events, lines, _pool = _build(eng, "q", cands)
     assert lines
     packet = _packet(lines)
     tok = eng.prompt_builder.tokenizer
