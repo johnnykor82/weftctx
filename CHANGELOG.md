@@ -1,5 +1,38 @@
 # Changelog
 
+## Unreleased — WEFTCTX-09
+
+Eliminate false `host_drift` rebuilds on the native request path: UID stability
+for the confirmed cycle prefix, model-facing digest v3, and the native/legacy
+compression epoch boundary. Stage branch `stage-05/prepare-attach` only — no
+release, no tag.
+
+### Added
+
+- Identity-key scheme `HERMES_NATIVE_MODEL = 3` (`weftctx/sawtooth.py`):
+  digest v3 is the canonical model-visible allowlist projection — `role`,
+  effective `content` (non-empty `api_content` substituted for user/assistant,
+  wire `strip`, media parts kept), canonical `tool_calls` (`id` +
+  `function.name` + canonical JSON `arguments`), `tool_call_id`, `name` for
+  user/assistant only, and non-empty reasoning carriers. Bookkeeping/transport
+  fields (`observed`, `_db_persisted`, `tool_name`, tool `name`,
+  `effect_disposition`, `data_use`, `message_id`/`platform_message_id`,
+  `_tool_output_risk`, `_compressed_summary`, timestamps, `message_uid`,
+  merge/absorbed stamps, `finish_reason`, unknown fields) are excluded.
+  Existing scheme-2 cycles migrate once via `key_scheme_migration` (2→3).
+
+### Fixed
+
+- Confirmed-prefix UID stability: a message already in the active cycle prefix
+  keeps its `message_uid` and key when a new duplicate-text message with another
+  uid makes the global conversation signature ambiguous (no retrospective uid
+  loss, no false `host_drift`). The restore requires the saved prefix key plus
+  an unchanged digest; ambiguous alignment or changed model content still drifts.
+- `legacy_compress` boundary: host compaction (`engine.compress()`) in a session
+  with an active native cycle (scheme 2/3) keeps the stored native scheme — no
+  `key_scheme_migration`, no LEGACY snapshot/epoch flip; compaction stays a
+  legitimate one-time rebuild boundary under the native scheme.
+
 ## Unreleased — WEFTCTX-08
 
 Unified context-assembly operations across modes: prefetch runs the same

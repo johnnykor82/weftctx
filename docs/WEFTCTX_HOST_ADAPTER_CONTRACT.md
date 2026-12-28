@@ -109,6 +109,19 @@ admission snapshot raises inside the engine on ANY turn (including inline/off-co
 hosts) — the exception is not caught by `select_context` (the only engine-side exception
 handled there is `PromptBudgetExceeded`), so the turn fails closed within the engine.
 
+### Identity keys: `HERMES_NATIVE_MODEL` (WEFTCTX-09)
+
+The trusted Hermes-native adapter binds `_identity_key_scheme()` to
+`HERMES_NATIVE_MODEL = 3`. Digest v3 hashes only the model-visible allowlist
+projection of a message: `role`, effective `content` (non-empty `api_content`
+for user/assistant, wire `strip`, media parts), canonical `tool_calls`
+(`id`/`function.name`/canonical `arguments`), `tool_call_id`, `name` for
+user/assistant, non-empty reasoning carriers. Bookkeeping/transport fields are
+excluded. On the first native call an existing scheme-2 cycle migrates once via
+`key_scheme_migration` (2→3). `legacy_compress` (host `engine.compress()`) in an
+active native cycle keeps the stored native scheme and does not switch to
+LEGACY; compaction with changed history remains a legitimate rebuild boundary.
+
 ### Speculative prepare timing (WEFTCTX-07)
 
 The host contract is unchanged (`select_context` before the LLM call,
