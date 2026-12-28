@@ -64,7 +64,10 @@ def test_prefetch_build_equals_inline_turn_recall(cleanup, tmp_path):
     tool-cap, same header and lines. The only prefetch difference is the moment
     of application (N+1 + the staleness note -- tested in (d))."""
     clock = Clock()
-    host = _host(tmp_path / "equiv.db", clock)
+    # SPEC-WEFTCTX-10: keep the marker OUT of frozen P1 (budget 0) so the
+    # fresh-recall candidate is not a P1 duplicate of the same cycle.
+    host = _host(tmp_path / "equiv.db", clock,
+                 assembly_retrieved_min_ratio=0, assembly_retrieved_max_ratio=0)
     cleanup(host)
     eng = host.engine
     _seed_indexed(eng, eng.session_id, "ev_marker", "MEMORY-MARKER-EV1 alpha content")
@@ -218,8 +221,10 @@ def test_chat_voice_mode_true_builds_prefetch_under_any_mode_text(cleanup, tmp_p
     the recall block (the admission/consult routing itself is covered by
     test_c10_producer's cvm suite)."""
     clock = Clock()
+    # SPEC-WEFTCTX-10: keep the marker OUT of frozen P1 (budget 0).
     host = _host(tmp_path / f"cvm_{mode_text}.db", clock,
-                 context_prepare_mode_text=mode_text)
+                 context_prepare_mode_text=mode_text,
+                 assembly_retrieved_min_ratio=0, assembly_retrieved_max_ratio=0)
     cleanup(host)
     eng = host.engine
     _seed_indexed(eng, eng.session_id, "ev_marker", "MEMORY-MARKER-EV1 alpha content")

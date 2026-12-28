@@ -222,7 +222,9 @@ def test_speculative_build_starts_at_capture_select_does_not_wait(cleanup, tmp_p
 
 def test_publish_after_committed_from_cache_without_second_retrieval(cleanup, tmp_path):
     clock = Clock()
-    host = _host(tmp_path / "publish.db", clock)
+    # SPEC-WEFTCTX-10: keep the marker OUT of frozen P1 (budget 0).
+    host = _host(tmp_path / "publish.db", clock,
+                 assembly_retrieved_min_ratio=0, assembly_retrieved_max_ratio=0)
     cleanup(host)
     eng = host.engine
     _seed_indexed(eng, eng.session_id, "ev_marker", "MEMORY-MARKER-EV1 alpha content")
@@ -253,7 +255,9 @@ def test_next_turn_gets_attach_full_from_speculative_packet(cleanup, tmp_path):
     the cache -> the NEXT turn's admission binds it -> the real C7 consult
     applies it (canonical_attached)."""
     clock = Clock()
-    host = _host(tmp_path / "attach.db", clock)
+    # SPEC-WEFTCTX-10: keep the marker OUT of frozen P1 (budget 0).
+    host = _host(tmp_path / "attach.db", clock,
+                 assembly_retrieved_min_ratio=0, assembly_retrieved_max_ratio=0)
     cleanup(host)
     eng = host.engine
     _seed_indexed(eng, eng.session_id, "ev_marker", "MEMORY-MARKER-EV1 alpha content")
@@ -282,7 +286,9 @@ def test_next_turn_gets_attach_full_from_speculative_packet(cleanup, tmp_path):
 
 def test_fallback_to_post_commit_job_when_cache_not_ready(cleanup, tmp_path):
     clock = Clock()
-    host = _host(tmp_path / "fallback.db", clock)
+    # SPEC-WEFTCTX-10: keep the marker OUT of frozen P1 (budget 0).
+    host = _host(tmp_path / "fallback.db", clock,
+                 assembly_retrieved_min_ratio=0, assembly_retrieved_max_ratio=0)
     cleanup(host)
     eng = host.engine
     _seed_indexed(eng, eng.session_id, "ev_marker", "MEMORY-MARKER-EV1 alpha content")

@@ -89,6 +89,39 @@ PREFETCH_STALENESS_NOTE = ("[WEFTCTX] Контекст собран по пре�
 RECALL_HEADER = ("[WEFTCTX RECALL] Найдено в памяти по этому сообщению "
                  "(это память, не слова пользователя):")
 
+# SPEC-WEFTCTX-10 REQ-10-01/02: cycle-scoped `context_event_ids` ledger.
+# Prefix-key = role + the first 500 characters of the message content, full
+# match only (owner decision 28.12.2026); stored as a SHA-256 hash so the
+# ledger never duplicates message text. The host scope mirrors core._C10_HOST_SCOPE
+# (the isolation scope of the existing admission tables).
+CYCLE_CONTEXT_PREFIX_CHARS = 500
+_CYCLE_LEDGER_HOST_SCOPE = "native"
+_TYPE_ROLES = {"user_message": "user", "assistant_message": "assistant",
+               "tool_call": "assistant", "tool_output": "tool"}
+
+
+def _prefix_key_hash(role: Any, content: Any) -> Optional[str]:
+    """SHA-256 of the prefix-key (role + first 500 chars); None when unusable."""
+    if not isinstance(role, str) or not role or not isinstance(content, str) or not content:
+        return None
+    key = role + "\x00" + content[:CYCLE_CONTEXT_PREFIX_CHARS]
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+
+def _line_prefix_hash(line: Any) -> Optional[str]:
+    """Prefix-key hash of a rendered recall line `[type id=<event_id>] content`."""
+    text = line if isinstance(line, str) else ""
+    if not text.startswith("[") or "] " not in text:
+        return None
+    head, body = text[1:].split("] ", 1)
+    pos = head.find(" id=")
+    if pos <= 0:
+        return None
+    role = _TYPE_ROLES.get(head[:pos])
+    if not role:
+        return None
+    return _prefix_key_hash(role, body)
+
 
 # SPEC-WEFTCTX-05 A-1: identity-key projection allowlist — proven transport-only
 # delivery-bookkeeping fields excluded from the identity hash so a message's key is
@@ -535,6 +568,143 @@ class SawtoothAssembler:
         # WEFTCTX-08 REQ-08-05: a session reset kills any pending deferred rebuild
         self._deferred_rebuild = None
 
+    # --- SPEC-WEFTCTX-10: cycle context ledger (context_event_ids) -------------
+
+    def _ledger_profile(self) -> str:
+        return str(getattr(self.engine, "agent", "") or "hermes")
+
+    def _ledger_cycle_id(self) -> Optional[int]:
+        if self.cycle is None:
+            return None
+        try:
+            return int(self.cycle["cycle_id"])
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    def _cycle_context_block(self, cycle_id: Optional[int] = None, prompt_messages=()):
+        """Return ``(active, event_ids, prefix_hashes)`` for the cycle ledger.
+
+        Read fresh from plugin.db on every call -- there is no in-memory copy, so
+        a recreated engine / gateway restart in the same cycle sees the persisted
+        ledger (AC-10-D05). ``active`` is False when the cycle has no ledger rows
+        (cycles that predate the ledger): the caller must then suppress NOTHING
+        (REQ-10-01.6 / AC-10-D11). `prompt_messages` adds the ordinary messages
+        of the current prompt (snapshot/seed/tail) to the prefix-key set."""
+        if cycle_id is None:
+            cycle_id = self._ledger_cycle_id()
+        sid = self._session()
+        active, event_ids, prefix_keys = False, set(), set()
+        if sid and cycle_id is not None:
+            try:
+                row = self.engine.store.load_cycle_context_events(
+                    self._ledger_profile(), _CYCLE_LEDGER_HOST_SCOPE, sid, int(cycle_id))
+                active = bool(row.get("active"))
+                event_ids = set(row.get("event_ids") or ())
+                prefix_keys = set(row.get("prefix_keys") or ())
+            except Exception as e:
+                logger.warning(f"sawtooth: cycle ledger read failed: {e}")
+        if not active:
+            return False, set(), set()
+        prefix_keys |= self._prompt_prefix_hashes(prompt_messages)
+        return True, event_ids, prefix_keys
+
+    @staticmethod
+    def _prompt_prefix_hashes(messages) -> set:
+        out = set()
+        for msg in messages or ():
+            if not isinstance(msg, dict) or msg.get("role") == "system":
+                continue
+            h = _prefix_key_hash(msg.get("role"), msg.get("content"))
+            if h:
+                out.add(h)
+        return out
+
+    def _ledger_append(self, cycle_id: Optional[int], *, event_ids=(), prefix_keys=(),
+                       source: str) -> None:
+        """Append keys to the ledger of an ACTIVE cycle. A cycle without ledger
+        rows (pre-ledger state) is left untouched (conservative legacy behaviour)."""
+        sid = self._session()
+        if not sid or cycle_id is None:
+            return
+        active, _, _ = self._cycle_context_block(cycle_id)
+        if not active:
+            return
+        try:
+            self.engine.store.append_cycle_context_events(
+                self._ledger_profile(), _CYCLE_LEDGER_HOST_SCOPE, sid, int(cycle_id),
+                event_ids=event_ids, prefix_keys=prefix_keys, source=source)
+        except Exception as e:
+            logger.warning(f"sawtooth: cycle ledger append failed: {e}")
+
+    def _seed_cycle_ledger(self, cycle_id: int, used_candidates, seed_messages,
+                           extra_messages=()) -> None:
+        """Completed-rebuild reset + seed (REQ-10-01.3): event ids of the
+        retrieved P1 part + prefix keys of the seed ordinary messages."""
+        sid = self._session()
+        if not sid:
+            return
+        event_ids = [getattr(c, "event_id", "") for c in (used_candidates or ())]
+        event_ids = [e for e in event_ids if e]
+        prefix_keys = []
+        for msg in list(seed_messages or ()) + list(extra_messages or ()):
+            if not isinstance(msg, dict) or msg.get("role") == "system":
+                continue
+            h = _prefix_key_hash(msg.get("role"), msg.get("content"))
+            if h:
+                prefix_keys.append(h)
+        try:
+            self.engine.store.replace_cycle_context_events(
+                self._ledger_profile(), _CYCLE_LEDGER_HOST_SCOPE, sid, int(cycle_id),
+                event_ids=event_ids, prefix_keys=prefix_keys, source="rebuild_seed")
+        except Exception as e:
+            logger.warning(f"sawtooth: cycle ledger seed failed: {e}")
+
+    def _record_injected_lines(self, cycle_id: Optional[int], lines, source: str) -> None:
+        """Record the actually rendered recall lines (event ids + shown-content
+        prefix-key hashes) into the ledger after a real injection."""
+        event_ids, prefix_keys = [], []
+        for eid, line in lines or ():
+            if eid:
+                event_ids.append(eid)
+            h = _line_prefix_hash(line)
+            if h:
+                prefix_keys.append(h)
+        if event_ids or prefix_keys:
+            self._ledger_append(cycle_id, event_ids=event_ids, prefix_keys=prefix_keys,
+                                source=source)
+
+    def _record_context_prefixes(self, messages) -> None:
+        """Ordinary messages actually rendered into the current prompt are part
+        of this cycle's model context: record their prefix keys so the
+        background prefetch build (no prompt yet) filters the same context."""
+        cycle_id = self._ledger_cycle_id()
+        if cycle_id is None:
+            return
+        hashes = list(self._prompt_prefix_hashes(messages))
+        if hashes:
+            self._ledger_append(cycle_id, prefix_keys=hashes, source="context_message")
+
+    def _cycle_filter_candidates(self, candidates, prompt_messages=()):
+        """SPEC-WEFTCTX-10 REQ-10-02.2: drop fresh-recall candidates already in
+        the current cycle context (ledger event_id, or an exact prefix-key match
+        against ordinary prompt messages / previously injected recall content).
+        Conservative: no active ledger or no exact match -> candidate kept."""
+        cycle_id = self._ledger_cycle_id()
+        active, event_ids, prefix_keys = self._cycle_context_block(
+            cycle_id, prompt_messages=prompt_messages)
+        if not active:
+            return list(candidates)
+        kept = []
+        for c in candidates:
+            if getattr(c, "event_id", None) in event_ids:
+                continue
+            role = _TYPE_ROLES.get(getattr(c, "type", ""), "")
+            h = _prefix_key_hash(role, getattr(c, "content", ""))
+            if h and h in prefix_keys:
+                continue
+            kept.append(c)
+        return kept
+
     # --- main entry -----------------------------------------------------------
 
     def select(self, *, host_messages: List[Dict[str, Any]], conversation: List[Dict[str, Any]],
@@ -792,6 +962,9 @@ class SawtoothAssembler:
                     out.append(rendered)
                     continue
             out.append(msg)
+        # SPEC-WEFTCTX-10: ordinary messages actually rendered into this prompt
+        # belong to the current cycle's context (prefix keys for the ledger).
+        self._record_context_prefixes([*request_prefix, *tail])
         return out
 
     def _estimate_out(self, snap: Dict[str, Any], out: List[Dict[str, Any]], tail_keys: List[str]) -> int:
@@ -915,10 +1088,13 @@ class SawtoothAssembler:
         WEFTCTX-08: a thin wrapper over the ONE recall operation (`_recall_operation`) --
         the inline site and the background prefetch build run the SAME pipeline."""
         try:
-            return self._recall_operation(query, prompt, marks, now)[0]
+            text, lines, _events = self._recall_operation(query, prompt, marks, now)
         except Exception as e:
             logger.warning(f"sawtooth: turn recall failed: {e}")
             return ""
+        if text:
+            self._record_injected_lines(self._ledger_cycle_id(), lines, source="inline_recall")
+        return text
 
     def _recall_operation(self, query: str, prompt: List[Dict[str, Any]],
                           marks: Dict[str, int], now: float, *,
@@ -956,6 +1132,10 @@ class SawtoothAssembler:
         text_in_prompt = "".join(m["content"] for m in prompt if isinstance(m.get("content"), str))
         pool = [c for c in candidates
                 if (c.type, c.content or "") not in present and f"id={c.event_id}]" not in text_in_prompt]
+        # SPEC-WEFTCTX-10 REQ-10-02: cycle context ledger filter, BEFORE the
+        # budget fill so freed room goes to new relevant candidates; the ONE
+        # shared pipeline for inline and the background prefetch build.
+        pool = self._cycle_filter_candidates(pool, prompt_messages=prompt)
         if self._cfg("recall_dedup_same_text"):
             # the same text under another id may already sit in the prompt
             # (an earlier recall block, the visible history)
@@ -1232,12 +1412,13 @@ class SawtoothAssembler:
         if not ok:
             return None, f"commit_{reason}_tail_only"
         # 4. ephemeral render of the assembled block (never canonical refs)
-        text = self._render_attached_recall(packet, live_refs, prompt_text)
+        text = self._render_attached_recall(packet, live_refs, prompt_text,
+                                           live_tail=live_tail)
         candidates = [self._candidate_for_event(packet, resolved[eid]) for eid in live_refs]
         return (text, candidates), reason
 
     def _render_attached_recall(self, packet: PreparedPacket, live_refs: List[str],
-                                prompt_text: str = "") -> str:
+                                prompt_text: str = "", live_tail=None) -> str:
         """The ephemeral recall block of the CONFIRMED apply (rendered AFTER the
         rights checks; the block itself is transient prompt content -- the durable
         artifact is the confirmed generation commit, the candidate refs are never
@@ -1250,26 +1431,41 @@ class SawtoothAssembler:
         note; a line is NOT shown again when its event no longer resolves
         (rights -- absent from ``live_refs``) or is ALREADY in the N+1 prompt
         (an earlier insert / retrieved block, matched by its `id=<event_id>]`
-        marker, or the same text under ``recall_dedup_same_text``). Returns ""
-        when nothing is left to show."""
+        marker, or the same text under ``recall_dedup_same_text``). SPEC-WEFTCTX-10:
+        the current cycle ledger is re-checked here too (event_id or exact
+        prefix-key match) and the actually shown lines are recorded in the
+        ledger. Returns "" when nothing is left to show."""
         live = set(live_refs)
-        lines = [line for eid, line in packet.recall_lines
-                 if eid in live and f"id={eid}]" not in prompt_text]
+        cycle_id = self._ledger_cycle_id()
+        active, ledger_events, prefix_keys = self._cycle_context_block(
+            cycle_id, prompt_messages=live_tail or ())
+        lines = []
+        for eid, line in packet.recall_lines:
+            if eid not in live or f"id={eid}]" in prompt_text:
+                continue
+            if active:
+                if eid in ledger_events:
+                    continue
+                h = _line_prefix_hash(line)
+                if h and h in prefix_keys:
+                    continue
+            lines.append((eid, line))
         if self._cfg("recall_dedup_same_text") and lines:
             prompt_key = _router.text_key(prompt_text)
             def _shown(line):
                 content = line.split("] ", 1)[1] if "] " in line else line
                 k = _router.text_key(content)
                 return len(k) >= 80 and k in prompt_key  # short texts match by accident
-            lines = [l for l in lines if not _shown(l)]
+            lines = [(eid, l) for eid, l in lines if not _shown(l)]
         if not lines:
             return ""
+        self._record_injected_lines(cycle_id, lines, source="prefetch_attach")
         # Minimal scheme (owner decision 2026-12-26): the attached recall is
         # built from the PREVIOUS turn's query -- the note carries the one-turn
         # (n+1) lag and the search mandate. Reached ONLY by the confirmed packet
         # apply (_c7_apply): never inline/shadow/off.
         return (PREFETCH_STALENESS_NOTE + "\n" + RECALL_HEADER + "\n"
-                + "\n".join(lines))
+                + "\n".join(line for _, line in lines))
 
     def _candidate_for_event(self, packet: PreparedPacket, row: Dict[str, Any]):
         """A rebuild-site candidate from a resolved attached ref (score from the
@@ -1451,8 +1647,8 @@ class SawtoothAssembler:
             topic_info["history_turns"] = len(plan["history_turns"])
         seed, seed_keys = host_messages[start:], keys[start:]
         t_tokens = sum(self.tokens(k, m) for k, m in zip(tok_keys[start:], seed))
-        p1, loss = self._memory_block(parts, candidates, seed, r_budget,
-                                      staleness_note=staleness_note)
+        p1, loss, p1_used = self._memory_block(parts, candidates, seed, r_budget,
+                                               staleness_note=staleness_note, with_used=True)
         p1_tokens = engine.prompt_builder.count_message_tokens(p1) if p1 else 0
 
         out = [p0] + list(request_prefix) + ([p1] if p1 else []) + list(seed)
@@ -1484,6 +1680,11 @@ class SawtoothAssembler:
         self.cycle = {"session_id": sid, "cycle_id": cycle_id, "reason": reason,
                       "snapshot": snapshot, "progress": progress}
         self.overrides = {}
+        # SPEC-WEFTCTX-10 REQ-10-01.3: completed rebuild = new cycle -> reset the
+        # previous cycle's ledger for this session and seed the NEW context
+        # (retrieved P1 event ids + seed/ordinary-message prefix keys). Only a
+        # rebuild that reached the durable save above resets anything.
+        self._seed_cycle_ledger(cycle_id, p1_used, seed, extra_messages=request_prefix)
         if pending_truncation is not None:
             self._store_override(pending_truncation[0], "truncated", pending_truncation[1])
         self.last_sent_estimate = snapshot["base_tokens"] + t_tokens
@@ -1609,7 +1810,7 @@ class SawtoothAssembler:
         return parts
 
     def _memory_block(self, parts: List[str], candidates: List[Any], seed: List[Dict[str, Any]],
-                      budget: int, staleness_note: str = "") -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
+                      budget: int, staleness_note: str = "", with_used: bool = False):
         seed_events = self.engine._tail_event_keys(seed)
         pool = [c for c in candidates if (c.type, c.content or "") not in seed_events]
         # WEFTCTX-08 REQ-08-04: the ONE tool-cap helper (same as [WEFTCTX RECALL])
@@ -1618,7 +1819,8 @@ class SawtoothAssembler:
         # is byte-identical; user/assistant and everything else are untouched.
         pool = [_dc_replace(c, content=self._truncate_tool_content(c.type, c.content, c.event_id))
                 for c in pool]
-        chunks, lost = self._fill_chunks(pool, budget) if budget > 0 else ([], [])
+        chunks, lost, used = self._fill_chunks(pool, budget, with_pairs=True) if budget > 0 \
+            else ([], [], [])
         # WEFTCTX-08 REQ-08-05.2: the deferred apply marks the 1-turn lag next to
         # [RETRIEVED CONTEXT]; synchronous rebuilds render the block unchanged.
         if chunks:
@@ -1627,7 +1829,8 @@ class SawtoothAssembler:
         else:
             blocks = list(parts)
         loss = {"pool": len(pool), "lost": len(lost), "items": lost[:50]}
-        return {"role": "user", "content": "\n\n".join(blocks)}, loss
+        result = ({"role": "user", "content": "\n\n".join(blocks)}, loss)
+        return result + (used,) if with_used else result
 
     # --- trace ------------------------------------------------------------------
 

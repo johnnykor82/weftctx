@@ -511,7 +511,10 @@ def test_c10_synthesized_unknown_end_to_end_two_turns(cleanup, tmp_path):
     -> turn 2's synthesized admission binds it (store CAS) -> the real C7
     _prefetch_consult applies it -> the marker refs enter the model prompt."""
     clock = Clock()
-    host = _host(tmp_path / "synthe2e.db", clock)
+    # SPEC-WEFTCTX-10: keep the marker OUT of frozen P1 (budget 0) so the
+    # fresh recall candidate is not a P1 duplicate of the same cycle.
+    host = _host(tmp_path / "synthe2e.db", clock,
+                 assembly_retrieved_min_ratio=0, assembly_retrieved_max_ratio=0)
     cleanup(host)
     eng = host.engine
     _seed_indexed(eng, eng.session_id, "ev_marker", "MEMORY-MARKER-EV1 alpha content")
@@ -554,7 +557,9 @@ def test_c10_legacy_host_none_cvm_end_to_end_two_turns(cleanup, tmp_path):
     synthesizes from message_uid, mode_text=prefetch drives the prepare-job, and
     turn 2 binds + applies the packet (marker refs in the prompt)."""
     clock = Clock()
-    host = _host(tmp_path / "lege2e.db", clock)
+    # SPEC-WEFTCTX-10: keep the marker OUT of frozen P1 (budget 0).
+    host = _host(tmp_path / "lege2e.db", clock,
+                 assembly_retrieved_min_ratio=0, assembly_retrieved_max_ratio=0)
     cleanup(host)
     eng = host.engine
     _seed_indexed(eng, eng.session_id, "ev_marker2", "MEMORY-MARKER-EV2 alpha content")
@@ -599,7 +604,9 @@ def test_synthesized_retry_no_catchup_then_successor_commits(cleanup, tmp_path):
     binds it: exactly ONE canonical commit, refs + `[WEFTCTX RECALL]` in the
     prompt."""
     clock = Clock()
-    host = _host(tmp_path / "synth_retry.db", clock)
+    # SPEC-WEFTCTX-10: keep the marker OUT of frozen P1 (budget 0).
+    host = _host(tmp_path / "synth_retry.db", clock,
+                 assembly_retrieved_min_ratio=0, assembly_retrieved_max_ratio=0)
     cleanup(host)
     eng = host.engine
     _seed_indexed(eng, eng.session_id, "ev_marker_r", "MEMORY-MARKER-EV3 alpha content")
@@ -1059,7 +1066,9 @@ def test_c10_end_to_end_producer_to_prompt(cleanup, tmp_path):
     _prefetch_consult applies it -> the marker refs enter the model prompt and
     exactly ONE durable generation commit exists."""
     clock = Clock()
-    host = _host(tmp_path / "e2e.db", clock)
+    # SPEC-WEFTCTX-10: keep the marker OUT of frozen P1 (budget 0).
+    host = _host(tmp_path / "e2e.db", clock,
+                 assembly_retrieved_min_ratio=0, assembly_retrieved_max_ratio=0)
     cleanup(host)
     eng = host.engine
     _seed_indexed(eng, eng.session_id, "ev_marker", "MEMORY-MARKER-EV1 alpha content")
@@ -1103,7 +1112,9 @@ def test_c10_never_n_plus_2_never_late(cleanup, tmp_path):
     -> the store CAS refuses (not_immediate_successor -> frozen), the consult
     stays tail-only, and nothing attaches late."""
     clock = Clock()
-    host = _host(tmp_path / "n2.db", clock)
+    # SPEC-WEFTCTX-10: keep the marker OUT of frozen P1 (budget 0).
+    host = _host(tmp_path / "n2.db", clock,
+                 assembly_retrieved_min_ratio=0, assembly_retrieved_max_ratio=0)
     cleanup(host)
     eng = host.engine
     _seed_indexed(eng, eng.session_id, "ev_marker", "MEMORY-MARKER-EV1 alpha content")

@@ -234,6 +234,25 @@ class ContextStore:
         )
         """)
 
+        # SPEC-WEFTCTX-10: cycle-scoped ledger of model-visible context keys
+        # (`context_event_ids` + ordinary-message prefix-key hashes). Additive
+        # table (no existing table is altered); reset + seed on a completed
+        # rebuild, appended on every actual recall injection. `kind='cycle'`
+        # marks an active ledger for the cycle (old cycles have no rows).
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS cycle_context_events (
+            profile_id TEXT NOT NULL,
+            host_scope TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            cycle_id INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            ledger_key TEXT NOT NULL,
+            source TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (profile_id, host_scope, session_id, cycle_id, kind, ledger_key)
+        )
+        """)
+
         # Host lifecycle markers (compaction, clear, session_end, ...) emitted
         # by non-Hermes writers; payload is JSON.
         cursor.execute("""
@@ -389,6 +408,86 @@ class ContextStore:
         finally:
             conn.close()
         return {r["message_key"]: json.loads(r["message_json"]) for r in rows}
+
+    # --- SPEC-WEFTCTX-10: cycle context ledger (context_event_ids) ---
+    #
+    # Keys are `event_id` (kind='event') and SHA-256 hashes of the prefix-key
+    # `role + first 500 chars` (kind='prefix'); full event texts are never
+    # duplicated here. Scope is (profile_id, host_scope, session_id, cycle_id).
+
+    def replace_cycle_context_events(self, profile_id: str, host_scope: str, session_id: str,
+                                     cycle_id: int, *, event_ids=(),
+                                     prefix_keys=(), source: str) -> None:
+        """Completed-rebuild reset + seed: drop the previous cycle's ledger rows
+        for this session and insert the new cycle's keys (plus the active-cycle
+        marker) in ONE transaction."""
+        now = datetime.datetime.now(tz=datetime.timezone.utc).isoformat()
+        rows = [("event", str(e), source) for e in dict.fromkeys(event_ids or ()) if e]
+        rows += [("prefix", str(k), source) for k in dict.fromkeys(prefix_keys or ()) if k]
+        rows.append(("cycle", "1", source))
+        conn = self._get_connection()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "DELETE FROM cycle_context_events "
+                "WHERE profile_id=? AND host_scope=? AND session_id=?",
+                (profile_id, host_scope, session_id))
+            conn.executemany(
+                "INSERT OR IGNORE INTO cycle_context_events "
+                "(profile_id, host_scope, session_id, cycle_id, kind, ledger_key, source, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                [(profile_id, host_scope, session_id, int(cycle_id), kind, key, src, now)
+                 for kind, key, src in rows])
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def append_cycle_context_events(self, profile_id: str, host_scope: str, session_id: str,
+                                    cycle_id: int, *, event_ids=(),
+                                    prefix_keys=(), source: str) -> None:
+        """Append actually-injected/visible keys to the CURRENT cycle's ledger
+        (idempotent: one row per key per cycle)."""
+        rows = [("event", str(e)) for e in dict.fromkeys(event_ids or ()) if e]
+        rows += [("prefix", str(k)) for k in dict.fromkeys(prefix_keys or ()) if k]
+        if not rows:
+            return
+        now = datetime.datetime.now(tz=datetime.timezone.utc).isoformat()
+        conn = self._get_connection()
+        try:
+            conn.executemany(
+                "INSERT OR IGNORE INTO cycle_context_events "
+                "(profile_id, host_scope, session_id, cycle_id, kind, ledger_key, source, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                [(profile_id, host_scope, session_id, int(cycle_id), kind, key, source, now)
+                 for kind, key in rows])
+            conn.commit()
+        finally:
+            conn.close()
+
+    def load_cycle_context_events(self, profile_id: str, host_scope: str,
+                                  session_id: str, cycle_id: int) -> Dict[str, Any]:
+        """Read the ledger of one (profile, host scope, session, cycle).
+        ``active`` is True only when rows exist (the rebuild marker or keys);
+        cycles created before the ledger (or with no completed rebuild) return
+        active=False -> callers must stay conservative and suppress nothing."""
+        conn = self._get_connection()
+        try:
+            rows = conn.execute(
+                "SELECT kind, ledger_key FROM cycle_context_events "
+                "WHERE profile_id=? AND host_scope=? AND session_id=? AND cycle_id=?",
+                (profile_id, host_scope, session_id, int(cycle_id))).fetchall()
+        finally:
+            conn.close()
+        event_ids, prefix_keys = set(), set()
+        for r in rows:
+            if r["kind"] == "event":
+                event_ids.add(r["ledger_key"])
+            elif r["kind"] == "prefix":
+                prefix_keys.add(r["ledger_key"])
+        return {"active": bool(rows), "event_ids": event_ids, "prefix_keys": prefix_keys}
 
     # --- SPEC-WEFTCTX-05 C7: durable admission / freeze / bound / generation CAS ---
     #

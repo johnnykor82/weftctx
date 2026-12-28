@@ -1410,6 +1410,34 @@ class WeftCore:
         except Exception as e:
             logger.warning(f"weftctx: publish-time tail dedup failed: {e}")
         cycle = self.sawtooth.cycle
+        # SPEC-WEFTCTX-10 REQ-10-02.4: re-check the prepared packet against the
+        # CURRENT cycle ledger (the background build ran against an earlier
+        # snapshot; the durable state may have advanced).
+        try:
+            cid = int(cycle["cycle_id"]) if cycle else None
+            active, ledger_events, ledger_prefixes = self.sawtooth._cycle_context_block(cid)
+            if active:
+                line_by_eid = {eid: line for eid, line in lines}
+                kept_events, kept_lines = [], []
+                for e in events:
+                    eid = e["event_id"]
+                    if eid in ledger_events:
+                        continue
+                    h = sawtooth._line_prefix_hash(line_by_eid.get(eid, ""))
+                    if h and h in ledger_prefixes:
+                        continue
+                    kept_events.append(e)
+                for eid, line in lines:
+                    if eid in ledger_events:
+                        continue
+                    h = sawtooth._line_prefix_hash(line)
+                    if h and h in ledger_prefixes:
+                        continue
+                    kept_lines.append((eid, line))
+                events = kept_events
+                lines = tuple(kept_lines)
+        except Exception as e:
+            logger.warning(f"weftctx: publish-time cycle ledger dedup failed: {e}")
         snap2 = self.store.load_admission_state(
             profile_id=self.agent, host_scope=_C10_HOST_SCOPE,
             session_id=self.session_id) or {}
