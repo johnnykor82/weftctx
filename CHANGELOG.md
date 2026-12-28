@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased — WEFTCTX-10
+
+Fresh-recall dedup across the whole current sawtooth cycle and an absolute cap on the fresh recall block. Stage branch `stage-05/prepare-attach` only — no release, no tag.
+
+### Added
+
+- `layout_turn_recall_max_tokens` (default `0`; YAML `layout.turn_header.recall_max_tokens`): absolute cap M for fresh recall (`[WEFTCTX RECALL]`), including the block header, `PREFETCH_STALENESS_NOTE` and separators; `0` disables the cap and keeps the previous byte-identical behaviour. Applied to both inline and prefetch; prepared packets built with a larger budget are trimmed at render; P0/P1, `[RETRIEVED CONTEXT]`, protected tail and manual search are unaffected.
+- Cycle-scoped context ledger (`cycle_context_events` table in `plugin.db`, scoped by profile/host/session/cycle): event ids and SHA-256 hashes of `role + first 500 chars` prefix keys; seeded on a completed full rebuild and appended only on actual injection.
+
+### Fixed
+
+- Fresh recall no longer re-adds events that are already visible in the current cycle context (snapshot, seed, ordinary messages, earlier recall injections) after they leave the protected tail; the filter runs in the shared recall pipeline for inline and prefetch, with re-checks at publish and render; cycles without a ledger stay conservative (nothing suppressed).
+
 ## Unreleased — WEFTCTX-09
 
 Eliminate false `host_drift` rebuilds on the native request path: UID stability
