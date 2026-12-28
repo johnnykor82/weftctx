@@ -5,7 +5,8 @@ Drives ``SawtoothAssembler.select()`` directly (WeftCore + real SQLite store) wi
 controlled ``native_request_path`` so the legacy<->native format transition, the
 pre-A-7 missing-marker default, unknown-marker safety, restart continuity, rollback,
 and the drift/negative controls are exercised end-to-end. The trusted-adapter
-binding is asserted at class level (WeftCore -> LEGACY, Hermes adapter -> HERMES_NATIVE).
+binding is asserted at class level (WeftCore -> LEGACY, Hermes adapter ->
+HERMES_NATIVE_MODEL, SPEC-WEFTCTX-09 REQ-09-02).
 
 Grounding: A7-DESIGN-DECISION (explicit versioned epoch, one legitimate rebuild on
 transition, UID/overrides/history preserved, rollback = one legitimate cycle).
@@ -44,8 +45,9 @@ def _engine(db, clock=None, native=False, **overrides):
     eng.indexer.get_embedding = lambda text: None
     eng.indexer.get_embeddings_batch = lambda texts: [None] * len(texts)
     if native:
-        # Simulate the trusted Hermes-native adapter binding (instance override).
-        eng._identity_key_scheme = lambda: int(IdentityFormat.HERMES_NATIVE)
+        # Simulate the trusted Hermes-native adapter binding (instance override):
+        # SPEC-WEFTCTX-09 REQ-09-02 — the adapter now binds HERMES_NATIVE_MODEL (3).
+        eng._identity_key_scheme = lambda: int(IdentityFormat.HERMES_NATIVE_MODEL)
     if clock is not None:
         eng.sawtooth.clock = clock
     eng.on_session_start(SID)
@@ -151,7 +153,7 @@ def _set_raw_marker(db, cid, value):
 def test_adapter_binding_formats():
     assert WeftCore._identity_key_scheme(None) == IdentityFormat.LEGACY
     from weftctx_plugin.engine import CustomRouterContextEngine
-    assert CustomRouterContextEngine._identity_key_scheme(None) == IdentityFormat.HERMES_NATIVE
+    assert CustomRouterContextEngine._identity_key_scheme(None) == IdentityFormat.HERMES_NATIVE_MODEL
 
 
 # --- migration: legacy cycle -> native -------------------------------------
@@ -173,7 +175,7 @@ def test_legacy_cycle_migrates_once_to_native(tmp_path):
     assert _last(eng2).get("call_mode") == "sawtooth_rebuild"
     cid2 = eng2.sawtooth.cycle["cycle_id"]
     assert cid2 == cid1 + 1
-    assert _marker(eng2) == int(IdentityFormat.HERMES_NATIVE)
+    assert _marker(eng2) == int(IdentityFormat.HERMES_NATIVE_MODEL)
     # Old cycle history NOT deleted (UID/overrides preserved by design).
     assert cid1 in _cycles(db) and cid2 in _cycles(db)
     _shutdown(eng2)
@@ -193,7 +195,7 @@ def test_missing_marker_defaults_legacy_then_migrates(tmp_path):
     eng2 = _engine(db, clock, native=True)
     _next_turn(eng2, chat, clock, native=True, i=i)
     assert _last(eng2).get("reason") == "key_scheme_migration"
-    assert _marker(eng2) == int(IdentityFormat.HERMES_NATIVE)
+    assert _marker(eng2) == int(IdentityFormat.HERMES_NATIVE_MODEL)
     _shutdown(eng2)
 
 
@@ -210,7 +212,7 @@ def test_unknown_marker_migrates_safely_to_current(tmp_path):
     eng2 = _engine(db, clock, native=True)
     _next_turn(eng2, chat, clock, native=True, i=i)
     assert _last(eng2).get("reason") == "key_scheme_migration"
-    assert _marker(eng2) == int(IdentityFormat.HERMES_NATIVE)  # safe move to current format
+    assert _marker(eng2) == int(IdentityFormat.HERMES_NATIVE_MODEL)  # safe move to current format
     _shutdown(eng2)
 
 
@@ -226,7 +228,7 @@ def test_restart_after_migration_does_not_re_migrate(tmp_path):
     eng2 = _engine(db, clock, native=True)
     _next_turn(eng2, chat, clock, native=True, i=i)   # migrate -> marker 2
     cid_mig = eng2.sawtooth.cycle["cycle_id"]
-    assert _marker(eng2) == int(IdentityFormat.HERMES_NATIVE)
+    assert _marker(eng2) == int(IdentityFormat.HERMES_NATIVE_MODEL)
     _shutdown(eng2)
 
     # Restart (same DB, native): stored==current -> NO migration, cycle continues.
@@ -307,7 +309,7 @@ def test_native_transport_variance_reuses_no_drift(tmp_path):
     eng = _engine(db, clock, native=True)
     chat = []
     _grow_until_cycle(eng, chat, clock, native=True)
-    assert _marker(eng) == int(IdentityFormat.HERMES_NATIVE)
+    assert _marker(eng) == int(IdentityFormat.HERMES_NATIVE_MODEL)
     edited = [dict(m) for m in chat]
     idx = max(k for k, m in enumerate(edited) if m["role"] == "user")
     edited[idx].pop("platform_message_id", None)  # transport-only variance (frozen msg)

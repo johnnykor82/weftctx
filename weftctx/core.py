@@ -1084,7 +1084,7 @@ class WeftCore:
         """Identity-key format for this host runtime (SPEC-WEFTCTX-05 A-7 host scoping).
         Generic default LEGACY: no transport-only projection, old distinct key
         semantics. The trusted Hermes-native adapter (adapters/hermes/engine.py)
-        overrides this to HERMES_NATIVE."""
+        overrides this to HERMES_NATIVE_MODEL."""
         return sawtooth.IdentityFormat.LEGACY
 
     def _native_request_hook_name(self) -> Optional[str]:

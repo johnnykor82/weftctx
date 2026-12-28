@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from weftctx_plugin.config import PluginConfig
 from weftctx_plugin.observability import Observability
 from weftctx_plugin.weftctx import sawtooth as sawtooth_mod
@@ -27,7 +29,8 @@ from weftctx_plugin.weftctx.sawtooth import (
     validate_cycle_prefix,
 )
 
-SCHEME = int(IdentityFormat.HERMES_NATIVE)
+SCHEME = int(IdentityFormat.HERMES_NATIVE_MODEL)  # current native scheme (digest v3)
+SCHEMES = (int(IdentityFormat.HERMES_NATIVE), int(IdentityFormat.HERMES_NATIVE_MODEL))
 LEGACY = int(IdentityFormat.LEGACY)
 
 
@@ -49,9 +52,10 @@ def _base_turn():
 
 # --- T2 pure ------------------------------------------------------------------
 
-def test_t2_pure_duplicate_text_keeps_confirmed_prefix_uid():
+@pytest.mark.parametrize("scheme", SCHEMES)
+def test_t2_pure_duplicate_text_keeps_confirmed_prefix_uid(scheme):
     host1, conv1 = _base_turn()
-    uids1, keys1 = _fresh(host1, conv1)
+    uids1, keys1 = _fresh(host1, conv1, scheme)
     assert uids1 == ["U1", "A1"]
     sent_keys = list(keys1)
 
@@ -63,16 +67,16 @@ def test_t2_pure_duplicate_text_keeps_confirmed_prefix_uid():
         {"role": "assistant", "content": "Да.", "message_uid": "A2",
          "timestamp": "2026-12-28T00:00:03Z"},
     ]
-    fresh_uids, fresh_keys = _fresh(host2, conv2)
+    fresh_uids, fresh_keys = _fresh(host2, conv2, scheme)
     # The fresh global index is ambiguous for "Да.": the old reply loses uid.
     assert fresh_uids[1] is None and fresh_keys[1].startswith(":")
     assert fresh_keys[1] != sent_keys[1]  # only the uid prefix differed
 
     restored_uids, restored_keys = sawtooth_mod._restore_confirmed_prefix_uids(
-        host2, fresh_uids, fresh_keys, sent_keys, SCHEME)
+        host2, fresh_uids, fresh_keys, sent_keys, scheme)
     assert restored_uids[1] == "A1"
     assert restored_keys[1] == sent_keys[1]
-    assert restored_keys[1] == message_key(host2[1], "A1", SCHEME)
+    assert restored_keys[1] == message_key(host2[1], "A1", scheme)
     assert restored_keys[:2] == sent_keys
     # New duplicate is NOT given a guessed uid.
     assert restored_uids[3] is None and restored_keys[3].startswith(":")
@@ -83,22 +87,23 @@ def test_t2_pure_duplicate_text_keeps_confirmed_prefix_uid():
 
 # --- T3 pure: new ambiguous messages stay None; own uid wins ------------------
 
-def test_t3_ambiguous_new_messages_not_guessed_and_own_uid_wins():
+@pytest.mark.parametrize("scheme", SCHEMES)
+def test_t3_ambiguous_new_messages_not_guessed_and_own_uid_wins(scheme):
     host = [{"role": "user", "content": "Яблоко?"},
             {"role": "assistant", "content": "Да."},
             {"role": "user", "content": "Груша?"},
             {"role": "assistant", "content": "Да."}]
     conv = [dict(host[0], message_uid="U1"), dict(host[1], message_uid="A1"),
             dict(host[2], message_uid="U2"), dict(host[3], message_uid="A2")]
-    uids, keys = _fresh(host, conv)
+    uids, keys = _fresh(host, conv, scheme)
     assert uids[1] is None and uids[3] is None, "ambiguous identity must not guess a uid"
     index = _index_conversation_uids(conv)
     assert bind_message_uid(
         {"role": "assistant", "content": "Да.", "message_uid": "A9"}, index) == "A9"
 
-    sent = [message_key(host[0], "U1", SCHEME), message_key(host[1], "A1", SCHEME)]
+    sent = [message_key(host[0], "U1", scheme), message_key(host[1], "A1", scheme)]
     restored_uids, restored_keys = sawtooth_mod._restore_confirmed_prefix_uids(
-        host, uids, keys, sent, SCHEME)
+        host, uids, keys, sent, scheme)
     assert restored_uids[1] == "A1"           # confirmed old prefix keeps its uid
     assert restored_uids[3] is None           # new duplicate remains unbound
     assert restored_keys[0] == sent[0]
@@ -106,27 +111,28 @@ def test_t3_ambiguous_new_messages_not_guessed_and_own_uid_wins():
     # A real new own uid on the confirmed old message changes its key: no masking.
     host_own = [dict(m) for m in host]
     host_own[1] = dict(host_own[1], message_uid="A9")
-    own_uids, own_keys = _fresh(host_own, conv)
+    own_uids, own_keys = _fresh(host_own, conv, scheme)
     assert own_uids[1] == "A9"
     r_uids, r_keys = sawtooth_mod._restore_confirmed_prefix_uids(
-        host_own, own_uids, own_keys, sent, SCHEME)
-    assert r_keys[1] == message_key(host_own[1], "A9", SCHEME)
+        host_own, own_uids, own_keys, sent, scheme)
+    assert r_keys[1] == message_key(host_own[1], "A9", scheme)
     assert r_keys[1] != sent[1]
     assert validate_cycle_prefix(sent[0], sent, r_keys)[0] is False
 
 
 # --- T6 pure: real model-representation change still drifts -------------------
 
-def test_t6_changed_content_of_prefix_message_still_drifts():
+@pytest.mark.parametrize("scheme", SCHEMES)
+def test_t6_changed_content_of_prefix_message_still_drifts(scheme):
     host1, conv1 = _base_turn()
-    _uids1, keys1 = _fresh(host1, conv1)
+    _uids1, keys1 = _fresh(host1, conv1, scheme)
     sent_keys = list(keys1)
 
     host2 = [host1[0], {"role": "assistant", "content": "Нет."}]
-    uids2, keys2 = _fresh(host2, conv1)  # conversation still holds the old "Да." row
+    uids2, keys2 = _fresh(host2, conv1, scheme)  # conversation still holds the old "Да." row
     assert uids2[1] is None
     restored_uids, restored_keys = sawtooth_mod._restore_confirmed_prefix_uids(
-        host2, uids2, keys2, sent_keys, SCHEME)
+        host2, uids2, keys2, sent_keys, scheme)
     assert restored_uids[1] is None
     assert restored_keys[1] == keys2[1], "changed content must not borrow the saved uid"
     valid, start, first_diff = validate_cycle_prefix(sent_keys[0], sent_keys, restored_keys)

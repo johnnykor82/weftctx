@@ -28,15 +28,18 @@ from weftctx.sawtooth import (
 
 V1 = IdentityFormat.LEGACY
 V2 = IdentityFormat.HERMES_NATIVE
+V3 = IdentityFormat.HERMES_NATIVE_MODEL
 
 
 def test_identity_format_members_are_distinct_ints():
     # The A-7 incident class: both format markers collapsing onto one value.
     # Numeric IntEnum members, distinct, stable values (versioned markers).
     assert isinstance(V1, IdentityFormat) and isinstance(V2, IdentityFormat)
+    assert isinstance(V3, IdentityFormat)
     assert int(V1) == 1
     assert int(V2) == 2
-    assert V1 != V2
+    assert int(V3) == 3
+    assert len({V1, V2, V3}) == 3
 
 
 def test_identity_format_source_literals_are_distinct():
@@ -58,7 +61,10 @@ def test_identity_format_source_literals_are_distinct():
     assert members, "IdentityFormat enum not found in sawtooth.py source"
     assert members.get("LEGACY") == 1, f"LEGACY literal corrupted: {members.get('LEGACY')!r}"
     assert members.get("HERMES_NATIVE") == 2, f"HERMES_NATIVE literal corrupted: {members.get('HERMES_NATIVE')!r}"
-    assert members["LEGACY"] != members["HERMES_NATIVE"], "format markers collapsed onto one literal"
+    assert members.get("HERMES_NATIVE_MODEL") == 3, \
+        f"HERMES_NATIVE_MODEL literal corrupted: {members.get('HERMES_NATIVE_MODEL')!r}"
+    assert len({members["LEGACY"], members["HERMES_NATIVE"],
+                members["HERMES_NATIVE_MODEL"]}) == 3, "format markers collapsed onto one literal"
 
 
 def test_allowlist_is_minimal_proven_transport_only():

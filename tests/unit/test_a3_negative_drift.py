@@ -2,16 +2,20 @@
 
 Proves the A-1/A-7 transport-only projection does NOT hide real semantic drift. For
 each semantic field category — content / role / tool-call id / tool function name /
-tool arguments / tool result content / tool result name / media / provider metadata —
-mutating a frozen-window message still triggers a ``host_drift`` rebuild, under both
-HERMES_NATIVE and LEGACY. Plus the positive control (AC-05-02c): the fix does not
-disable detection (transport-only variance alone does NOT drift; a semantic change DOES).
+tool arguments / tool result content / media — mutating a frozen-window message
+still triggers a ``host_drift`` rebuild, under both HERMES_NATIVE_MODEL (digest v3,
+SPEC-WEFTCTX-09) and LEGACY. Real host bookkeeping fields (observed, tool_name,
+message_id, _db_persisted, effect_disposition, data_use) and tool-row `name` are
+excluded from digest v3 (negative controls). Plus the positive control (AC-05-02c):
+the fix does not disable detection (bookkeeping variance alone does NOT drift; a
+semantic change DOES).
 
 Drives ``SawtoothAssembler.select()`` directly (WeftCore + real SQLite store), the same
 harness as the A-7 scoping tests. Synthetic lorem/tool content only — no real data, no
 UIDs from production. Grounding: allowlist is exactly {platform_message_id,
 message_id} (sawtooth._IDENTITY_TRANSPORT_ONLY_FIELDS); every other field is semantic
 identity. Tool/message structure mirrors tests/unit/test_f3_sawtooth.py (tool groups).
+Digest v3 allowlist/exclude-list grounding: host-repr1 Q4.2/Q4.3 (host HEAD 4645cfe9).
 """
 from __future__ import annotations
 
@@ -45,7 +49,7 @@ def _engine(db, clock=None, native=False, **overrides):
     eng.indexer.get_embedding = lambda text: None
     eng.indexer.get_embeddings_batch = lambda texts: [None] * len(texts)
     if native:
-        eng._identity_key_scheme = lambda: int(IdentityFormat.HERMES_NATIVE)
+        eng._identity_key_scheme = lambda: int(IdentityFormat.HERMES_NATIVE_MODEL)
     if clock is not None:
         eng.sawtooth.clock = clock
     eng.on_session_start(SID)
@@ -150,7 +154,7 @@ def _frozen_tool_idx(edited, eng, native, role_pred):
     in the CURRENT frozen sent_keys — the drift-comparison window. Mutating such a
     message is real semantic drift that select() must catch. Tool messages carry no
     message_uid, so their key uses the conservative (uid=None) hash."""
-    scheme = IdentityFormat.HERMES_NATIVE if native else IdentityFormat.LEGACY
+    scheme = IdentityFormat.HERMES_NATIVE_MODEL if native else IdentityFormat.LEGACY
     sent_set = set(_sent_keys_list(eng))
     for k in range(len(edited) - 1, -1, -1):
         m = edited[k]
@@ -216,7 +220,7 @@ def test_native_media_drift_rebuilds(tmp_path):
              "message_uid": "um", "platform_message_id": "pmm"}
     chat.append(media); clock.t += 30
     _call(eng, chat, native=True)
-    assert message_key(media, "um", IdentityFormat.HERMES_NATIVE) in _frozen_keys(eng), \
+    assert message_key(media, "um", IdentityFormat.HERMES_NATIVE_MODEL) in _frozen_keys(eng), \
         "media message not frozen before mutation"
     edited = [dict(m) for m in chat]
     edited[-1]["content"] = [{"type": "text", "text": "look at this"},
@@ -225,22 +229,47 @@ def test_native_media_drift_rebuilds(tmp_path):
     _shutdown(eng)
 
 
-def test_native_provider_field_drift_rebuilds(tmp_path):
-    # Host/provider metadata field (NOT in the minimal transport allowlist) is semantic:
-    # changing it on a frozen message triggers drift. Grounding: allowlist is exactly
-    # {platform_message_id, message_id}; any other field is part of identity.
+def test_native_bookkeeping_fields_no_drift(tmp_path):
+    # SPEC-WEFTCTX-09 REQ-09-02: real host bookkeeping fields (host-repr1 Q4.2/Q4.3)
+    # are NOT model-visible and must not cause drift under digest v3. The former
+    # synthetic `provider` test (no such host message field) is re-hung on real fields:
+    # observed, tool_name, name(tool), message_id, _db_persisted, effect_disposition,
+    # data_use (plus platform_message_id variance on the same frozen message).
     db = tmp_path / "p.db"; clock = Clock()
     eng = _engine(db, clock, native=True); chat = []
     _grow_plain(eng, chat, clock, native=True)
-    prov = _user(500, uid="up", pmid="pmp", content="provider-tagged " + "lorem " * 30)
-    prov["provider"] = "hermes-native"          # representative host/provider metadata
+    prov = _user(500, uid="up", pmid="pmp", content="host-tagged " + "lorem " * 30)
+    prov.update({"tool_name": "terminal", "observed": True, "message_id": "m-500",
+                 "_db_persisted": True, "effect_disposition": "applied",
+                 "data_use": "internal"})
     chat.append(prov); clock.t += 30
     _call(eng, chat, native=True)
-    assert message_key(prov, "up", IdentityFormat.HERMES_NATIVE) in _frozen_keys(eng), \
-        "provider-tagged message not frozen before mutation"
-    edited = [dict(m) for m in chat]
-    edited[-1]["provider"] = "other-provider"   # provider metadata changed
-    _assert_drift(eng, edited, native=True)
+    prov_idx = len(chat) - 1
+    assert message_key(prov, "up", IdentityFormat.HERMES_NATIVE_MODEL) in _frozen_keys(eng), \
+        "host-tagged message not frozen before mutation"
+    # Mutate every bookkeeping field (and drop platform_message_id) one by one on the
+    # frozen message: each reshape is bookkeeping -> NO host_drift.
+    mutations = [
+        ("observed", False), ("tool_name", "other_tool"), ("message_id", "m-999"),
+        ("_db_persisted", False), ("effect_disposition", "pending"),
+        ("data_use", "external"),
+    ]
+    for k, (field, value) in enumerate(mutations):
+        chat[prov_idx] = dict(chat[prov_idx], **{field: value})
+        chat.append(_user(600 + k, uid=f"chk{k}", pmid=f"pm-chk{k}",
+                          content=f"check {k} " + "lorem " * 20))
+        clock.t += 30
+        _call(eng, chat, native=True)
+        res = _last(eng)
+        assert res.get("reason") != "host_drift", \
+            f"bookkeeping field {field} must not drift under scheme 3, got {res.get('reason')!r}"
+    # platform_message_id removed on the frozen message -> still no drift.
+    chat[prov_idx] = {kk: vv for kk, vv in chat[prov_idx].items()
+                      if kk != "platform_message_id"}
+    chat.append(_user(700, uid="chk-pm", pmid="pm-chk-pm", content="check pm " + "lorem " * 20))
+    clock.t += 30
+    _call(eng, chat, native=True)
+    assert _last(eng).get("reason") != "host_drift"
     _shutdown(eng)
 
 
@@ -300,7 +329,11 @@ def test_native_tool_result_content_drift_rebuilds(tmp_path):
     _shutdown(eng)
 
 
-def test_native_tool_result_name_drift_rebuilds(tmp_path):
+def test_native_tool_result_name_bookkeeping_no_drift(tmp_path):
+    # SPEC-WEFTCTX-09 REQ-09-02: `name` on role=tool is stripped by the chat-completions
+    # transport (host-repr1 Q4.2; live tool dict has name+tool_name, restored only
+    # tool_name -> request-form changes every gateway turn). Under digest v3 it is
+    # bookkeeping: mutating it on a frozen tool row must NOT drift.
     db = tmp_path / "trn.db"; clock = Clock()
     eng = _engine(db, clock, native=True); chat = []
     _grow_with_tools(eng, chat, clock, native=True)
@@ -308,7 +341,9 @@ def test_native_tool_result_name_drift_rebuilds(tmp_path):
     idx = _frozen_tool_idx(edited, eng, True, lambda m: m["role"] == "tool")
     assert idx is not None, "no frozen tool result in sent_keys window"
     edited[idx]["name"] = "different_tool_name"
-    _assert_drift(eng, edited, native=True)
+    res = _drift(eng, edited, native=True)
+    assert res.get("reason") != "host_drift", \
+        f"tool-row name is bookkeeping under scheme 3, got {res.get('reason')!r}"
     _shutdown(eng)
 
 

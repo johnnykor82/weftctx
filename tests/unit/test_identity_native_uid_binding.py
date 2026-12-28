@@ -20,6 +20,8 @@ with different uids stay ambiguous -> None (never a borrowed uid).
 """
 from __future__ import annotations
 
+import pytest
+
 from weftctx_plugin.weftctx.sawtooth import (
     IdentityFormat, message_key,
 )
@@ -29,6 +31,7 @@ from weftctx_plugin.weftctx.sawtooth import (
 )
 
 SCHEME = int(IdentityFormat.HERMES_NATIVE)
+SCHEMES = (SCHEME, int(IdentityFormat.HERMES_NATIVE_MODEL))  # v2 + digest v3 (REQ-09-02)
 
 API_USER_CONTENT = ("[Sun 27.12.2026 15:12 MSK] оставляем как есть\n\n"
                     "<memory-context>\nrecall block\n</memory-context>")
@@ -110,12 +113,13 @@ def test_own_uid_still_wins():
 
 # --- two turns + restore: keys keep their uid prefix, no host_drift -----------
 
-def test_keys_stable_across_restore_and_prefix_valid():
+@pytest.mark.parametrize("scheme", SCHEMES)
+def test_keys_stable_across_restore_and_prefix_valid(scheme):
     conv = [CONV_USER_ROW, CONV_ASSISTANT_ROW, CONV_TOOL_ROW]
     index = _index_conversation_uids(conv)
 
     def keys_for(msgs):
-        return [message_key(m, bind_message_uid(m, index), SCHEME) for m in msgs]
+        return [message_key(m, bind_message_uid(m, index), scheme) for m in msgs]
 
     turn1 = [REQUEST_USER, REQUEST_ASSISTANT, REQUEST_TOOL]
     keys_before = keys_for(turn1)

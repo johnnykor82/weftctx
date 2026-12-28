@@ -122,8 +122,9 @@ def _identity_projection(message: Dict[str, Any]) -> Dict[str, Any]:
 # tests/unit/test_identity_key_projection.py (A-7 incident class: both formats
 # collapsing onto one literal).
 class IdentityFormat(IntEnum):
-    LEGACY = 1          # pre-A-1 semantics: hash over the full message
-    HERMES_NATIVE = 2   # A-1: transport-only projection, trusted native path + UID
+    LEGACY = 1              # pre-A-1 semantics: hash over the full message
+    HERMES_NATIVE = 2       # A-1: transport-only projection, trusted native path + UID
+    HERMES_NATIVE_MODEL = 3 # SPEC-WEFTCTX-09 REQ-09-02: model-visible allowlist digest v3
 
 
 # SPEC-WEFTCTX-05 B-7: layout-format epoch (per-cycle, additive snapshot marker —
@@ -140,23 +141,124 @@ class LayoutFormat(IntEnum):
     TAIL_STATE_V1 = 2   # B: live state -> user-turn header; P1 state marked historical
 
 
+# SPEC-WEFTCTX-09 REQ-09-02: digest v3 — canonical model-visible projection
+# (allowlist) for HERMES_NATIVE_MODEL=3, scoped to the native request path.
+# Grounding: host-repr1 Q4.2/Q4.3 and Hermes HEAD 4645cfe9:
+#   build_api_messages (agent/turn_context.py:1726-1777) substitutes the non-empty
+#   string `api_content` sidecar into `content` for user/assistant rows and pops
+#   api_content; wire post-processing strips string content
+#   (agent/turn_request_assembly.py:179-182) and canonicalizes tool-call arguments
+#   JSON (agent/conversation_loop/__init__.py:1044-1062); the chat-completions
+#   transport (agent/transports/chat_completions.py:39-45,402,417-418,428-451)
+#   strips _STRIP_MSG_KEYS, every `_`-key, `name` for role=tool, and Codex/extra
+#   tool-call fields; reasoning carriers are shaped per active route
+#   (agent/message_sanitization.py:951-986).
+# Everything outside the allowlist is delivery/storage bookkeeping and stays out.
+_MODEL_VIEW_REASONING_FIELDS = ("reasoning_content", "reasoning", "reasoning_details")
+
+
+def _model_view_non_empty(value: Any) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, (str, list, dict, tuple)):
+        return len(value) > 0
+    return True
+
+
+def _model_view_content(message: Dict[str, Any]) -> Any:
+    """Final model-facing content: for user/assistant a non-empty string `api_content`
+    substitutes `content` (as build_api_messages does); string content is stripped
+    as the wire post-processing does; list content (media parts) is kept verbatim."""
+    content = message.get("content")
+    if message.get("role") in ("user", "assistant"):
+        api_content = message.get("api_content")
+        if isinstance(api_content, str) and api_content:
+            content = api_content
+    if isinstance(content, str):
+        return content.strip()
+    return content
+
+
+def _model_view_tool_arguments(arguments: Any) -> Any:
+    """Canonical wire form of a JSON-string arguments payload (_canonicalize_api_tool_calls);
+    malformed input keeps its raw value (select_context sees the pre-repair form)."""
+    if isinstance(arguments, str):
+        try:
+            return json.dumps(json.loads(arguments), separators=(",", ":"), sort_keys=True)
+        except (ValueError, TypeError):
+            return arguments
+    return arguments
+
+
+def _model_view_tool_calls(tool_calls: Any) -> Any:
+    """Canonical tool_calls: id + function.name + function.arguments (only). Codex and
+    extra fields are excluded; empty tool_calls is equivalent to absent."""
+    if not tool_calls:
+        return None
+    if not isinstance(tool_calls, list):
+        return tool_calls
+    projected: List[Any] = []
+    for tc in tool_calls:
+        if not isinstance(tc, dict):
+            projected.append(tc)
+            continue
+        fn = tc.get("function")
+        fn = fn if isinstance(fn, dict) else {}
+        projected.append({
+            "id": tc.get("id"),
+            "function": {
+                "name": fn.get("name"),
+                "arguments": _model_view_tool_arguments(fn.get("arguments")),
+            },
+        })
+    return projected
+
+
+def _model_view_projection(message: Dict[str, Any]) -> Dict[str, Any]:
+    """Allowlist projection of a host message onto what the model actually sees
+    (chat-completions route). Deterministic canonical structure; all other keys —
+    api_content (its effect is in content), observed, _db_persisted, tool_name,
+    name for role=tool, effect_disposition, data_use, message_id/platform_message_id,
+    _tool_output_risk, _compressed_summary, timestamp, display_*, message_uid,
+    _row_*, merge/absorbed stamps, _tool_call_uid*, finish_reason and every
+    unknown field — are excluded."""
+    role = message.get("role")
+    view: Dict[str, Any] = {"role": role, "content": _model_view_content(message)}
+    tool_calls = _model_view_tool_calls(message.get("tool_calls"))
+    if tool_calls:
+        view["tool_calls"] = tool_calls
+    tool_call_id = message.get("tool_call_id")
+    if tool_call_id is not None:
+        view["tool_call_id"] = tool_call_id
+    if role in ("user", "assistant") and message.get("name") is not None:
+        view["name"] = message.get("name")
+    for field in _MODEL_VIEW_REASONING_FIELDS:
+        if field in message and _model_view_non_empty(message.get(field)):
+            view[field] = message.get(field)
+    return view
+
+
 def message_key(message: Dict[str, Any], uid: Optional[str],
                 key_scheme: int = IdentityFormat.LEGACY) -> str:
     """Identity of a host message: host uid (if any) + hash of the bytes sent.
-    SPEC-WEFTCTX-05 A-1/A-7: the transport-only projection (v2) applies ONLY when
-    key_scheme == IdentityFormat.HERMES_NATIVE (trusted Hermes-native adapter,
-    native request path) AND the host supplied a trustworthy non-empty UID (str,
-    non-empty) — the same trust rule `_bind_native_turn` uses (a distinct durable
-    UID proves a new occurrence; equal text alone cannot identify one). Any other
-    scheme (LEGACY: generic core/dummy/other hosts, or legacy compress) keeps the
-    old distinct key semantics — no projection even with a non-empty UID +
-    metadata. Without a trustworthy UID, v2 also falls back to the conservative
-    legacy hash so two identical deliveries differing only in
-    platform_message_id never collapse onto one key/override. Grounding: Hermes
-    agent/transports/chat_completions.py:37-45."""
+    SPEC-WEFTCTX-09 REQ-09-02: HERMES_NATIVE_MODEL (v3) hashes the canonical
+    model-visible allowlist projection for every message on the native request
+    path (uid-less tool rows included — they are the live/restored bookkeeping
+    drift class). HERMES_NATIVE (v2) is unchanged: the transport-only projection
+    applies ONLY with a trustworthy non-empty UID (str, non-empty) — the same trust
+    rule `_bind_native_turn` uses; without one it keeps the conservative legacy
+    hash so two identical deliveries differing only in platform_message_id never
+    collapse. Any other scheme (LEGACY: generic core/dummy/other hosts, or legacy
+    compress) keeps the old distinct key semantics — no projection even with a
+    non-empty UID + metadata. Grounding: Hermes
+    agent/transports/chat_completions.py:37-45; host-repr1 Q4.2/Q4.3."""
     trusted_uid = isinstance(uid, str) and bool(uid)
-    use_v2 = (key_scheme == IdentityFormat.HERMES_NATIVE) and trusted_uid
-    canonical_input = _identity_projection(message) if use_v2 else message
+    if key_scheme == IdentityFormat.HERMES_NATIVE_MODEL:
+        canonical_input = _model_view_projection(message)
+    elif key_scheme == IdentityFormat.HERMES_NATIVE and trusted_uid:
+        canonical_input = _identity_projection(message)
+    else:
+        canonical_input = message
     digest = hashlib.sha256(composition.canonical_message(canonical_input).encode("utf-8")).hexdigest()[:20]
     return f"{uid or ''}:{digest}"
 
