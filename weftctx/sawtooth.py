@@ -235,6 +235,75 @@ def bind_message_uid(host_message: Dict[str, Any], conv_uid_index: Dict[Tuple[An
     return conv_uid_index.get(_identity_signature(host_message))
 
 
+def _restore_confirmed_prefix_uids(
+        host_messages: List[Dict[str, Any]], uids: List[Optional[str]],
+        keys: List[str], sent_keys: List[str],
+        key_scheme: int = IdentityFormat.LEGACY) -> Tuple[List[Optional[str]], List[str]]:
+    """SPEC-WEFTCTX-09 REQ-09-01: keep the uid of a message already in the confirmed
+    cycle prefix stable when the fresh global identity index no longer binds it
+    (e.g. a new duplicate-text message with another uid makes the signature
+    ambiguous). A saved prefix key `U:<digest>` is applied to a current message ONLY
+    when the fresh binding has no uid AND the message's model representation is
+    unchanged under that saved uid (`message_key(m, U, scheme) == saved_key`).
+    The confirmed prefix sequence is matched by key identity (never by list
+    length/position or text equality alone); ambiguous alignment -> no restore.
+    A changed model representation, a real own uid, or any changed digest yields a
+    different key -> the resulting prefix mismatch stays a real drift. LEGACY
+    scheme is out of scope and returns the inputs unchanged."""
+    if int(key_scheme) == int(IdentityFormat.LEGACY) or not sent_keys:
+        return list(uids), list(keys)
+    n, m = len(host_messages), len(sent_keys)
+    if n < m or len(uids) != n or len(keys) != n:
+        return list(uids), list(keys)
+    saved_uids = [key.rpartition(":")[0] for key in sent_keys]
+    restore_cache: Dict[Tuple[int, str], str] = {}
+
+    def _restore_key(i: int, saved_uid: str) -> str:
+        ck = (i, saved_uid)
+        val = restore_cache.get(ck)
+        if val is None:
+            val = message_key(host_messages[i], saved_uid, key_scheme)
+            restore_cache[ck] = val
+        return val
+
+    def _match(i: int, j: int) -> Optional[bool]:
+        """True = restore saved uid; False = exact key match; None = no match."""
+        if keys[i] == sent_keys[j]:
+            return False
+        saved_uid = saved_uids[j]
+        if uids[i] is None and saved_uid and _restore_key(i, saved_uid) == sent_keys[j]:
+            return True
+        return None
+
+    candidates = [i for i in range(n - m + 1) if _match(i, 0) is not None]
+    valid_starts: List[Tuple[int, List[bool]]] = []
+    for start in candidates:
+        modes: List[bool] = []
+        ok = True
+        for j in range(m):
+            mode = _match(start + j, j)
+            if mode is None:
+                ok = False
+                break
+            modes.append(mode)
+        if ok:
+            valid_starts.append((start, modes))
+            if len(valid_starts) > 1:
+                return list(uids), list(keys)  # ambiguous alignment -> never guess
+    if not valid_starts:
+        return list(uids), list(keys)
+    start, modes = valid_starts[0]
+    if not any(modes):
+        return list(uids), list(keys)
+    new_uids, new_keys = list(uids), list(keys)
+    for j, restore in enumerate(modes):
+        if restore:
+            i = start + j
+            new_uids[i] = saved_uids[j]
+            new_keys[i] = sent_keys[j]
+    return new_uids, new_keys
+
+
 def _with_header(message: Dict[str, Any], header: str) -> Dict[str, Any]:
     out = dict(message)
     content = message.get("content")
@@ -457,6 +526,10 @@ class SawtoothAssembler:
             return self._rebuild("host_drift", host_messages, keys, system_prompt, request_prefix, head_hash,
                                  current_user_message, marks, now, detail={"what": "system_or_prefix_changed"})
         anchor, sent = snap["anchor_key"], prog["sent_keys"]
+        # SPEC-WEFTCTX-09 REQ-09-01: a message already in the confirmed prefix
+        # (saved sent_keys) with an unchanged model representation keeps its saved
+        # uid/key even if new duplicates make the fresh global signature ambiguous.
+        uids, keys = _restore_confirmed_prefix_uids(host_messages, uids, keys, sent, key_scheme)
         # SPEC-WEFTCTX-05 B-4: pure cycle-prefix validity (reusable by C try_attach; no side
         # effects). Identical messages without host uids share a key: pick the anchor occurrence
         # from which the already-sent sequence continues. ACL/forget revision + generation/turn
