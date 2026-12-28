@@ -539,11 +539,15 @@ class SawtoothAssembler:
 
     def select(self, *, host_messages: List[Dict[str, Any]], conversation: List[Dict[str, Any]],
                request_prefix: List[Dict[str, Any]], system_prompt: Optional[str],
-               current_user_message: str, native_request_path: bool = False) -> Optional[List[Dict[str, Any]]]:
+               current_user_message: str, native_request_path: bool = False,
+               caller: Optional[str] = None) -> Optional[List[Dict[str, Any]]]:
         """Messages to send, or None to send the host request unchanged (pass-through).
         native_request_path=True marks the native Hermes request path (select_context /
         prepare_request_messages); legacy compress / ingestion / generic hosts pass False
-        and stay on the LEGACY identity format (SPEC-WEFTCTX-05 A-7 host scoping)."""
+        and stay on the LEGACY identity format (SPEC-WEFTCTX-05 A-7 host scoping).
+        SPEC-WEFTCTX-09 REQ-09-03: caller="legacy_compress" (host engine.compress())
+        in a session with an active native cycle keeps the stored native key_scheme
+        instead of switching the epoch to LEGACY."""
         marks = self.watermarks()
         if marks is None:
             return False  # caller falls back to legacy assembly
@@ -557,6 +561,16 @@ class SawtoothAssembler:
                     key_scheme = IdentityFormat(_scheme_fn())
                 except (ValueError, TypeError):
                     key_scheme = IdentityFormat.LEGACY  # unrecognized adapter value -> safe legacy
+        elif caller == "legacy_compress" and self.cycle is not None:
+            # SPEC-WEFTCTX-09 REQ-09-03: host compaction (engine.compress()) in a
+            # session with an ACTIVE native cycle (stored scheme 2/3) is a legitimate
+            # rebuild boundary, not a key-scheme epoch change. Keep the stored native
+            # scheme so no key_scheme_migration / LEGACY snapshot is written; genuine
+            # LEGACY cycles (or no cycle) stay on LEGACY unchanged.
+            _stored_scheme = self.cycle["snapshot"].get("key_scheme", int(IdentityFormat.LEGACY))
+            if _stored_scheme in (int(IdentityFormat.HERMES_NATIVE),
+                                  int(IdentityFormat.HERMES_NATIVE_MODEL)):
+                key_scheme = IdentityFormat(_stored_scheme)
         self._current_key_scheme = key_scheme
         # SPEC-WEFTCTX-05 B-2 bounded edge (Astra r2): the tail-state admitted header is scoped
         # to the NATIVE request path ONLY. legacy_compress / ingestion / generic hosts pass

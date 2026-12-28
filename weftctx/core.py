@@ -2290,7 +2290,8 @@ class WeftCore:
             selected = self.sawtooth.select(
                 host_messages=messages, conversation=conversation_ref, request_prefix=request_prefix,
                 system_prompt=system_prompt_override, current_user_message=current,
-                native_request_path=caller in ("select_context", "prepare_request_messages"))
+                native_request_path=caller in ("select_context", "prepare_request_messages"),
+                caller=caller)
             if selected is None:
                 return request_tail if request_tail is not None else messages
             if selected is not False:
