@@ -662,3 +662,166 @@ def test_gather_anchor_snapshot_only_when_used(monkeypatch, tmp_path):
     inputs = _record_inputs(monkeypatch, eng)
     eng._gather_retrieval("q", skip_tail_dedup=True)
     assert [ev["id"] for ev in inputs[0].anchor_events] == ["u1"]
+
+
+# --- core: FIX-2 pinned identity through the native producer lifecycle -------------------
+
+import copy
+
+
+class _ManualPrepareExecutor:
+    """Queues prepare/speculative tasks instead of running them -- the test
+    decides WHEN the background half runs (deterministic lifecycle, no
+    executor races)."""
+
+    def __init__(self):
+        self.tasks = []
+
+    def submit(self, fn, *args, **kwargs):
+        self.tasks.append((fn, args, kwargs))
+        return None
+
+    def shutdown(self, wait=False, cancel_futures=False):
+        pass
+
+
+def _native_engine(tmp_path, name, **overrides):
+    eng = _engine(tmp_path, name=name, query_anchor_user_messages=3,
+                  protected_tail_turns=0,
+                  context_prepare_mode_text="prefetch",
+                  assembly_high_watermark_tokens=800,
+                  assembly_low_watermark_tokens=600,
+                  assembly_hard_max_tokens=1800,
+                  **overrides)
+    eng.on_session_start(name.replace(".db", "") + "-sess")
+    executor = _ManualPrepareExecutor()
+    eng._prepare_executor = executor
+    eng._publish_prepared = lambda *a, **k: None      # publish is out of scope
+    return eng, executor
+
+
+def _latest_user_event_id(eng):
+    conn = eng.store._get_connection()
+    try:
+        row = conn.execute(
+            "SELECT id FROM events WHERE session_id=? AND role='user'"
+            " ORDER BY timestamp DESC, rowid DESC LIMIT 1",
+            (eng.session_id,)).fetchone()
+    finally:
+        conn.close()
+    return row["id"] if row else None
+
+
+def _admit_and_record(eng):
+    """Native select_context (admission + ingest) and a RouterInput recorder."""
+    from weftctx_plugin.weftctx.router import RouterResult
+    history = [
+        {"role": "user", "content": "first topic"},
+        {"role": "assistant", "content": "answer 1"},
+        {"role": "user", "content": "second topic"},
+        {"role": "user", "content": "now", "message_uid": "u-now"},
+    ]
+    request = [{"role": "system", "content": "sys"}] + copy.deepcopy(history)
+    eng.select_context(request, conversation_messages=copy.deepcopy(history),
+                       incoming_message=copy.deepcopy(history[-1]),
+                       budget_tokens=WINDOW,
+                       trusted_admission={"source_mode": "explicit_text", "turn_id": "t1"})
+    inputs = []
+
+    def run(inp):
+        inputs.append(inp)
+        return RouterResult(intent="general", signals={}, query="",
+                            candidates_retrieved=0, candidates_selected=[])
+
+    eng.context_router.run = run
+    return history, inputs
+
+
+def test_post_commit_job_anchor_excludes_current_by_pinned_identity(tmp_path):
+    """Dot's counterexample end-to-end: native admission ingests the current
+    message, 70 tool events follow, then the REAL on_turn_complete(completed,
+    saved) clears the active-turn tracking BEFORE the outcome -- the
+    post-commit prepare-job gather still excludes the current message from
+    the anchor snapshot, by the id pinned at ingest."""
+    eng, executor = _native_engine(tmp_path, "job.db")
+    history, inputs = _admit_and_record(eng)
+    for i in range(70):
+        eng.store.add_event(eng.session_id, eng.current_segment_id,
+                            "tool_output", "tool", f"tool {i} " + "z" * 40,
+                            event_id=f"t{i}", timestamp=f"2026-12-30 10:00:{i:02d}")
+    cur_id = _latest_user_event_id(eng)
+
+    eng.on_turn_complete(history + [{"role": "assistant", "content": "answer 2"}],
+                         turn_status="completed", turn_saved=True)
+    # admission queued the speculative build (never ready); the committed
+    # outcome queued the post-commit prepare-job -- run it like the executor.
+    assert len(executor.tasks) == 2
+    fn, args, _kwargs = executor.tasks[-1]
+    assert fn == eng._run_prepare_job
+    fn(*args)
+
+    assert inputs, "the job gather must run"
+    primary = inputs[0]
+    assert primary.anchor_events is not None          # snapshot present
+    assert cur_id not in {ev["id"] for ev in primary.anchor_events}
+    assert [ev["content"] for ev in primary.anchor_events] == ["first topic", "second topic"]
+    text = eng.context_router._build_user_anchor(primary, 3)
+    assert text == "first topic\nsecond topic\nnow"   # current exactly once
+
+
+def test_delayed_speculative_after_ingest_excludes_current(tmp_path):
+    """A queued speculative build that STARTS after the ingest (executor
+    delay, before the outcome) reads the pinned id at build start: its gather
+    excludes the current message too."""
+    eng, executor = _native_engine(tmp_path, "spec.db")
+    _history, inputs = _admit_and_record(eng)
+    cur_id = _latest_user_event_id(eng)
+    # the admission-time speculative task is still queued -- run it LATE,
+    # after the ingest, exactly like a delayed executor would
+    fn, args, _kwargs = executor.tasks[-1]
+    assert fn == eng._run_speculative_build
+    fn(*args)
+
+    assert eng._speculative_build is not None
+    primary = inputs[0]
+    assert cur_id not in {ev["id"] for ev in primary.anchor_events}
+    assert [ev["content"] for ev in primary.anchor_events] == ["first topic", "second topic"]
+
+
+def test_post_commit_job_excludes_current_only_by_identity(tmp_path):
+    """The current message repeats a historical text under a different id:
+    the historical event stays (no text dedup); only the pinned id is
+    removed."""
+    eng, executor = _native_engine(tmp_path, "ident.db")
+    history = [
+        {"role": "user", "content": "topic"},
+        {"role": "assistant", "content": "answer 1"},
+        {"role": "user", "content": "Да"},
+        {"role": "user", "content": "Да", "message_uid": "u-current"},
+    ]
+    request = [{"role": "system", "content": "sys"}] + copy.deepcopy(history)
+    eng.select_context(request, conversation_messages=copy.deepcopy(history),
+                       incoming_message=copy.deepcopy(history[-1]),
+                       budget_tokens=WINDOW,
+                       trusted_admission={"source_mode": "explicit_text", "turn_id": "t1"})
+    from weftctx_plugin.weftctx.router import RouterResult
+    inputs = []
+
+    def run(inp):
+        inputs.append(inp)
+        return RouterResult(intent="general", signals={}, query="",
+                            candidates_retrieved=0, candidates_selected=[])
+
+    eng.context_router.run = run
+    cur_id = _latest_user_event_id(eng)
+    eng.on_turn_complete(history + [{"role": "assistant", "content": "answer 2"}],
+                         turn_status="completed", turn_saved=True)
+    fn, args, _kwargs = executor.tasks[-1]
+    fn(*args)
+
+    primary = inputs[0]
+    assert cur_id not in {ev["id"] for ev in primary.anchor_events}
+    # the historical "Да" (different id) survived; current enters once
+    assert [ev["content"] for ev in primary.anchor_events] == ["topic", "Да"]
+    text = eng.context_router._build_user_anchor(primary, 3)
+    assert text == "topic\nДа\nДа"

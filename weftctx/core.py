@@ -293,6 +293,14 @@ class WeftCore:
         # (TurnContext, query) of the last ADMITTED trusted turn, consumed once by
         # its on_turn_complete outcome (committed -> prepare-job). No cross-turn flag.
         self._trusted_turn: Optional[Tuple[prepare_attach.TurnContext, str]] = None
+        # FIX-2: stored id of the CURRENT turn's user-message event, pinned
+        # during ingest and carried (by value, immutable) into the post-commit
+        # prepare-job -- on_turn_complete clears the active-turn tracking
+        # BEFORE the outcome, so the job's gather can no longer resolve the
+        # identity itself. Same per-turn lifecycle as `_trusted_turn`: set
+        # during ingest, consumed by the turn's outcome, cleared with the
+        # trusted state. Never a text match, never another turn's event.
+        self._trusted_turn_anchor_event_id: Optional[str] = None
         self._prepare_job_ordinal: Optional[int] = None
         # Minimal scheme (owner decision 2026-12-26): the prepare-job runs on a
         # dedicated background executor so on_turn_complete NEVER holds the
@@ -1183,6 +1191,7 @@ class WeftCore:
         self._trusted_turn_context = None
         self._prepared_packet = None
         self._trusted_turn = None
+        self._trusted_turn_anchor_event_id = None
         self._prepare_job_ordinal = None
         # The session's trusted state died: an in-flight prepare-job is
         # superseded (generation bump).
@@ -1307,6 +1316,7 @@ class WeftCore:
                 self._trusted_turn_context = tc
                 query = incoming_message.get("content")
                 self._trusted_turn = (tc, query if isinstance(query, str) else "")
+                self._trusted_turn_anchor_event_id = None
                 logger.info(f"weftctx: trusted admission reused uid={uid} "
                             f"ordinal={prior.ordinal} (repeat capture, same turn)")
                 return
@@ -1317,10 +1327,12 @@ class WeftCore:
                 #                                 fail-safe stays INLINE for that turn)
             self._trusted_turn_context = None
             self._trusted_turn = None
+            self._trusted_turn_anchor_event_id = None
             mode, turn_id = prepare_attach.SourceMode.UNKNOWN, uid
         else:
             self._trusted_turn_context = None
             self._trusted_turn = None
+            self._trusted_turn_anchor_event_id = None
             meta = self._trusted_admission_metadata(trusted_admission)
             if meta is None or not isinstance(uid, str) or not uid or not self.session_id:
                 return                          # cleared above: unknown -> legacy inline
@@ -1333,6 +1345,7 @@ class WeftCore:
         if policy.mode is not prepare_attach.AssemblyMode.PREFETCH:
             # inline/shadow/off: the exact legacy path; the producer stays out.
             self._trusted_turn = None
+            self._trusted_turn_anchor_event_id = None
             return
         # gate/prior/last were resolved by the idempotent re-capture check
         # above (this point is only reached with a durable uid + session).
@@ -1349,11 +1362,13 @@ class WeftCore:
             logger.warning(f"weftctx: trusted admission refused at ordinal {ordinal}: "
                            f"{result.reason}")
             self._trusted_turn = None
+            self._trusted_turn_anchor_event_id = None
             return
         self._trusted_turn_context = tc
         query = incoming_message.get("content")
         query_text = query if isinstance(query, str) else ""
         self._trusted_turn = (tc, query_text)
+        self._trusted_turn_anchor_event_id = None
         # Minimal scheme: a new admission supersedes any in-flight prepare-job
         # (its result would be discarded).
         self._prepare_generation += 1
@@ -1366,7 +1381,8 @@ class WeftCore:
         logger.info(f"weftctx: trusted admission captured uid={uid} ordinal={ordinal} "
                     f"mode={mode.value} turn_id={turn_id} attach={result.reason}")
 
-    def _run_recall_build(self, query: str, skip_tail_dedup: bool
+    def _run_recall_build(self, query: str, skip_tail_dedup: bool,
+                          anchor_current_event_id: Optional[str] = None
                           ) -> Optional[Tuple[Any, ...]]:
         """WEFTCTX-08 REQ-08-01/02 + BUGFIX prefetch-recall-visibility-prefilter
         (fix2/fix3): the background prefetch build is the heavy half of the
@@ -1392,7 +1408,8 @@ class WeftCore:
         saw = self.sawtooth
         if saw.watermarks() is None:
             return None
-        return saw._recall_candidate_pool(query or "", skip_tail_dedup=skip_tail_dedup)
+        return saw._recall_candidate_pool(query or "", skip_tail_dedup=skip_tail_dedup,
+                                          anchor_current_event_id=anchor_current_event_id)
 
     def _capture_publish_state(self, scope) -> Tuple[Dict[str, Any], set]:
         """FIX-1 blocker 1: the SHORT-lock publish-state capture shared by both
@@ -1573,7 +1590,14 @@ class WeftCore:
         generation bump (new admission / session reset/end) invalidates the
         in-flight result: it is discarded, never cached."""
         try:
-            built = self._run_recall_build(query, skip_tail_dedup=True)
+            # FIX-2: a queued speculative build may start AFTER the ingest of
+            # the current turn (executor delay) -- read the pinned id at build
+            # start so its gather excludes the current message. A build that
+            # starts after the outcome (id consumed/cleared) produces a result
+            # that is never published (the outcome already took the job path;
+            # a stale ordinal cache is discarded at the next outcome).
+            built = self._run_recall_build(query, skip_tail_dedup=True,
+                                           anchor_current_event_id=self._trusted_turn_anchor_event_id)
         except Exception as e:
             logger.warning(f"weftctx: speculative prepare retrieval failed: {e}")
             return
@@ -1588,7 +1612,8 @@ class WeftCore:
             tc.admission_ordinal, query or "", generation, pool, scope)
 
     def _run_prepare_job(self, gate, tc: prepare_attach.TurnContext, query: str,
-                          generation: int) -> None:
+                          generation: int,
+                          anchor_current_event_id: Optional[str] = None) -> None:
         """C10 background prepare-job: ONE job per committed user-turn, off the
         request path (driven from on_turn_complete after the durable COMMITTED
         outcome -- never from on_session_end). The events come from REAL
@@ -1616,7 +1641,8 @@ class WeftCore:
             return                              # already prepared for this head (durable once)
         self._prepare_job_ordinal = tc.admission_ordinal
         try:
-            built = self._run_recall_build(query, skip_tail_dedup=False)
+            built = self._run_recall_build(query, skip_tail_dedup=False,
+                                           anchor_current_event_id=anchor_current_event_id)
         except Exception as e:
             logger.warning(f"weftctx: prepare-job retrieval failed: {e}")
             return
@@ -1643,6 +1669,11 @@ class WeftCore:
             return
         tc, query = self._trusted_turn
         self._trusted_turn = None
+        # FIX-2: the pinned id of the current turn's user event is consumed
+        # HERE (on_turn_complete already cleared the active-turn tracking) and
+        # carried by value into the post-commit prepare-job.
+        anchor_current_event_id = self._trusted_turn_anchor_event_id
+        self._trusted_turn_anchor_event_id = None
         # The turn is resolved: the context must not survive into the next turn
         # (no global cross-turn flag; REQ-05-50).
         self._trusted_turn_context = None
@@ -1681,7 +1712,8 @@ class WeftCore:
                         and cached.generation == self._prepare_generation):
                     self._submit_cache_publish(gate, tc, cached)
                 else:
-                    self._submit_prepare_job(gate, tc, query)
+                    self._submit_prepare_job(gate, tc, query,
+                                             anchor_current_event_id=anchor_current_event_id)
             else:
                 # WEFTCTX-07 REQ-07-02.4: a non-committed turn DISCARDS the
                 # speculative result -- no publish, ever.
@@ -1689,24 +1721,31 @@ class WeftCore:
         except Exception as e:
             logger.warning(f"weftctx: turn outcome recording failed: {e}")
 
-    def _submit_prepare_job(self, gate, tc: prepare_attach.TurnContext, query: str) -> None:
+    def _submit_prepare_job(self, gate, tc: prepare_attach.TurnContext, query: str,
+                            anchor_current_event_id: Optional[str] = None) -> None:
         """Minimal scheme (owner decision 2026-12-26): the prepare-job runs OFF
         the request path -- submitted to the dedicated background executor so
         `on_turn_complete` does not hold `_lifecycle_lock` during retrieval and
         the next `select_context` never queues behind the job (WeftCtx must not
         delay the core/LLM). The generation is captured at submit time: a new
         admission (or a session reset/end) before the publish discards the
-        result. The durable once-per-committed-head claim still decides."""
+        result. The durable once-per-committed-head claim still decides.
+        FIX-2: `anchor_current_event_id` (immutable, pinned at ingest) rides
+        with the job so its gather excludes the current message from the
+        anchor snapshot even though the active-turn tracking is already
+        cleared."""
         generation = self._prepare_generation
         try:
             self._prepare_future = self._prepare_executor.submit(
-                self._run_prepare_job, gate, tc, query, generation)
+                self._run_prepare_job, gate, tc, query, generation,
+                anchor_current_event_id)
         except Exception as e:
             # Executor unavailable (teardown) -- fall back to inline so the
             # trigger window is not silently dropped (same semantics as the
             # enrichment executor fallback).
             logger.warning(f"weftctx: prepare-job submit failed, running inline: {e}")
-            self._run_prepare_job(gate, tc, query, generation)
+            self._run_prepare_job(gate, tc, query, generation,
+                                  anchor_current_event_id)
 
     def _submit_cache_publish(self, gate, tc: prepare_attach.TurnContext,
                               cached: "_SpeculativeBuild") -> None:
@@ -2334,6 +2373,13 @@ class WeftCore:
                             if (self._active_turn_start_index is not None and
                                     msg_idx >= self._active_turn_start_index):
                                 self._active_turn_event_ids.add(existing_id)
+                                # FIX-2: pin the CURRENT turn's user-message id
+                                # (post-ingest identity for the anchor snapshot;
+                                # last user event at/after the active turn's
+                                # position -- never a text match, never another
+                                # turn's event).
+                                if ev.get("role") == "user" and self._trusted_turn is not None:
+                                    self._trusted_turn_anchor_event_id = existing_id
                             if (ev["type"] == "tool_call" and ev.get("tool_call_id")
                                     and existing_id in self._legacy_tool_calls):
                                 # Restore an unfinished legacy call's provider
@@ -2353,6 +2399,9 @@ class WeftCore:
                         if (self._active_turn_start_index is not None and
                                 msg_idx >= self._active_turn_start_index):
                             self._active_turn_event_ids.add(event_id)
+                            # FIX-2: see the existing_id branch above.
+                            if ev.get("role") == "user" and self._trusted_turn is not None:
+                                self._trusted_turn_anchor_event_id = event_id
                         if not inserted:
                             continue
 
@@ -2739,7 +2788,8 @@ class WeftCore:
 
     def _gather_retrieval(self, current_user_message: str, *,
                           skip_tail_dedup: bool = False,
-                          fresh_ledger_ids: Optional[set] = None):
+                          fresh_ledger_ids: Optional[set] = None,
+                          anchor_current_event_id: Optional[str] = None):
         """Retrieval stage shared by legacy assembly and sawtooth rebuilds: bootstrap
         cross-session probe, router, dedup against the recent tail, fallbacks.
 
@@ -2819,7 +2869,11 @@ class WeftCore:
                              or bool(self.config.get("fallback_clean_query_enabled"))):
             anchor_events = self._anchor_user_snapshot(anchor_n)
             if anchor_events:
-                current_id = self._anchor_current_event_id()
+                # FIX-2: the producer's pinned id (post-commit prepare-job)
+                # wins; the live active-turn tracking covers the in-request
+                # gathers; unknown identity -> no exclusion (never a text
+                # match, never another turn's newest event).
+                current_id = anchor_current_event_id or self._anchor_current_event_id()
                 if current_id:
                     anchor_events = [ev for ev in anchor_events
                                      if ev.get("id") != current_id]

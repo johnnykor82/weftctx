@@ -1324,7 +1324,8 @@ class SawtoothAssembler:
         sid = self.engine.session_id
         return frozenset({sid}) if sid else None
 
-    def _recall_candidate_pool(self, query: str, *, skip_tail_dedup: bool = False):
+    def _recall_candidate_pool(self, query: str, *, skip_tail_dedup: bool = False,
+                               anchor_current_event_id: Optional[str] = None):
         """BUGFIX prefetch-recall-visibility-prefilter (fix3): the heavy half of
         the background prefetch build -- retrieval + ranking ONLY, no
         prompt-dependent filter and NO budget fill at capture. The WHOLE
@@ -1339,7 +1340,12 @@ class SawtoothAssembler:
         Returns ``(pool, scope)`` -- the metadata and the authorized read scope
         captured WITH it (FIX-1 blocker 3): the publish lazy-reads are
         authorized only for rows of the capturing session(s); a None scope
-        means the authority is unknown (fail-closed publish)."""
+        means the authority is unknown (fail-closed publish).
+
+        FIX-2: `anchor_current_event_id` (immutable, pinned at ingest) is
+        carried into the gather so the anchor snapshot excludes the current
+        message by identity even after the active-turn tracking was cleared
+        (post-commit prepare-job)."""
         scope = self._recall_read_scope()
         if not query:
             return (), scope
@@ -1360,10 +1366,12 @@ class SawtoothAssembler:
             if skip_tail_dedup:
                 candidates = self._with_tail_dropped(
                     *engine._gather_retrieval(query, skip_tail_dedup=True,
-                                              fresh_ledger_ids=fresh_ledger_ids))
+                                              fresh_ledger_ids=fresh_ledger_ids,
+                                              anchor_current_event_id=anchor_current_event_id))
             else:
                 candidates = self._with_tail_dropped(
-                    *engine._gather_retrieval(query, fresh_ledger_ids=fresh_ledger_ids))
+                    *engine._gather_retrieval(query, fresh_ledger_ids=fresh_ledger_ids,
+                                              anchor_current_event_id=anchor_current_event_id))
         finally:
             engine.context_router.reference_time = None
         ranked = sorted(candidates, key=lambda c: (-c.score, c.event_id))
