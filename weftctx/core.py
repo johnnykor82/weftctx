@@ -104,6 +104,16 @@ _C10_HOST_SCOPE = "native"
 _C10_TURN_STATUSES = frozenset({"completed", "failed", "interrupted", "cancelled"})
 
 
+class _PublishStateError(Exception):
+    """FIX-1 blocker 1: tagged failure of the short-lock publish-state capture
+    (`_capture_publish_state`) -- `reason` separates the DB64 fail-closed read
+    error from a snapshot error instead of one merged label."""
+    def __init__(self, reason: str, cause: BaseException):
+        super().__init__(str(cause))
+        self.reason = reason
+        self.cause = cause
+
+
 class _SpeculativeBuild(NamedTuple):
     """WEFTCTX-07: ONE in-memory speculative build slot (built at admission,
     published post-COMMITTED). WEFTCTX-08 + BUGFIX fix2/fix3: the build is the
@@ -116,11 +126,15 @@ class _SpeculativeBuild(NamedTuple):
     the publish -- the metadata never reaches the packet nor the N+1 render.
     `generation` is the admission generation the build was launched under -- a
     bump (new admission, session reset/end) invalidates the result and it is
-    never published."""
+    never published. `scope` (FIX-1 blocker 3) is the authorized read scope
+    captured WITH the retrieval (the capturing session): the publish lazy-reads
+    are authorized only for rows of that scope; None = unknown authority (the
+    publish fails closed)."""
     ordinal: int
     query: str
     generation: int
     pool: Tuple[Any, ...] = ()
+    scope: Optional[frozenset] = None
 
 # One LIMITED-mode warning per process: a host creates several cores (plugin,
 # worker, one per MCP server) and the message is about the installation, not
@@ -1369,20 +1383,50 @@ class WeftCore:
         committed-tail exclusion, the ledger, same-text and `id=`-marker
         filters + ONE stateful budget fill over small ranked-order store reads.
 
-        Returns the ranked candidate metadata (retained until publish,
-        in-memory only) or None when the sawtooth watermarks are invalid (the
-        sawtooth is disabled for the session; a packet could never be
-        claimed). No durable write; the callers own the generation re-check and
-        the error handling."""
+        Returns `(pool, scope)` -- the ranked candidate metadata (retained
+        until publish, in-memory only) and the authorized read scope captured
+        with it (FIX-1 blocker 3) -- or None when the sawtooth watermarks are
+        invalid (the sawtooth is disabled for the session; a packet could
+        never be claimed). No durable write; the callers own the generation
+        re-check and the error handling."""
         saw = self.sawtooth
         if saw.watermarks() is None:
             return None
         return saw._recall_candidate_pool(query or "", skip_tail_dedup=skip_tail_dedup)
 
+    def _capture_publish_state(self, scope) -> Tuple[Dict[str, Any], set]:
+        """FIX-1 blocker 1: the SHORT-lock publish-state capture shared by both
+        producer paths -- the immutable snapshot (frozen visibility view,
+        marks/budget, pinned selector inputs, captured read scope) plus the
+        DB64 committed-tail `recent_ids` (WEFTCTX-07: the speculative gather
+        ran at admission with a stale tail window, so the exclusion happens
+        HERE -- exactly the window the post-commit job would have deduped
+        against; for the post-commit job the gather already deduped: a no-op).
+        BUGFIX fix3 FAIL-CLOSED (PLAN-FIX3-r3 §5): a failed `get_recent_events`
+        read is NOT an empty exclusion set -- the error is tagged and the
+        caller fails the publish (no mark_prepared/CAS, tail-only)."""
+        try:
+            with self._lifecycle_lock:
+                snapshot = self.sawtooth._publish_snapshot(scope=scope)
+        except Exception as e:
+            raise _PublishStateError("snapshot_error", e) from e
+        try:
+            recent_ids = {ev.get("id") for ev in
+                          (self.store.get_recent_events(
+                              self.session_id,
+                              limit=self.config.get("protected_tail_turns")) or [])
+                          if ev.get("id")}
+        except Exception as e:
+            raise _PublishStateError("db64_read_error", e) from e
+        return snapshot, recent_ids
+
     def _publish_prepared(self, gate, tc: prepare_attach.TurnContext, query_text: str,
-                          pool: Tuple[Any, ...], generation: int) -> bool:
-        """WEFTCTX-07 (07-1.1б): claim + publish -- the durable half shared by
-        the post-commit job and the publish-from-speculative-cache path.
+                          pool: Tuple[Any, ...], generation: int,
+                          scope=sawtooth._SCOPE_UNSET) -> bool:
+        """WEFTCTX-07 (07-1.1б): claim + publish -- the durable half of the
+        post-commit prepare-job (which already runs OFF the request path on
+        the prepare executor; the speculative-cache path submits its own
+        worker via `_submit_cache_publish` -- FIX-1 blocker 1).
 
         The source snapshot must reflect the committed turn's authority AT PREPARE
         time (after its assembly advanced the sawtooth cycle and the admission
@@ -1396,46 +1440,42 @@ class WeftCore:
         packet. True when the packet is published.
 
         BUGFIX prefetch-recall-visibility-prefilter (fix2/fix3): the ONE final
-        selection happens HERE -- after COMMITTED turn N, BEFORE
-        prepare/CAS. `pool` is the ranked candidate METADATA from the capture
-        (`(event_id, score, type, size)`, no content): under the SHORT
-        `_lifecycle_lock` an immutable snapshot is taken (frozen visibility
-        view, marks/budget, ledger state, generation) together with the DB64
-        committed-tail `recent_ids`; the heavy half (store content reads in
-        small ranked-order batches, filters, the ONE stateful fill -- sawtooth
-        `_recall_finalize`/`_select_fill_stream`) runs OUTSIDE the lock on that
+        selection happens in `_finalize_and_publish` -- after COMMITTED turn N,
+        BEFORE prepare/CAS. `pool` is the ranked candidate METADATA from the
+        capture (`(event_id, score, type, size)`, no content); `scope` is the
+        authorized read scope captured with it (FIX-1 blocker 3; the default
+        derives it from the live engine state). The heavy half (store content
+        reads, filters, the ONE stateful fill) runs OUTSIDE the lock on the
         snapshot; generation/session/cycle are re-checked under the lock before
         `mark_prepared`. Only this final confirmed set enters the packet; the
         N+1 render adds nothing."""
-        # WEFTCTX-07: protected-tail exclusion against the COMMITTED-head
-        # window. The speculative gather ran at admission (stale tail window,
-        # dedup skipped there), so the exclusion happens HERE -- exactly the
-        # window the post-commit job would have deduped against. For the
-        # post-commit job the gather already deduped: a no-op. BUGFIX fix3:
-        # DB64 FAIL-CLOSED (PLAN-FIX3-r3 §5): a failed `get_recent_events`
-        # read is NOT an empty exclusion set -- warning + False, no
-        # mark_prepared/CAS, tail-only (the existing post-commit
-        # retry/fallback may still run; if it fails too, no packet).
         try:
-            with self._lifecycle_lock:
-                snapshot = self.sawtooth._publish_snapshot()
-                recent_ids = {ev.get("id") for ev in
-                              (self.store.get_recent_events(
-                                  self.session_id,
-                                  limit=self.config.get("protected_tail_turns")) or [])
-                              if ev.get("id")}
-        except Exception as e:
-            logger.warning(f"weftctx: publish-time tail dedup failed: {e}")
+            snapshot, recent_ids = self._capture_publish_state(scope)
+        except _PublishStateError as e:
+            logger.warning(f"weftctx: publish-time state capture failed "
+                           f"({e.reason}): {e}")
             self.sawtooth._trace_event("c6a_prefetch_publish",
                                        {"stop_reason": "failure",
-                                        "reason": "db64_read_error"})
+                                        "reason": e.reason})
             return False
-        # BUGFIX fix3: the ONE final selection at publish -- heavy store reads
-        # and the shared stateful fill OUTSIDE the lock on the snapshot. An
-        # I/O/fetch error is NOT an empty result: fail the publish (a
-        # typed fallback stays tail-only).
+        return self._finalize_and_publish(gate, tc, query_text, pool,
+                                          generation, snapshot, recent_ids)
+
+    def _finalize_and_publish(self, gate, tc: prepare_attach.TurnContext,
+                              query_text: str, pool: Tuple[Any, ...],
+                              generation: int, snapshot: Dict[str, Any],
+                              recent_ids: set) -> bool:
+        """FIX-1 blocker 1: the heavy half of the publish -- the ONE final
+        selection (store reads + the shared stateful fill, OUTSIDE any lock,
+        on the immutable snapshot) + the packet build + the durable claim under
+        the SHORT lock with the late generation/session/cycle guard. Shared by
+        the post-commit `_publish_prepared` and the cached speculative
+        `_run_cache_publish` worker."""
+        # BUGFIX fix3: an I/O/fetch error is NOT an empty result: fail the
+        # publish (a typed fallback stays tail-only). The unknown-scope guard
+        # (FIX-1 blocker 3) raises here too -- same fail-closed path.
         try:
-            lines, events = self.sawtooth._recall_finalize(
+            lines, events, stop_reason = self.sawtooth._recall_finalize(
                 pool, exclude_ids=recent_ids, snapshot=snapshot)
         except Exception as e:
             logger.warning(f"weftctx: publish-time recall finalize failed: {e}")
@@ -1495,12 +1535,12 @@ class WeftCore:
                 logger.warning(f"weftctx: prepare-job failed: {e}")
                 return False
             self._prepared_packet = packet
-        # BUGFIX fix3: the selection trace -- the stop reason of the ONE final
-        # selection (`budget_filled`/`source_exhausted` normally; the defensive
-        # `incomplete` and the failure paths are traced separately above and
-        # never as an exhaustion) + the proposed/selected counters.
+        # BUGFIX fix3: the selection trace -- the stop reason from THIS
+        # finalize result (`budget_filled`/`source_exhausted` normally; the
+        # defensive `incomplete` and the failure paths are traced separately
+        # above and never as an exhaustion) + proposed/selected counters.
         self.sawtooth._trace_event("c6a_prefetch_publish", {
-            "stop_reason": self.sawtooth._last_recall_stop_reason,
+            "stop_reason": stop_reason,
             "candidate_refs": len(pool), "selected_refs": len(lines)})
         logger.info(f"weftctx: prepare-job done for committed turn "
                     f"uid={tc.durable_uid} ordinal={tc.admission_ordinal} "
@@ -1533,18 +1573,19 @@ class WeftCore:
         generation bump (new admission / session reset/end) invalidates the
         in-flight result: it is discarded, never cached."""
         try:
-            pool = self._run_recall_build(query, skip_tail_dedup=True)
+            built = self._run_recall_build(query, skip_tail_dedup=True)
         except Exception as e:
             logger.warning(f"weftctx: speculative prepare retrieval failed: {e}")
             return
-        if pool is None or generation != self._prepare_generation:
-            if pool is not None:
+        if built is None or generation != self._prepare_generation:
+            if built is not None:
                 logger.info(f"weftctx: speculative prepare for ordinal "
                             f"{tc.admission_ordinal} superseded during retrieval -- "
                             f"result discarded")
             return
+        pool, scope = built
         self._speculative_build = _SpeculativeBuild(
-            tc.admission_ordinal, query or "", generation, pool)
+            tc.admission_ordinal, query or "", generation, pool, scope)
 
     def _run_prepare_job(self, gate, tc: prepare_attach.TurnContext, query: str,
                           generation: int) -> None:
@@ -1575,17 +1616,18 @@ class WeftCore:
             return                              # already prepared for this head (durable once)
         self._prepare_job_ordinal = tc.admission_ordinal
         try:
-            pool = self._run_recall_build(query, skip_tail_dedup=False)
+            built = self._run_recall_build(query, skip_tail_dedup=False)
         except Exception as e:
             logger.warning(f"weftctx: prepare-job retrieval failed: {e}")
             return
-        if pool is None:
+        if built is None:
             return                              # sawtooth disabled: no packet to publish
+        pool, scope = built
         if generation != self._prepare_generation:
             logger.info(f"weftctx: prepare-job for ordinal {tc.admission_ordinal} "
                         f"superseded during retrieval -- result discarded")
             return
-        self._publish_prepared(gate, tc, query or "", pool, generation)
+        self._publish_prepared(gate, tc, query or "", pool, generation, scope=scope)
 
     def _record_turn_outcome(self, turn_status: Optional[str], turn_saved: bool) -> None:
         """C10 producer lifecycle (REQ-05-21/53): map the host's durable-success
@@ -1626,15 +1668,18 @@ class WeftCore:
                 # WEFTCTX-07: publish from the admission-time speculative cache
                 # when it is ready (no second retrieval); otherwise the legacy
                 # post-commit job path runs unchanged (restart / error /
-                # unfinished build -- REQ-07-02.3).
+                # unfinished build -- REQ-07-02.3). FIX-1 blocker 1: this runs
+                # under the caller's lifecycle lock (on_turn_complete is
+                # serialized) -- the ready-cache path submits its HEAVY
+                # finalize to the prepare executor instead of running it here;
+                # a submit/DB64 failure is tail-only (no synchronous heavy work
+                # in the request path, no second gather).
                 cached = self._speculative_build
                 self._speculative_build = None
                 if (cached is not None
                         and cached.ordinal == tc.admission_ordinal
-                        and cached.generation == self._prepare_generation
-                        and self._publish_prepared(gate, tc, cached.query,
-                                                   cached.pool, cached.generation)):
-                    pass
+                        and cached.generation == self._prepare_generation):
+                    self._submit_cache_publish(gate, tc, cached)
                 else:
                     self._submit_prepare_job(gate, tc, query)
             else:
@@ -1662,6 +1707,50 @@ class WeftCore:
             # enrichment executor fallback).
             logger.warning(f"weftctx: prepare-job submit failed, running inline: {e}")
             self._run_prepare_job(gate, tc, query, generation)
+
+    def _submit_cache_publish(self, gate, tc: prepare_attach.TurnContext,
+                              cached: "_SpeculativeBuild") -> None:
+        """FIX-1 blocker 1: the ready-speculative-cache publish path. The
+        caller (`_record_turn_outcome` inside `on_turn_complete`) HOLDS the
+        engine lifecycle lock -- so the heavy finalize must NOT run here: the
+        short-lock snapshot + DB64 window are captured now (fail-closed on a
+        read error), and the metadata pool goes to the SAME single-slot prepare
+        executor (no second gather/rerank) where `_run_cache_publish` runs the
+        heavy `_recall_finalize` off the lock and off the request path; the
+        final generation/session/cycle check + `mark_prepared`/publish happen
+        under the short lock on the worker. A DB64/submit failure is the
+        normal tail-only -- no synchronous heavy fallback in the request path
+        and no second retrieval. If the packet is not ready by N+1, the N+1
+        consult stays tail-only (never waits)."""
+        generation = self._prepare_generation
+        try:
+            snapshot, recent_ids = self._capture_publish_state(cached.scope)
+        except _PublishStateError as e:
+            logger.warning(f"weftctx: cached-publish state capture failed "
+                           f"({e.reason}): {e}")
+            self.sawtooth._trace_event("c6a_prefetch_publish",
+                                       {"stop_reason": "failure",
+                                        "reason": e.reason})
+            return
+        try:
+            self._prepare_future = self._prepare_executor.submit(
+                self._run_cache_publish, gate, tc, cached.query, cached.pool,
+                generation, snapshot, recent_ids)
+        except Exception as e:
+            # executor unavailable (teardown): tail-only -- the request path
+            # must not run the heavy finalize synchronously under the lock
+            logger.warning(f"weftctx: cache-publish submit failed: {e}")
+
+    def _run_cache_publish(self, gate, tc: prepare_attach.TurnContext,
+                           query_text: str, pool: Tuple[Any, ...],
+                           generation: int, snapshot: Dict[str, Any],
+                           recent_ids: set) -> None:
+        """FIX-1 blocker 1: the prepare-executor worker for a ready
+        speculative cache -- the heavy half (`_finalize_and_publish`) OUTSIDE
+        the lifecycle lock and outside the request path; the late generation
+        guard inside discards a superseded result (never published late)."""
+        self._finalize_and_publish(gate, tc, query_text, pool, generation,
+                                   snapshot, recent_ids)
 
     def wait_for_prepare_job(self, timeout: float = 10.0) -> bool:
         """Block until the background prepare-job slot is idle (test/ops

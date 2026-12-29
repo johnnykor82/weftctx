@@ -417,8 +417,11 @@ def test_chat_voice_mode_true_forces_speculative_despite_inline_text(cleanup, tm
     assert eng.wait_for_prepare_job(timeout=10)
     assert eng._speculative_build is not None
     assert eng._speculative_build.ordinal == 1
-    # the cvm turn publishes post-COMMITTED like any prefetch turn
+    # the cvm turn publishes post-COMMITTED like any prefetch turn (FIX-1
+    # blocker 1: the cached publish finalize runs on the prepare executor --
+    # wait for the job barrier)
     _complete(host, [u], status="completed", saved=True)
+    assert eng.wait_for_prepare_job(timeout=10)
     assert eng._prepared_packet is not None
     assert eng._prepared_packet.source.source_uid == "u1"
 

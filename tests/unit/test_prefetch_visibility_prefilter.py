@@ -577,7 +577,7 @@ def test_no_second_retrieval_after_capture(cleanup, tmp_path):
         return stubbed(msg, **kw)
 
     eng._gather_retrieval = spy
-    pool = eng._run_recall_build("q", skip_tail_dedup=True)
+    pool, _scope = eng._run_recall_build("q", skip_tail_dedup=True)
     assert len(calls) == 1                              # the capture gathered once
     packet = _publish(eng, pool)
     text = eng.sawtooth._render_attached_recall(
@@ -636,7 +636,7 @@ def test_rank201_candidate_reaches_recall_without_extra_gather(cleanup, tmp_path
         return stubbed(msg, **kw)
 
     eng._gather_retrieval = spy
-    pool = eng._run_recall_build("q", skip_tail_dedup=True)
+    pool, _scope = eng._run_recall_build("q", skip_tail_dedup=True)
     assert pool is not None
     assert len(calls) == 1                             # the capture gathered once
     top200 = {m[0] for m in sorted(pool, key=lambda m: (-m[1], m[0]))[:200]}
@@ -682,13 +682,14 @@ def _publish_traces(eng):
 
 def _fail_publish_db64(eng, monkeypatch):
     """Fail ONLY the publish-side `get_recent_events` read (the caller frame is
-    `_publish_prepared`); the retrieval path keeps working, so the fail-closed
-    assertion is about the publish, not about a broken gather."""
+    `_capture_publish_state` -- shared by both producer paths); the retrieval
+    path keeps working, so the fail-closed assertion is about the publish, not
+    about a broken gather."""
     import sys
     orig = eng.store.get_recent_events
 
     def flaky(*a, **k):
-        if sys._getframe(1).f_code.co_name == "_publish_prepared":
+        if sys._getframe(1).f_code.co_name == "_capture_publish_state":
             raise sqlite3.OperationalError("db64 read error")
         return orig(*a, **k)
 
@@ -771,30 +772,38 @@ def test_ratio_zero_background_does_not_gather(cleanup, tmp_path):
         return stubbed(msg, **kw)
 
     eng._gather_retrieval = spy
-    pool = eng._run_recall_build("q", skip_tail_dedup=True)
+    pool, _scope = eng._run_recall_build("q", skip_tail_dedup=True)
     assert pool == () and calls == []                  # no heavy gather
-    lines, events = _finalize(eng, pool)
+    lines, events, stop = eng.sawtooth._recall_finalize(pool)
     assert lines == () and events == []
-    assert eng.sawtooth._last_recall_stop_reason == "budget_disabled"
+    assert stop == "budget_disabled"
 
 
 def test_stop_reason_normal_paths(cleanup, tmp_path):
-    """Trace honesty (PLAN-FIX3-r3 §8): the normal-path stop reason is
-    `source_exhausted` (every candidate processed with budget room left) or
-    `budget_filled` (the budget constrained the walk); defensive/error stops
-    (`incomplete`/`failure`) are separate -- there is NO cache-cap reason."""
+    """Trace honesty (PLAN-FIX3-r3 §8 / FIX-1): the stop reason comes from
+    THIS finalize result (not a global field); `budget_filled` ONLY when the
+    walk actually stopped on the used-up budget with candidates left -- a
+    naturally finished list (even with room < min_partial) is
+    `source_exhausted`; defensive/error stops are separate."""
     eng = cleanup(_engine(tmp_path, name="stopreason.db"))
     _do_rebuild(eng, [{"role": "user", "content": "current question"}])
     cands = [_cand("user_message", f"ev{i}", f"C{i} small line",
                    score=1.0 - i * 0.01) for i in range(3)]
     pool = _build(eng, "q", cands)
-    _finalize(eng, pool)
-    assert eng.sawtooth._last_recall_stop_reason == "source_exhausted"
-    # a budget that cannot take the second line (11 tokens each): the walk is
-    # budget-constrained
+    _lines, _events, stop = eng.sawtooth._recall_finalize(pool)
+    assert stop == "source_exhausted"
+    # budget = exactly two 11-token lines, more candidates left beyond the
+    # batch: the walk stops on the used-up budget -> budget_filled
+    many = [_cand("user_message", f"ev{i}", f"C{i} small line",
+                  score=1.0 - i * 0.01) for i in range(12)]
+    pool_many = _build(eng, "q", many)
+    eng.sawtooth._turn_recall_budget = lambda marks: 22
+    _lines, _events, stop = eng.sawtooth._recall_finalize(pool_many)
+    assert stop == "budget_filled"
+    # a room below min_partial with the list finished is NOT budget_filled
     eng.sawtooth._turn_recall_budget = lambda marks: 15
-    _finalize(eng, pool)
-    assert eng.sawtooth._last_recall_stop_reason == "budget_filled"
+    _lines, _events, stop = eng.sawtooth._recall_finalize(pool)
+    assert stop == "source_exhausted"
 
 
 # --- store read outcomes at publish: skip vs fail (PLAN-FIX3-r3 §3.5) ----------------
@@ -875,3 +884,176 @@ def test_generation_mismatch_discards_stale_selection(cleanup, tmp_path):
                                pool, generation)
     assert ok is False
     assert eng._prepared_packet is None
+
+# --- FIX-1 blocker 1: the cached publish finalize runs OFF the lifecycle lock -----
+
+def test_cache_publish_finalize_runs_off_request_thread(tmp_path):
+    """FIX-1 blocker 1: `on_turn_complete` holds the engine lifecycle lock for
+    its whole body -- with a READY speculative cache the heavy finalize must
+    NOT run there: the metadata pool + the short-lock snapshot go to the
+    prepare executor; the worker runs `_recall_finalize` off the request
+    thread (and off the lock) and the packet lands after the job barrier --
+    with NO second gather/rerank."""
+    import threading
+    clock = Clock()
+    host = _host(tmp_path / "offlock.db", clock,
+                 assembly_retrieved_min_ratio=0, assembly_retrieved_max_ratio=0)
+    try:
+        eng = host.engine
+        _seed_indexed(eng, eng.session_id, "ev_marker",
+                      "MEMORY-MARKER-EV1 alpha content")
+        u1 = _user(0, words=800, uid="u1")
+        _select(host, [u1], u1, admission=_admission(turn_id="t1"))
+        assert eng.wait_for_prepare_job(timeout=10)    # speculative build cached
+        assert eng._speculative_build is not None
+        calls = []
+        gathers = []
+        orig_finalize = eng.sawtooth._recall_finalize
+        orig_gather = eng._gather_retrieval
+
+        def spy_finalize(*a, **k):
+            calls.append(threading.current_thread().name)
+            return orig_finalize(*a, **k)
+
+        def spy_gather(msg, **kw):
+            gathers.append(msg)
+            return orig_gather(msg, **kw)
+
+        eng.sawtooth._recall_finalize = spy_finalize
+        eng._gather_retrieval = spy_gather
+        _complete(host, [u1], status="completed", saved=True)
+        assert eng.wait_for_prepare_job(timeout=10)
+        assert calls, "the publish finalize must run"
+        # the finalize ran on the prepare-executor worker, NOT the request
+        # thread that holds the lifecycle lock
+        assert calls[0] != threading.main_thread().name
+        packet = eng._prepared_packet
+        assert packet is not None and packet.recall_lines
+        assert len(gathers) == 0                       # no second retrieval
+    finally:
+        _shutdown(host)
+
+
+def test_snapshot_pins_selector_inputs(cleanup, tmp_path):
+    """FIX-1 blocker 1: the snapshot pins every selector input (tool cap,
+    same-text, min_partial, cap M) for the whole background finalize -- a
+    config change AFTER the snapshot cannot alter the in-flight selection."""
+    eng = cleanup(_engine(tmp_path, name="pinned.db",
+                          context_tool_output_max_chars=500))
+    _do_rebuild(eng, [{"role": "user", "content": "current question"}])
+    cands = [_cand("tool_output", "ev_tool", "T" * 1200, score=1.0)]
+    pool = _build(eng, "q", cands)
+    snap = eng.sawtooth._publish_snapshot()
+    assert snap["tool_cap"] == 500
+    # the config changes while the finalize is in flight
+    eng.config._config["context_tool_output_max_chars"] = 0
+    lines, _events, _stop = eng.sawtooth._recall_finalize(pool, snapshot=snap)
+    by_id = dict(lines)
+    # the PINNED cap 500 applied, not the live 0
+    assert "ответ обрезан" in by_id["ev_tool"]
+    assert "T" * 501 not in by_id["ev_tool"]
+
+
+# --- FIX-1 blocker 2: the streaming fill state keeps no raw content ---------------
+
+def test_streaming_fill_state_holds_no_raw_content(cleanup, tmp_path):
+    """FIX-1 blocker 2: after a partial/head-slice selection the streaming
+    fill state keeps NO raw objects and NO full text of the selected
+    user/assistant event -- pairs are light `(event_id, score)` refs and the
+    batch rows are released; the result carries only the rendered (sliced)
+    line + compact events."""
+    eng = cleanup(_engine(tmp_path, name="noraw.db"))
+    _do_rebuild(eng, [{"role": "user", "content": "current question"}])
+    saw = eng.sawtooth
+    tok = eng.prompt_builder.tokenizer
+    huge = "U" * 200_000                     # user_message -- NOT tool-capped
+    full_line = _line("user_message", "ev_huge", huge)
+    # budget: a head-slice partial only (min_partial 200 default)
+    saw._turn_recall_budget = lambda marks: tok("[user_message id=ev_huge] ") + 250
+    cands = [_cand("user_message", "ev_huge", huge, score=1.0),
+             _cand("user_message", "ev_tail", "TAIL after the huge one",
+                   score=0.5)]
+    pool = _build(eng, "q", cands)
+    states = []
+    orig_fill_one = saw._fill_one
+
+    def spy_fill(st, cand):
+        states.append(st)
+        return orig_fill_one(st, cand)
+
+    saw._fill_one = spy_fill
+    try:
+        lines, events, _stop = saw._recall_finalize(pool)
+    finally:
+        saw._fill_one = orig_fill_one
+    assert lines and lines[0][0] == "ev_huge"
+    assert lines[0][1] != full_line          # head-slice only, not the whole text
+    st = states[-1]
+    assert st["light"] is True
+    for p in st["pairs"]:
+        # light refs only -- no raw candidate objects, no content attribute
+        assert isinstance(p, tuple) and len(p) == 2
+        assert not hasattr(p, "content")
+    assert "U" * 1000 not in repr(st["pairs"])
+    assert "U" * 1000 not in repr(st["lost"])
+    assert events[0] == {"event_id": "ev_huge", "score": 1.0}
+
+
+# --- FIX-1 blocker 3: lazy reads are authorized by the capture scope -------------
+
+def test_lazy_read_foreign_session_row_is_skipped(cleanup, tmp_path):
+    """FIX-1 blocker 3: a row that lives in ANOTHER session (misrouted/moved
+    id) is excluded at the lazy read and the walk continues with the
+    in-scope candidate."""
+    eng = cleanup(_engine(tmp_path, name="scope.db"))
+    _do_rebuild(eng, [{"role": "user", "content": "current question"}])
+    # ev_foreign exists ONLY under another session id (events.id is the PK:
+    # the _build seeding of the same id is INSERT OR IGNORE -- a no-op)
+    eng.store.add_event("sess_other", "seg_sess_other_1", "user_message",
+                        "user", "FOREIGN session row", event_id="ev_foreign")
+    cands = [_cand("user_message", "ev_foreign", "FOREIGN session row",
+                   score=1.0),
+             _cand("user_message", "ev_ok", "OK in-scope row", score=0.9)]
+    pool = _build(eng, "q", cands)
+    packet = _publish(eng, pool)
+    assert [r.event_id for r in packet.refs] == ["ev_ok"]
+
+
+def test_unknown_read_scope_fails_publish_closed(cleanup, tmp_path):
+    """FIX-1 blocker 3: an UNKNOWN authority (scope=None) is NOT an empty
+    result -- the publish fails closed: False, no packet, no mark_prepared/CAS,
+    traced `failure` (never as an exhaustion). An EMPTY pool needs no read and
+    stays the normal empty publish."""
+    from test_dedup_context_cycle import _Gate, _turn_context
+    eng = cleanup(_engine(tmp_path, name="noscope.db"))
+    _do_rebuild(eng, [{"role": "user", "content": "current question"}])
+    cands = [_cand("user_message", "ev1", "ALPHA one", score=1.0)]
+    pool = _build(eng, "q", cands)
+    ok = eng._publish_prepared(_Gate(), _turn_context(eng), "query", pool,
+                               eng._prepare_generation, scope=None)
+    assert ok is False
+    assert eng._prepared_packet is None
+    traces = _publish_traces(eng)
+    assert traces and all(t.get("stop_reason") == "failure" for t in traces)
+    # the empty pool: no read happens, the empty publish stays normal
+    ok2 = eng._publish_prepared(_Gate(), _turn_context(eng), "query", (),
+                                eng._prepare_generation, scope=None)
+    assert ok2 is True
+    assert eng._prepared_packet is not None and not eng._prepared_packet.refs
+
+
+def test_legit_rebind_row_stays_publishable(cleanup, tmp_path):
+    """FIX-1 blocker 3: the legitimate compression rebind is NOT broken --
+    after `reassign_session` the row lives under the new session; the resumed
+    engine (new session) captures and publishes it: the row's session matches
+    the capture scope."""
+    eng = cleanup(_engine(tmp_path, name="rebind.db"))
+    _do_rebuild(eng, [{"role": "user", "content": "current question"}])
+    _seed_event(eng, "user_message", "ev_r", "REBIND row content")
+    moved = eng.store.reassign_session("sess1", "sess2")
+    assert moved > 0
+    eng.session_id = "sess2"                 # the resumed engine: new session
+    cands = [_cand("user_message", "ev_r", "REBIND row content", score=1.0)]
+    pool = _build(eng, "q", cands)           # seeding: no-op, the row is sess2
+    packet = _publish(eng, pool)
+    assert [r.event_id for r in packet.refs] == ["ev_r"]

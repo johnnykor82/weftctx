@@ -85,9 +85,9 @@ def test_prefetch_build_equals_inline_turn_recall(cleanup, tmp_path):
     eng._embed_executor.submit(lambda: None).result(timeout=10)
     assert eng.wait_for_prepare_job(timeout=10)
     # SAME state, SAME message: the prefetch build path vs the inline site
-    pool = eng._run_recall_build(u1["content"], skip_tail_dedup=False)
+    pool, _scope = eng._run_recall_build(u1["content"], skip_tail_dedup=False)
     assert pool is not None
-    lines, _events = eng.sawtooth._recall_finalize(pool)
+    lines, _events, _stop = eng.sawtooth._recall_finalize(pool)
     prefetch_block = _block_from_lines(lines)
     marks = eng.sawtooth.watermarks()
     inline_block = eng.sawtooth._turn_recall([], u1["content"], marks, clock.t)

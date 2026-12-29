@@ -111,20 +111,28 @@ def _seed_candidates(eng, candidates):
 def _build(eng, query, candidates, skip_tail_dedup=False):
     """The capture half of the prefetch build (fix3): retrieval + ranking ONLY
     -- the retained ranked candidate METADATA `((event_id, score, type, size),
-    ...)`, NO content, no filtering and no budget fill at capture."""
+    ...)`, NO content, no filtering and no budget fill at capture. The
+    authorized read scope (FIX-1 blocker 3) is captured with it; the helpers
+    here drive the pool only (the publish path derives the scope from the
+    engine session, which the harness seeds match)."""
     _seed_candidates(eng, candidates)
     _stub_gather(eng, candidates)
     built = eng._run_recall_build(query, skip_tail_dedup)
     assert built is not None
-    return built
+    pool, _scope = built
+    assert _scope == frozenset({eng.session_id})
+    return pool
 
 
 def _finalize(eng, pool, exclude_ids=frozenset()):
     """The ONE publish-time selection (fix3): sawtooth `_recall_finalize` --
     the shared inline filter+fill semantics over the ranked candidate METADATA
     with small ranked-order store reads (the DB64 window is the caller's
-    `exclude_ids`)."""
-    return eng.sawtooth._recall_finalize(pool, exclude_ids=exclude_ids)
+    `exclude_ids`). Returns `(lines, events)`; the per-call stop_reason is
+    available from `_recall_finalize` directly."""
+    lines, events, _stop = eng.sawtooth._recall_finalize(pool,
+                                                         exclude_ids=exclude_ids)
+    return lines, events
 
 
 def _ledger(eng, cycle_id=None):

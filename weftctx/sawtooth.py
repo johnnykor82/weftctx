@@ -105,6 +105,11 @@ _CYCLE_LEDGER_HOST_SCOPE = "native"
 _TYPE_ROLES = {"user_message": "user", "assistant_message": "assistant",
                "tool_call": "assistant", "tool_output": "tool"}
 
+# FIX-1 blocker 3: sentinel for "derive the authorized read scope from the
+# live engine state" -- an EXPLICIT None means the authority is UNKNOWN (the
+# publish must fail closed, never read).
+_SCOPE_UNSET = object()
+
 
 def _prefix_key_hash(role: Any, content: Any) -> Optional[str]:
     """SHA-256 of the prefix-key (role + first 500 chars); None when unusable."""
@@ -505,13 +510,13 @@ class SawtoothAssembler:
         # attached render (`_render_attached_recall`) -- the trace reports the
         # factual display next to the confirmed `candidate_refs`.
         self._last_attached_displayed: List[str] = []
-        # BUGFIX fix3: the stop reason of the last publish-time selection
-        # (`budget_filled`/`source_exhausted` on the normal path;
-        # `incomplete` for the defensive M-guard; `budget_disabled` /
-        # `sawtooth_disabled` for the empty cases). Fetch/IO failures abort
-        # the publish in core and are traced separately as `failure` -- never
-        # as an exhaustion. There is NO cache: no cache-cap stop reason.
-        self._last_recall_stop_reason: str = ""
+        # BUGFIX fix3/FIX-1: the publish-time selection stop reason is returned
+        # by `_recall_finalize` (per-call result, NOT a global field):
+        # `budget_filled`/`source_exhausted` on the normal path; `incomplete`
+        # for the defensive M-guard; `budget_disabled`/`sawtooth_disabled` for
+        # the empty cases. Fetch/IO failures abort the publish in core and are
+        # traced separately as `failure` -- never as an exhaustion. There is NO
+        # cache: no cache-cap stop reason.
 
     # --- config & budget ----------------------------------------------------
 
@@ -1252,6 +1257,18 @@ class SawtoothAssembler:
             return "", (), []
         return RECALL_HEADER + "\n" + "\n".join(line for _, line in lines), lines, events
 
+    def _recall_read_scope(self) -> Optional[frozenset]:
+        """FIX-1 blocker 3: the authorized SEARCH scope of the recall retrieval.
+        The router runs session-scoped (`indexer.search(query, session_id, ...)`,
+        the wide fallback stays inside the same session); the bootstrap
+        cross-session probe results are rendered once as
+        `[CROSS-SESSION CANDIDATES]` pointers and are NEVER merged into the
+        recall candidates. So the authorized read scope of the lazy publish
+        reads is exactly the capturing engine session; None = the session /
+        authority is UNKNOWN (the publish must fail closed, not read)."""
+        sid = self.engine.session_id
+        return frozenset({sid}) if sid else None
+
     def _recall_candidate_pool(self, query: str, *, skip_tail_dedup: bool = False):
         """BUGFIX prefetch-recall-visibility-prefilter (fix3): the heavy half of
         the background prefetch build -- retrieval + ranking ONLY, no
@@ -1262,15 +1279,21 @@ class SawtoothAssembler:
         raw `RetrievalCandidate` survive the capture (owner decision
         2026-12-29), and NO prefix cut -- the 201st candidate and beyond stay
         selectable. Cheap guard first (PLAN-FIX3-r3 §4): ratio=0 / budget<=0
-        -> the background never runs the heavy gather."""
+        -> the background never runs the heavy gather.
+
+        Returns ``(pool, scope)`` -- the metadata and the authorized read scope
+        captured WITH it (FIX-1 blocker 3): the publish lazy-reads are
+        authorized only for rows of the capturing session(s); a None scope
+        means the authority is unknown (fail-closed publish)."""
+        scope = self._recall_read_scope()
         if not query:
-            return ()
+            return (), scope
         marks = self.watermarks()
         if marks is None:
-            return ()
+            return (), scope
         budget, _line_overhead = self._recall_budget_reserve(marks)
         if budget <= 0:
-            return ()
+            return (), scope
         engine = self.engine
         engine.context_router.reference_time = _dt.datetime.fromtimestamp(self.clock(), _dt.timezone.utc)
         try:
@@ -1282,8 +1305,8 @@ class SawtoothAssembler:
         finally:
             engine.context_router.reference_time = None
         ranked = sorted(candidates, key=lambda c: (-c.score, c.event_id))
-        return tuple((c.event_id, c.score, c.type, len(c.content or ""))
-                     for c in ranked)
+        return (tuple((c.event_id, c.score, c.type, len(c.content or ""))
+                      for c in ranked), scope)
 
     def _publish_visibility_view(self) -> List[Dict[str, Any]]:
         """BUGFIX prefetch-recall-visibility-prefilter (fix2): the prompt
@@ -1308,16 +1331,22 @@ class SawtoothAssembler:
                 view.append(msg)
         return view
 
-    def _publish_snapshot(self) -> Dict[str, Any]:
+    def _publish_snapshot(self, scope=_SCOPE_UNSET) -> Dict[str, Any]:
         """BUGFIX prefetch-recall-visibility-prefilter (fix3): the immutable
         publish-time snapshot -- taken by core under the SHORT
         `_lifecycle_lock` right after COMMITTED turn N (PLAN-FIX3-r3 §3.1/§7):
         the frozen visibility view (cold-restore aware), the marks/budget
         (`_recall_budget_reserve`, framing included) and the cycle ledger
-        state. The heavy half (store content reads, full-text filters, fill)
-        runs OUTSIDE the lock on this snapshot; core re-checks
-        generation/session/cycle under the lock before mark_prepared. A failed
-        DB64 read is the CALLER's fail-closed responsibility (not taken here)."""
+        state. FIX-1 blocker 1: the snapshot ALSO pins every selector input
+        for the whole background finalize (same-text flag, tool-cap limit,
+        `retrieved_min_partial_tokens`, absolute cap M) -- a concurrent config
+        change cannot alter an in-flight selection. FIX-1 blocker 3: it carries
+        the authorized read `scope` captured with the retrieval (an explicit
+        None = unknown authority -> the selection fails closed). The heavy half
+        (store content reads, full-text filters, fill) runs OUTSIDE the lock on
+        this snapshot; core re-checks generation/session/cycle under the lock
+        before mark_prepared. A failed DB64 read is the CALLER's fail-closed
+        responsibility (not taken here)."""
         marks = self.watermarks()
         if marks is None:
             return {"ready": False}
@@ -1328,7 +1357,14 @@ class SawtoothAssembler:
         return {"ready": True, "budget": budget, "line_overhead": line_overhead,
                 "view": view, "ledger": ledger,
                 "cycle_id": int(cycle["cycle_id"]) if cycle else None,
-                "session_id": self._session()}
+                "session_id": self._session(),
+                "scope": (self._recall_read_scope() if scope is _SCOPE_UNSET
+                          else scope),
+                "same_text": bool(self._cfg("recall_dedup_same_text")),
+                "tool_cap": int(self._cfg("context_tool_output_max_chars") or 0),
+                "min_partial": int(self.engine.config.get(
+                    "retrieved_min_partial_tokens") or 0),
+                "cap": self._recall_max_tokens()}
 
     def _recall_finalize(self, pool, *, exclude_ids=frozenset(), snapshot=None):
         """BUGFIX prefetch-recall-visibility-prefilter (fix3): the ONE final
@@ -1336,23 +1372,23 @@ class SawtoothAssembler:
         `pool` is the ranked METADATA captured at admission --
         `((event_id, score, type, size), ...)`, NO content retained; the
         content of the candidates the selection actually reaches is read from
-        the store in small ranked-order batches (`_select_fill_stream`).
-        `exclude_ids` (DB64 window), the publish-time visibility view, the
-        ledger, same-text and `id=`-marker filters and ONE stateful budget
-        fill apply exactly as the inline path (M=20000 framing reserve, tool
-        cap, same-text 79/80 included). `snapshot`: the immutable snapshot
-        taken under the short lock by core (None -> taken here: standalone /
-        tests). Returns ``(lines, events)`` -- the FINAL confirmed set: only
-        it goes into the packet and the CAS; nothing is added after the commit
-        (the N+1 render only filters/trims these lines)."""
+        the store in small ranked-order batches (`_select_fill_stream`),
+        authorized by the snapshot's captured read `scope`. `exclude_ids`
+        (DB64 window), the publish-time visibility view, the ledger, same-text
+        and `id=`-marker filters and ONE stateful budget fill apply exactly as
+        the inline path (M=20000 framing reserve, tool cap, same-text 79/80
+        included). `snapshot`: the immutable snapshot taken under the short
+        lock by core (None -> taken here: standalone / tests). Returns
+        ``(lines, events, stop_reason)`` -- the FINAL confirmed set (only it
+        goes into the packet and the CAS; nothing is added after the commit)
+        plus the per-call stop reason (FIX-1: the trace reads it from THIS
+        result, not a global field)."""
         if snapshot is None:
             snapshot = self._publish_snapshot()
         if not snapshot.get("ready"):
-            self._last_recall_stop_reason = "sawtooth_disabled"
-            return (), []
+            return (), [], "sawtooth_disabled"
         if snapshot["budget"] <= 0:
-            self._last_recall_stop_reason = "budget_disabled"
-            return (), []
+            return (), [], "budget_disabled"
         return self._select_fill_stream(pool, snapshot, exclude_ids=exclude_ids)
 
     def _select_fill_stream(self, meta_refs, snapshot, *, exclude_ids=frozenset(),
@@ -1368,50 +1404,63 @@ class SawtoothAssembler:
         ledger prefix-key) and THEN the tool cap; feed the shared fill; a
         candidate that does not fit does NOT stop the walk (same as
         `_fill_chunks`: continue to the next); reading stops only when the
-        budget is filled or the source is exhausted. A missing/revoked row or
-        a `type`/`size` mismatch against the capture snapshot excludes the
-        candidate and continues; a fetch I/O error PROPAGATES (core fails the
-        publish -- it is never an empty result). Byte-for-byte identical to
-        the inline `_select_fill` on the same fixed input (PLAN-FIX3-r3 §3.3).
+        budget is filled (`used >= budget`, the exact `_fill_chunks`
+        predicate) or the source is exhausted. FIX-1 blocker 2: the fill state
+        keeps LIGHT refs only -- selected rows are recorded as
+        `(event_id, score)` tuples, never raw candidates/content, and each
+        processed batch's rows are released immediately. FIX-1 blocker 3: every
+        read row is checked against the snapshot's captured read `scope` (a
+        row of another session is excluded, the walk continues; an UNKNOWN
+        scope with candidates to read raises -- fail-closed publish, never an
+        empty result). A missing/revoked row or a `type`/`size` mismatch
+        against the capture snapshot excludes the candidate and continues; a
+        fetch I/O error PROPAGATES. Byte-for-byte identical to the inline
+        `_select_fill` on the same fixed input (PLAN-FIX3-r3 §3.3).
         """
         engine = self.engine
         view = snapshot["view"]
         budget = int(snapshot["budget"])
         line_overhead = int(snapshot["line_overhead"])
         ledger_active, ledger_ids, ledger_keys = snapshot["ledger"]
+        # FIX-1 blocker 1: every selector input comes from the immutable
+        # snapshot (pinned at capture) -- a concurrent config change cannot
+        # alter an in-flight selection.
+        scope = snapshot["scope"]
+        same_text = bool(snapshot["same_text"])
+        tool_cap = int(snapshot["tool_cap"])
+        cap = int(snapshot["cap"])
         # ONE normalization of the view/ledger/prompt state (the inline
         # `_select_fill` computes exactly the same context)
         present = engine._tail_event_keys(view)
         text_in_prompt = "".join(m["content"] for m in view
                                  if isinstance(m.get("content"), str))
-        same_text = bool(self._cfg("recall_dedup_same_text"))
         prompt_key = _router.text_key(text_in_prompt) if same_text else ""
         tok = engine.prompt_builder.tokenizer
-        st = self._fill_state(budget, line_overhead)
+        st = self._fill_state(budget, line_overhead,
+                              min_partial=int(snapshot["min_partial"]),
+                              light=True)
         ordered = sorted(meta_refs, key=lambda m: (-m[1], m[0]))
+        # FIX-1 blocker 3: unknown authority with candidates to read -> fail
+        # closed (an empty pool needs no read and stays a normal empty set)
+        if scope is None and ordered:
+            raise RuntimeError("recall publish read scope unknown -- refusing to read")
         store = engine.store
         i, n = 0, len(ordered)
+        filled = False
 
         def _id_excluded(eid_c, ctype_c):
             # cheap id-only filters BEFORE the store read
             return (eid_c in exclude_ids or f"id={eid_c}]" in text_in_prompt
                     or (ledger_active and eid_c in ledger_ids))
 
-        def _unfittable(eid_c, ctype_c):
-            # definitely-unfittable line: even the bare header cannot fit the
-            # remaining budget and the partial fill is off for it -> skip the
-            # read (the tok(header) lower bound of tok(header+content); output
-            # identical to feeding it to the fill and losing it there)
-            return (st["used"] + tok(f"[{ctype_c} id={eid_c}] ") + line_overhead > budget
-                    and budget - st["used"] - line_overhead < st["min_partial"])
-
         while i < n:
             # the exact `_fill_chunks` stop predicate: with the budget used up
             # no later line can fit (whole or partial) -- stop, read no more
             if st["used"] >= budget:
+                filled = True
                 break
             eid, score, ctype, size = ordered[i]
-            if _id_excluded(eid, ctype) or _unfittable(eid, ctype):
+            if _id_excluded(eid, ctype):
                 i += 1
                 continue
             batch = [ordered[i]]
@@ -1419,7 +1468,7 @@ class SawtoothAssembler:
             while i < n and len(batch) < read_batch:
                 nxt = ordered[i]
                 i += 1
-                if _id_excluded(nxt[0], nxt[2]) or _unfittable(nxt[0], nxt[2]):
+                if _id_excluded(nxt[0], nxt[2]):
                     continue
                 batch.append(nxt)
             # small ranked-order batch read; an I/O error propagates (fail
@@ -1428,9 +1477,13 @@ class SawtoothAssembler:
             for eid, score, ctype, size in batch:
                 row = rows.get(eid)
                 content = (row or {}).get("content") or ""
-                # existence/availability + the capture-snapshot type/size
-                # check + the visibility filter on the FULL original text
-                if (row is None or row.get("type") != ctype or len(content) != size
+                # FIX-1 blocker 3: the lazy read is authorized by the ORIGINAL
+                # capture scope -- a row that moved to another session
+                # (rebind/misrouted id) is excluded and the walk continues
+                # existence/availability + scope + the capture-snapshot
+                # type/size check + the visibility filter on the FULL text
+                if (row is None or row.get("session_id") not in scope
+                        or row.get("type") != ctype or len(content) != size
                         or (ctype, content) in present):
                     continue
                 if same_text:
@@ -1445,23 +1498,26 @@ class SawtoothAssembler:
                                                   content=content, type=ctype,
                                                   timestamp=row.get("timestamp") or "")
                 # tool cap AFTER the full-text filters, BEFORE the fill (the
-                # shared `_truncate_tool_content`; user/assistant untouched)
+                # shared `_truncate_tool_content` with the SNAPSHOT-pinned
+                # limit; user/assistant untouched)
                 cand = _dc_replace(cand, content=self._truncate_tool_content(
-                    ctype, content, eid))
+                    ctype, content, eid, limit=tool_cap))
                 self._fill_one(st, cand)
-        # trace honesty (PLAN-FIX3-r3 §8), judged on the FINAL fill state: the
-        # budget could not take another line (`budget_filled`) vs every
-        # candidate was processed with real room left (`source_exhausted`);
-        # defensive/error stops are separate (`incomplete` / core `failure`)
-        stop = ("budget_filled"
-                if st["used"] >= budget
-                or budget - st["used"] - line_overhead < st["min_partial"]
-                else "source_exhausted")
+            # FIX-1 blocker 2: release the processed batch rows (raw content of
+            # up to read_batch events) and the last candidate/content refs
+            # immediately -- nothing raw survives the batch
+            rows = None
+            content = None
+            cand = None
+        # trace honesty (PLAN-FIX3-r3 §8 / FIX-1): `budget_filled` ONLY when
+        # the walk actually stopped on the used-up budget with candidates left;
+        # a naturally finished list (even with room < min_partial) is
+        # `source_exhausted`; defensive/error stops are separate (`incomplete`
+        # below / core `failure`)
+        stop = "budget_filled" if filled else "source_exhausted"
         chunks, pairs = st["chunks"], st["pairs"]
         if not chunks:
-            self._last_recall_stop_reason = stop
-            return (), []
-        cap = self._recall_max_tokens()
+            return (), [], stop
         if cap > 0:
             # SPEC-WEFTCTX-10 REQ-10-05.6: defensive render guard -- the final
             # block never exceeds M by the plugin tokenizer. A guard pop is a
@@ -1473,14 +1529,14 @@ class SawtoothAssembler:
                 pairs.pop()
                 guarded = True
             if not chunks:
-                self._last_recall_stop_reason = "incomplete"
-                return (), []
+                return (), [], "incomplete"
             if guarded:
                 stop = "incomplete"
-        self._last_recall_stop_reason = stop
-        lines = tuple((c.event_id, text) for c, text in zip(pairs, chunks))
-        events = [{"event_id": c.event_id, "score": c.score} for c in pairs]
-        return lines, events
+        # FIX-1 blocker 2: pairs are LIGHT `(event_id, score)` refs -- the
+        # result carries only rendered lines and compact events
+        lines = tuple((eid, text) for (eid, _score), text in zip(pairs, chunks))
+        events = [{"event_id": eid, "score": score} for eid, score in pairs]
+        return lines, events, stop
 
     # --- C6a: shared prepare-policy routing (both optional-retrieval sites) --------------
 
@@ -1696,11 +1752,13 @@ class SawtoothAssembler:
                 return applied
             # not confirmed (no admission / frozen opportunity / stale generation /
             # revision change / conflict / unresolved refs): tail-only, the packet is
-            # NOT applied and NO canonical state changed (REQ-05-55a).
+            # NOT applied and NO canonical state changed (REQ-05-55a). FIX-1:
+            # `resolved_refs` here is NOT a confirmed count (nothing committed) --
+            # `resolved_confirmed_refs` stays exclusive to the confirmed trace.
             self._trace_event("c6a_prefetch_decision",
                               {**base, "status": result.status.value, "outcome": result.reason,
                                "candidate_refs": len(result.attached_refs),
-                               "resolved_confirmed_refs": resolved,
+                               "resolved_refs": resolved,
                                "commit": commit_reason})
             return None
         self._trace_event("c6a_prefetch_decision",
@@ -1839,29 +1897,42 @@ class SawtoothAssembler:
                                           content=row["content"] or "", type=row["type"],
                                           timestamp=row["timestamp"] or "")
 
-    def _fill_state(self, budget: int, line_overhead: int) -> Dict[str, Any]:
+    def _fill_state(self, budget: int, line_overhead: int, *,
+                    min_partial=None, light: bool = False) -> Dict[str, Any]:
         """BUGFIX fix3: the ONE stateful fill state (unified `used`/remaining
         and line overhead) shared by the inline `_fill_chunks` and the
-        publish-time `_select_fill_stream` -- a single fill algorithm."""
+        publish-time `_select_fill_stream` -- a single fill algorithm.
+        `min_partial`: the pinned `retrieved_min_partial_tokens` (None = read
+        the live config: the inline/P1 callers). FIX-1 blocker 2 (`light`):
+        selected rows are recorded as `(event_id, score)` tuples instead of the
+        raw candidate -- the streaming state never retains full content of a
+        selected (possibly head-sliced) event."""
         return {"chunks": [], "used": 0, "lost": [], "pairs": [],
                 "budget": budget, "line_overhead": line_overhead,
-                "min_partial": int(self.engine.config.get("retrieved_min_partial_tokens") or 0)}
+                "min_partial": (int(self.engine.config.get(
+                    "retrieved_min_partial_tokens") or 0) if min_partial is None
+                    else int(min_partial)),
+                "light": light}
 
     def _fill_one(self, st: Dict[str, Any], cand) -> bool:
         """The per-candidate step of the shared fill (the exact former
         `_fill_chunks` body, byte-identical): whole chunk, then one head slice
         (partial); a candidate that does not fit is recorded lost and the
-        caller CONTINUES with the next one. Returns True when added."""
+        caller CONTINUES with the next one. Returns True when added. The pair
+        record follows the state mode: the raw candidate (legacy
+        `_fill_chunks` callers -- P1/rebuild `[RETRIEVED CONTEXT]` need the
+        objects) or the light `(event_id, score)` ref (streaming)."""
         engine = self.engine
         tok = engine.prompt_builder.tokenizer
         header = f"[{cand.type} id={cand.event_id}] "
         text = header + (cand.content or "")
         budget, line_overhead = st["budget"], st["line_overhead"]
+        ref = (cand.event_id, cand.score) if st["light"] else cand
         cost = tok(text) + line_overhead
         if st["used"] + cost <= budget:
             st["chunks"].append(text)
             st["used"] += cost
-            st["pairs"].append(cand)
+            st["pairs"].append(ref)
             return True
         room = budget - st["used"]
         if room - line_overhead >= st["min_partial"]:
@@ -1871,7 +1942,7 @@ class SawtoothAssembler:
             if sliced:
                 st["chunks"].append(header + sliced)
                 st["used"] += tok(header + sliced) + line_overhead
-                st["pairs"].append(cand)
+                st["pairs"].append(ref)
                 return True
         st["lost"].append({"event_id": cand.event_id, "reason": "retrieved_budget"})
         return False
@@ -1893,7 +1964,8 @@ class SawtoothAssembler:
             return st["chunks"], st["lost"], st["pairs"]
         return st["chunks"], st["lost"]
 
-    def _truncate_tool_content(self, ctype: str, content: Optional[str], event_id: str) -> str:
+    def _truncate_tool_content(self, ctype: str, content: Optional[str], event_id: str,
+                               limit: Optional[int] = None) -> str:
         """WEFTCTX-06 REQ-06-03: the ONE tool-cap helper for the `[WEFTCTX RECALL]`
         pipeline (`_recall_operation` -- shared by the inline `_turn_recall` and the
         background prefetch build; WEFTCTX-08: the N+1 attached render uses the
@@ -1904,8 +1976,13 @@ class SawtoothAssembler:
         line carrying the candidate's event id (the same `events.id` that
         `fetch_event` resolves). Default 0 -- or a non-tool type -- returns the
         content unchanged (byte-identical output). user/assistant and everything
-        outside the RECALL block never reach this helper."""
-        limit = int(self._cfg("context_tool_output_max_chars") or 0)
+        outside the RECALL block never reach this helper. FIX-1 blocker 1:
+        `limit` overrides the config value -- the streaming selection passes
+        its snapshot-pinned `context_tool_output_max_chars`."""
+        if limit is None:
+            limit = int(self._cfg("context_tool_output_max_chars") or 0)
+        else:
+            limit = int(limit)
         content = content or ""
         if limit <= 0 or ctype not in ("tool_call", "tool_output") or len(content) <= limit:
             return content

@@ -108,7 +108,7 @@ def _inline(eng, query, candidates, prompt=(), marks=None):
 def _build(eng, query, candidates, skip_tail_dedup=False):
     """The capture half (fix3): the candidates exist as store events (the
     publish-time selection reads content by `event_id`); the retained pool is
-    the ranked candidate METADATA only."""
+    the ranked candidate METADATA only (the read scope is captured with it)."""
     sid = eng.session_id
     for c in candidates:
         eng.store.add_event(sid, f"seg_{sid}_1", c.type, "user",
@@ -116,13 +116,15 @@ def _build(eng, query, candidates, skip_tail_dedup=False):
     _stub_gather(eng, candidates)
     built = eng._run_recall_build(query, skip_tail_dedup)
     assert built is not None
-    return built
+    pool, _scope = built
+    return pool
 
 
 def _finalize(eng, pool):
     """The ONE publish-time selection (fix3): sawtooth `_recall_finalize`
     (streaming store reads over the ranked candidate metadata)."""
-    return eng.sawtooth._recall_finalize(pool)
+    lines, events, _stop = eng.sawtooth._recall_finalize(pool)
+    return lines, events
 
 
 def _packet(lines):
