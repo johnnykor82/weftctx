@@ -87,20 +87,24 @@ def _cand(eid, chars=16, score=0.9, etype="user_message", ts=OLD_TS):
                               type=etype, timestamp=ts)
 
 
-def _stub_router(eng, primary, wide=(), search_rows=()):
-    """Scripted router + clean-query search with call counters. The wide pass
-    is the SECOND router run (segment_id='all'); the clean-query fallback is
-    the direct indexer search."""
-    calls = {"router": 0, "search": 0, "segments": []}
+def _stub_router(eng, primary, wide=(), clean=()):
+    """Scripted router with call counters. The wide pass is the SECOND router
+    run (segment_id='all'); the clean-query fallback is a THIRD router run
+    with anchor_only=True (the normal pipeline, never a direct indexer
+    search -- the stubbed search counts any such call and must stay 0)."""
+    calls = {"router": 0, "search": 0, "clean": 0, "segments": []}
 
     def run(inp):
         calls["router"] += 1
         calls["segments"].append(inp.segment_id)
+        if getattr(inp, "anchor_only", False):
+            calls["clean"] += 1
+            return _RouterResult(clean)
         return _RouterResult(primary if calls["router"] == 1 else wide)
 
     def search(*_a, **_k):
         calls["search"] += 1
-        return [dict(r) for r in search_rows]
+        return []
 
     eng.context_router.run = run
     eng.context_router.indexer.search = search
@@ -140,10 +144,6 @@ def _set_ledger(eng, event_ids, cycle_id=CYCLE_ID):
         event_ids=event_ids, source="test")
 
 
-def _search_row(eid, chars=200):
-    return {"event_id": eid, "similarity": 0.7, "embedding_model_id": "",
-            "segment_id": "seg_sess1_1", "content": "x" * chars,
-            "type": "user_message", "timestamp": OLD_TS}
 
 
 def _spec_pool(eng, query="q", skip_tail_dedup=True):
@@ -222,7 +222,7 @@ def test_thick_fresh_zero_extra_calls(cleanup, tmp_path, skip_tail_dedup):
     _seed_filler_tail(eng)
     calls = _stub_router(eng, thick)
     _spec_pool(eng, skip_tail_dedup=skip_tail_dedup)
-    assert calls == {"router": 1, "search": 0, "segments": ["seg_unbound"]}
+    assert calls == {"router": 1, "clean": 0, "search": 0, "segments": ["seg_unbound"]}
 
 
 # --- threshold boundaries: fresh tokens -1 / == / +1 (strict <) -------------------
@@ -264,7 +264,7 @@ def test_wide_disabled_means_single_router_pass(cleanup, tmp_path):
     _seed_filler_tail(eng)
     calls = _stub_router(eng, [_cand("f1")])
     _spec_pool(eng)
-    assert calls == {"router": 1, "search": 0, "segments": ["seg_unbound"]}
+    assert calls == {"router": 1, "clean": 0, "search": 0, "segments": ["seg_unbound"]}
 
 
 def test_segment_all_skips_wide_pass(cleanup, tmp_path):
@@ -274,7 +274,7 @@ def test_segment_all_skips_wide_pass(cleanup, tmp_path):
     _seed_filler_tail(eng)
     calls = _stub_router(eng, [_cand("f1")])
     _spec_pool(eng)
-    assert calls == {"router": 1, "search": 0, "segments": ["all"]}
+    assert calls == {"router": 1, "clean": 0, "search": 0, "segments": ["all"]}
 
 
 # --- clean-query runs only while fresh is still thin ------------------------------
@@ -286,7 +286,7 @@ def test_clean_query_skipped_when_fresh_already_thick(cleanup, tmp_path):
     _seed_filler_tail(eng)
     calls = _stub_router(eng, primary)
     _spec_pool(eng)
-    assert calls["router"] == 1 and calls["search"] == 0
+    assert calls["router"] == 1 and calls["clean"] == 0 and calls["search"] == 0
 
 
 def test_clean_query_skipped_when_wide_makes_fresh_thick(cleanup, tmp_path):
@@ -297,7 +297,7 @@ def test_clean_query_skipped_when_wide_makes_fresh_thick(cleanup, tmp_path):
     _seed_filler_tail(eng)
     calls = _stub_router(eng, small, wide=lift)
     _spec_pool(eng)
-    assert calls["router"] == 2 and calls["search"] == 0
+    assert calls["router"] == 2 and calls["clean"] == 0 and calls["search"] == 0
 
 
 def test_clean_query_runs_when_fresh_still_thin_after_wide(cleanup, tmp_path):
@@ -306,9 +306,10 @@ def test_clean_query_runs_when_fresh_still_thin_after_wide(cleanup, tmp_path):
     _seed_events(eng, small + [_cand("c1", chars=200), _cand("c2", chars=200)])
     _seed_filler_tail(eng)
     calls = _stub_router(eng, small, wide=(),
-                          search_rows=[_search_row("c1"), _search_row("c2")])
+                          clean=[_cand("c1", chars=200), _cand("c2", chars=200)])
     pool = _spec_pool(eng)
-    assert calls["router"] == 2 and calls["search"] == 1
+    # primary + wide + one anchor_only clean pass; never a direct search
+    assert calls["router"] == 3 and calls["clean"] == 1 and calls["search"] == 0
     assert {"c1", "c2"} <= {eid for eid, _s, _t, _n in pool}
 
 
@@ -319,7 +320,7 @@ def test_clean_query_disabled(cleanup, tmp_path):
     _seed_filler_tail(eng)
     calls = _stub_router(eng, small)
     _spec_pool(eng)
-    assert calls["router"] == 2 and calls["search"] == 0
+    assert calls["router"] == 2 and calls["clean"] == 0 and calls["search"] == 0
 
 
 def test_clean_query_without_wide_when_wide_disabled(cleanup, tmp_path):
@@ -327,16 +328,16 @@ def test_clean_query_without_wide_when_wide_disabled(cleanup, tmp_path):
     small = [_cand("f1", chars=160)]             # 40 < STILL -> clean-query
     _seed_events(eng, small + [_cand("c1", chars=200)])
     _seed_filler_tail(eng)
-    calls = _stub_router(eng, small, search_rows=[_search_row("c1")])
+    calls = _stub_router(eng, small, clean=[_cand("c1", chars=200)])
     _spec_pool(eng)
-    assert calls["router"] == 1 and calls["search"] == 1
+    assert calls["router"] == 2 and calls["clean"] == 1 and calls["search"] == 0
 
 
 # --- threshold boundary: still_thin fresh tokens 149/150/151 AFTER the wide pass ---
 
-@pytest.mark.parametrize("wide_chars,search_called", [(436, True), (440, False), (444, False)])
+@pytest.mark.parametrize("wide_chars,clean_called", [(436, True), (440, False), (444, False)])
 def test_still_thin_threshold_after_wide_is_strict_less(cleanup, tmp_path,
-                                                        wide_chars, search_called):
+                                                        wide_chars, clean_called):
     eng = cleanup(_engine(tmp_path))
     small = [_cand("f1", chars=160)]             # 40 fresh tokens < THIN -> wide
     # the wide pass lifts fresh to 40 + wide_chars//4 = 149 / 150 / 151;
@@ -345,11 +346,12 @@ def test_still_thin_threshold_after_wide_is_strict_less(cleanup, tmp_path,
     lift = [_cand("w1", chars=wide_chars, score=0.8)]
     _seed_events(eng, small + lift)
     _seed_filler_tail(eng)
-    calls = _stub_router(eng, small, wide=lift,
-                          search_rows=[_search_row("c1")])
+    calls = _stub_router(eng, small, wide=lift, clean=[_cand("c1")])
     _spec_pool(eng)
-    assert calls["router"] == 2                   # primary + wide, never more
-    assert (calls["search"] == 1) is search_called
+    # primary + wide, plus the clean pass ONLY at 149 -- never more
+    assert calls["router"] == (3 if clean_called else 2)
+    assert (calls["clean"] == 1) is clean_called
+    assert calls["search"] == 0
 
 
 # --- call caps: at most one wide + one clean-query per gather ---------------------
@@ -360,10 +362,11 @@ def test_at_most_one_wide_and_one_clean_per_gather(cleanup, tmp_path):
     _seed_events(eng, small)
     _seed_filler_tail(eng)
     # the wide pass returns only protected-tail ids (already in seen_ids)
-    # -> no additions; the clean-query search returns nothing
+    # -> no additions; the clean pass returns nothing
     calls = _stub_router(eng, small, wide=[_cand("tail0", chars=400, score=0.99)])
     _spec_pool(eng)
-    assert calls["router"] == 2 and calls["search"] == 1   # never more
+    assert calls["router"] == 3 and calls["clean"] == 1   # never more
+    assert calls["search"] == 0
 
 
 # --- AC-2: inline vs prefetch make the SAME fallback decision ---------------------
@@ -382,7 +385,7 @@ def test_inline_prefetch_fallback_decision_symmetry(cleanup, tmp_path, mode):
     _set_ledger(eng, ledger_ids)
     calls = _stub_router(eng, primary,
                           wide=[_cand(f"w{i}", chars=160, score=0.8) for i in range(3)],
-                          search_rows=[_search_row("c1"), _search_row("c2")])
+                          clean=[_cand("c1", chars=200), _cand("c2", chars=200)])
     _seed_events(eng, [_cand(f"w{i}", chars=160, score=0.8) for i in range(3)]
                 + [_cand("c1", chars=200), _cand("c2", chars=200)])
 
@@ -391,7 +394,7 @@ def test_inline_prefetch_fallback_decision_symmetry(cleanup, tmp_path, mode):
     else:
         _spec_pool(eng)
     # fresh = 8 tokens -> wide; still < STILL after wide -> clean-query once
-    assert calls["router"] == 2 and calls["search"] == 1
+    assert calls["router"] == 3 and calls["clean"] == 1 and calls["search"] == 0
 
 
 def test_inline_and_publish_select_same_fresh_ids(cleanup, tmp_path):

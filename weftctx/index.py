@@ -293,8 +293,16 @@ class EmbeddingIndex:
                agents=None) -> List[Dict[str, Any]]:
         """Search for similar embeddings. Uses vec0 KNN if available, else Python cosine.
         top_k=None or 0 → unlimited (return everything semantically close)."""
-        query_emb = self.get_embedding(query_text)
-        if not query_emb:
+        return self.search_vector(self.get_embedding(query_text), session_id,
+                                  segment_id, top_k=top_k, agents=agents)
+
+    def search_vector(self, query_emb: Optional[List[float]], session_id: str,
+                      segment_id: str = None, top_k: Optional[int] = 20,
+                      agents=None) -> List[Dict[str, Any]]:
+        """KNN over a PRECOMPUTED query vector — same scope and KNN semantics
+        as `search`. Used by the weighted query anchor, which mixes two
+        embeddings and therefore has no single text to embed."""
+        if not self._valid_embedding(query_emb):
             return []
 
         if self._vec_available:

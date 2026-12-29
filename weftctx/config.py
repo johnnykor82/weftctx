@@ -146,6 +146,15 @@ DEFAULT_CONFIG = {
     "fallback_clean_query_enabled": True,
     "fallback_thin_pool_ratio": 0.2,
     "fallback_still_thin_ratio": 0.5,
+    # RU: Якорь запроса из последних сообщений пользователя. N — сколько
+    #   последних user-сообщений входит в запрос (текущее сообщение целиком,
+    #   предыдущие — обрезанные до 500 символов). 0 — прежнее поведение
+    #   (запрос только из состояния и текущего сообщения).
+    "query_anchor_user_messages": 0,
+    # RU: Вес пользовательского якоря во ВЗВЕШЕННЫХ ЭМБЕДДИНГАХ запроса:
+    #   v = w * unit(embed(якорь)) + (1 - w) * unit(embed(state)).
+    #   Диапазон 0..1; 0 — прежнее поведение (один эмбеддинг склеенной строки).
+    "query_user_weight": 0.0,
     # RU: Одноразовая проба прошлых сессий на старте новой сессии
     #   ([CROSS-SESSION CANDIDATES]); k — сколько сессий-кандидатов брать.
     "bootstrap_probe_enabled": True,
@@ -371,6 +380,8 @@ KEY_PATHS: Dict[str, str] = {
     "fallback_clean_query_enabled": "retrieval.enable_clean_query_fallback",
     "fallback_thin_pool_ratio": "retrieval.thin_pool_ratio",
     "fallback_still_thin_ratio": "retrieval.still_thin_ratio",
+    "query_anchor_user_messages": "retrieval.query_anchor_user_messages",
+    "query_user_weight": "retrieval.query_user_weight",
     "bootstrap_probe_enabled": "retrieval.cross_session_bootstrap.enabled",
     "bootstrap_probe_k": "retrieval.cross_session_bootstrap.k",
     "reranker_enabled": "retrieval.reranker.enabled",
@@ -603,9 +614,14 @@ class PluginConfig:
                     if value < 0 or key == "embedding_dim" and value == 0:
                         raise ValueError("out of bounds")
                 elif isinstance(default, float):
+                    if key == "query_user_weight" and isinstance(value, bool):
+                        raise ValueError("expected number")
                     value = float(value)
                     # score_recency_weight uses <0 as the documented "mode weight" sentinel.
                     if not math.isfinite(value) or (value < 0 and key != "score_recency_weight"):
+                        raise ValueError("out of bounds")
+                    # query_user_weight — доля пользовательского якоря: строго [0, 1].
+                    if key == "query_user_weight" and value > 1:
                         raise ValueError("out of bounds")
                     if key.endswith("ratio") or key in ("context_window_usage_percent", "dependency_decay"):
                         if value > 1:

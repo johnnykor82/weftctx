@@ -2859,12 +2859,13 @@ class WeftCore:
         # concatenates `goal + current_step + msg` and the search drifts
         # toward the stale goal — KNN returns the intersection of two
         # unrelated topics, which is small. If retrieved is still thin
-        # AFTER the wide-segment pass, run one more router-bypass search
-        # using ONLY the user's current message, segment='all'. This
-        # restores the "fresh question, fresh search" behaviour without
-        # touching query construction in the hot path. (fresh_token_estimate
-        # is already current here: the wide block's recount, or the initial --
-        # no third tokenization pass.)
+        # AFTER the wide-segment pass, run ONE more router pass with the
+        # anchor_only flag: the query is built from the user anchor only
+        # (last `query_anchor_user_messages` user messages, or the current
+        # message when N=0) and goes through the FULL pipeline — relevance
+        # gate, scoring, reranker, dedup. No direct indexer.search around
+        # the gate. (fresh_token_estimate is already current here: the wide
+        # block's recount, or the initial -- no third tokenization pass.)
         still_thin = (
             retrieved_budget_estimate > 0
             and fresh_token_estimate < int(
@@ -2877,40 +2878,24 @@ class WeftCore:
             logger.info(
                 f"Clean-query fallback: fresh pool still thin "
                 f"(fresh_tokens={fresh_token_estimate} / budget≈{retrieved_budget_estimate}) — "
-                f"retrying with raw user message only."
+                f"retrying through the normal pipeline with the user anchor only."
             )
             try:
-                top_k_cfg = int(self.config.get("router_top_k") or 0)
-                top_k_arg = top_k_cfg if top_k_cfg > 0 else None
-                raw = self.context_router.indexer.search(
-                    current_user_message, self.session_id, "all", top_k=top_k_arg
+                clean_input = router.RouterInput(
+                    message=current_user_message,
+                    execution_state=self._current_state,
+                    segment_id="all",
+                    recent_events=recent_events_db,
+                    token_budget=self._budget_tokens,
+                    session_id=self.session_id,
+                    anchor_only=True,
                 )
+                clean_result = self.context_router.run(clean_input)
                 seen_ids = {c.event_id for c in deduped_candidates} | protected_ids
-                added: List[router.RetrievalCandidate] = []
-                for r in raw:
-                    eid = r.get("event_id")
-                    if not eid or eid in seen_ids:
-                        continue
-                    seen_ids.add(eid)
-                    conn = self.store._get_connection()
-                    try:
-                        row = conn.execute(
-                            "SELECT content, type, timestamp FROM events WHERE id = ?",
-                            (eid,),
-                        ).fetchone()
-                    finally:
-                        conn.close()
-                    if not row:
-                        continue
-                    added.append(router.RetrievalCandidate(
-                        event_id=eid,
-                        score=float(r.get("similarity", 0.0)),
-                        content=row["content"] or "",
-                        type=row["type"],
-                        timestamp=row["timestamp"],
-                        embedding_model_id=r.get("embedding_model_id", ""),
-                        segment_id=r.get("segment_id", ""),
-                    ))
+                added: List[router.RetrievalCandidate] = [
+                    c for c in clean_result.candidates_selected
+                    if c.event_id not in seen_ids
+                ]
                 if added:
                     deduped_candidates = list(deduped_candidates) + added
                     deduped_candidates.sort(key=lambda x: (-x.score, x.event_id))

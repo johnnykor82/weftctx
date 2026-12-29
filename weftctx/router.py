@@ -61,6 +61,15 @@ class RouterInput:
     recent_events: List[Dict[str, Any]] # Raw events from DB
     token_budget: int
     session_id: str
+    # Clean-query fallback pass: build the query from the user anchor only
+    # (last `query_anchor_user_messages` user messages), without the
+    # goal/current_step/summary state glue.
+    anchor_only: bool = False
+
+# Previous anchor messages are truncated to this many characters so a long
+# old notification cannot drown the query vector; the current message is
+# always taken whole.
+ANCHOR_PREVIOUS_MESSAGE_MAX_CHARS = 500
 
 @dataclass
 class RetrievalCandidate:
@@ -601,7 +610,32 @@ class ContextRouter:
         logger.info(f"Intent classified: {intent}, mode={mode}")
 
         # 2. Build Query
-        query = self._build_query(router_input, intent)
+        # anchor_only (clean-query fallback): user anchor only, no state glue.
+        # Weighted mode (query_anchor_user_messages > 0 AND query_user_weight
+        # > 0): two normalized embeddings mixed by the weight, searched as one
+        # vector; the reranker text is the user anchor (state stays out of the
+        # final ranking). Otherwise: the historical combined-string query.
+        anchor_only = bool(getattr(router_input, "anchor_only", False))
+        anchor_n = self._anchor_user_messages()
+        user_weight = self._query_user_weight()
+        weighted_vector = None
+        if anchor_only:
+            query = self._build_user_anchor(router_input, anchor_n if anchor_n > 0 else 1)
+        elif anchor_n > 0 and user_weight > 0:
+            user_anchor = self._build_user_anchor(router_input, anchor_n)
+            state_text = self._build_state_text(router_input)
+            # Reranker text: the user anchor (without the old goal); state text
+            # only when there is no anchor at all.
+            query = user_anchor or state_text
+            if user_anchor or state_text:
+                weighted_vector = self._weighted_query_vector(
+                    user_anchor, state_text, user_weight)
+                if weighted_vector is None:
+                    # Embeddings unavailable or both components empty: nothing
+                    # to search by — retrieval is skipped, like an empty query.
+                    query = ""
+        else:
+            query = self._build_query(router_input, intent)
         if not query:
             logger.warning("Empty query, skipping retrieval.")
             return RouterResult(
@@ -617,9 +651,17 @@ class ContextRouter:
         except (TypeError, ValueError):
             top_k_int = 0
         top_k_arg = top_k_int if top_k_int > 0 else None
-        raw_candidates = self.indexer.search(
-            query, router_input.session_id, router_input.segment_id, top_k=top_k_arg
-        )
+        if weighted_vector is not None:
+            # One retrieval pass; two embeddings are batched inside
+            # _weighted_query_vector, not a second search.
+            raw_candidates = self.indexer.search_vector(
+                weighted_vector, router_input.session_id, router_input.segment_id,
+                top_k=top_k_arg
+            )
+        else:
+            raw_candidates = self.indexer.search(
+                query, router_input.session_id, router_input.segment_id, top_k=top_k_arg
+            )
 
         # Cross-segment fallback: when the current segment is too small (cold
         # start, RESUME-shred, drift-happy session) the per-segment KNN returns
@@ -627,9 +669,14 @@ class ContextRouter:
         # the whole session so retrieval can pull in older topics.
         min_candidates = int(self._cfg("router_min_candidates") or 0)
         if min_candidates > 0 and len(raw_candidates) < min_candidates:
-            raw_all = self.indexer.search(
-                query, router_input.session_id, "all", top_k=top_k_arg
-            )
+            if weighted_vector is not None:
+                raw_all = self.indexer.search_vector(
+                    weighted_vector, router_input.session_id, "all", top_k=top_k_arg
+                )
+            else:
+                raw_all = self.indexer.search(
+                    query, router_input.session_id, "all", top_k=top_k_arg
+                )
             if raw_all:
                 seen = {r.get("event_id") for r in raw_candidates}
                 added = [r for r in raw_all if r.get("event_id") not in seen]
@@ -655,7 +702,9 @@ class ContextRouter:
             raw_candidates, router_input, mode=mode, dep_bonuses=dep_bonuses
         )
 
-        # 5. Optional reranker (second-stage)
+        # 5. Optional reranker (second-stage). `query` is the reranker text:
+        # the combined string in legacy mode, the user anchor in weighted and
+        # anchor-only modes.
         if self._cfg("reranker_enabled") and scored:
             scored = self._rerank(query, scored)
 
@@ -762,6 +811,127 @@ class ContextRouter:
         if not query:
             logger.warning("Empty query built from state+message. Retrieval will be skipped.")
         return query
+
+    def _anchor_user_messages(self) -> int:
+        """`query_anchor_user_messages` as a non-negative int (0 / invalid → 0)."""
+        try:
+            value = self._cfg("query_anchor_user_messages")
+            n = int(value) if value is not None and not isinstance(value, bool) else 0
+        except (TypeError, ValueError):
+            return 0
+        return n if n > 0 else 0
+
+    def _query_user_weight(self) -> float:
+        """`query_user_weight` in (0, 1] or 0.0 (= legacy) for invalid values."""
+        try:
+            value = self._cfg("query_user_weight")
+            if value is None or isinstance(value, bool):
+                return 0.0
+            weight = float(value)
+        except (TypeError, ValueError):
+            return 0.0
+        if not math.isfinite(weight) or weight <= 0.0 or weight > 1.0:
+            return 0.0
+        return weight
+
+    def _build_user_anchor(self, inp: RouterInput, n: int) -> str:
+        """The last `n` user messages as one anchor text, chronological.
+
+        The current message enters whole (its [RETRIEVED CONTEXT] block
+        stripped); previous messages come from recent_events (role=user,
+        chronological in the store result) and are truncated to
+        ANCHOR_PREVIOUS_MESSAGE_MAX_CHARS so a long old notification cannot
+        drown the vector. An empty current message falls back to the most
+        recent user event. The current message is never duplicated when
+        recent_events already carries it (dedup by event id / normalized
+        text).
+        """
+        if n <= 0:
+            return ""
+        msg_clean = _RETRIEVED_PREFIX_RE.sub("", inp.message or "").strip()
+        if not msg_clean:
+            # Fallback: the most recent user event (recent_events is
+            # chronological; reversed() walks newest-first).
+            for ev in reversed(inp.recent_events or []):
+                if ev.get("role") != "user":
+                    continue
+                content = _RETRIEVED_PREFIX_RE.sub("", str(ev.get("content") or "")).strip()
+                if content:
+                    msg_clean = content
+                    break
+        current_key = text_key(msg_clean) if msg_clean else ""
+        seen_ids = set()
+        seen_texts = {current_key} if current_key else set()
+        previous: List[str] = []
+        take = (n - 1) if msg_clean else n
+        for ev in reversed(inp.recent_events or []):   # newest-first
+            if len(previous) >= take:
+                break
+            if ev.get("role") != "user":
+                continue
+            content = _RETRIEVED_PREFIX_RE.sub("", str(ev.get("content") or "")).strip()
+            if not content:
+                continue
+            eid = str(ev.get("id") or "")
+            key = text_key(content)
+            if (eid and eid in seen_ids) or (key and key in seen_texts):
+                continue
+            seen_ids.add(eid)
+            seen_texts.add(key)
+            previous.append(content[:ANCHOR_PREVIOUS_MESSAGE_MAX_CHARS])
+        previous.reverse()                        # chronological order
+        parts = previous + ([msg_clean] if msg_clean else [])
+        return "\n".join(parts)
+
+    def _build_state_text(self, inp: RouterInput) -> str:
+        """State part of the weighted query: goal + current_step +
+        last_tool_output_summary. CLARIFICATION entities stay out — in the
+        weighted mode the anchor is the user's own words."""
+        state = inp.execution_state or {}
+        parts = [
+            state.get("goal", ""),
+            state.get("current_step", ""),
+            state.get("last_tool_output_summary", ""),
+        ]
+        return " ".join(filter(None, (str(p).strip() for p in parts))).strip()
+
+    def _weighted_query_vector(self, user_text: str, state_text: str,
+                               weight: float) -> Optional[List[float]]:
+        """`weight * unit(embed(user)) + (1 - weight) * unit(embed(state))`,
+        one batched embedding call (the retrieval/rerank pass count does not
+        grow). A component that is missing or has zero norm counts as absent
+        (the other component's vector is used); both absent → None and
+        retrieval is skipped. The result is renormalized for consistency;
+        cosine KNN does not depend on the scale."""
+        try:
+            embs = self.indexer.get_embeddings_batch(
+                [user_text, state_text], read_timeout=index.QUERY_READ_TIMEOUT)
+        except Exception as e:
+            logger.warning(f"Weighted query embeddings failed: {e}")
+            return None
+
+        def unit(vec):
+            if not vec:
+                return None
+            norm = math.sqrt(sum(x * x for x in vec))
+            if norm <= 0:
+                return None
+            return [x / norm for x in vec]
+
+        user_emb = embs[0] if len(embs) > 0 else None
+        state_emb = embs[1] if len(embs) > 1 else None
+        u, s = unit(user_emb), unit(state_emb)
+        if u is None and s is None:
+            return None
+        if u is None:
+            return s
+        if s is None:
+            return u
+        vec = [weight * a + (1.0 - weight) * b for a, b in zip(u, s)]
+        norm = math.sqrt(sum(x * x for x in vec))
+        if norm <= 0:
+            return None
+        return [x / norm for x in vec]
 
     def _score_candidates(self, candidates: List[Dict], inp: RouterInput,
                           mode: str = "general",

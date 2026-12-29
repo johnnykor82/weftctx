@@ -68,12 +68,16 @@ def _build(builder, **kwargs):
 
 
 def _counting_engine(tmp_path, **overrides):
-    """Engine whose router and clean-query search report every call; the pool is always empty."""
+    """Engine whose router passes report every call; the pool is always empty.
+    The clean-query fallback is an anchor_only router pass, never a direct
+    indexer search -- the stubbed search counts any such call and stays 0."""
     eng = _engine(tmp_path, budget=3_000, **overrides)
-    calls = {"router": 0, "search": 0}
+    calls = {"router": 0, "clean": 0, "search": 0}
 
-    def run(_inp):
+    def run(inp):
         calls["router"] += 1
+        if getattr(inp, "anchor_only", False):
+            calls["clean"] += 1
         return R.RouterResult(intent="general", signals={}, query="q",
                               candidates_retrieved=0, candidates_selected=[])
 
@@ -130,8 +134,9 @@ def test_fallbacks_run_by_default(tmp_path):
     eng, calls = _counting_engine(tmp_path)
     try:
         _assemble(eng)
-        assert calls["router"] == 2, "primary pass + wide-segment fallback"
-        assert calls["search"] == 1, "clean-query fallback"
+        assert calls["router"] == 3, "primary pass + wide-segment + clean-query"
+        assert calls["clean"] == 1, "clean-query fallback (anchor_only pass)"
+        assert calls["search"] == 0, "no direct indexer.search around the gate"
     finally:
         _shutdown(eng)
 
@@ -140,8 +145,9 @@ def test_wide_fallback_toggle_removes_second_router_pass(tmp_path):
     eng, calls = _counting_engine(tmp_path, fallback_wide_segment_enabled=False)
     try:
         _assemble(eng)
-        assert calls["router"] == 1
-        assert calls["search"] == 1
+        assert calls["router"] == 2   # primary + clean-query
+        assert calls["clean"] == 1
+        assert calls["search"] == 0
     finally:
         _shutdown(eng)
 
@@ -150,7 +156,8 @@ def test_clean_query_toggle_removes_raw_search(tmp_path):
     eng, calls = _counting_engine(tmp_path, fallback_clean_query_enabled=False)
     try:
         _assemble(eng)
-        assert calls["router"] == 2
+        assert calls["router"] == 2   # primary + wide
+        assert calls["clean"] == 0
         assert calls["search"] == 0
     finally:
         _shutdown(eng)
@@ -161,7 +168,7 @@ def test_both_fallbacks_off_means_single_router_pass(tmp_path):
                                   fallback_clean_query_enabled=False)
     try:
         _assemble(eng)
-        assert calls == {"router": 1, "search": 0}
+        assert calls == {"router": 1, "clean": 0, "search": 0}
     finally:
         _shutdown(eng)
 
@@ -174,7 +181,7 @@ def test_fallback_ratios_are_configurable(tmp_path):
                                   fallback_still_thin_ratio=0.0)
     try:
         _assemble(eng)
-        assert calls == {"router": 1, "search": 0}
+        assert calls == {"router": 1, "clean": 0, "search": 0}
     finally:
         _shutdown(eng)
 
