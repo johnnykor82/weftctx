@@ -706,6 +706,25 @@ class SawtoothAssembler:
         if hashes:
             self._ledger_append(cycle_id, prefix_keys=hashes, source="context_message")
 
+    def _fresh_hint_event_ids(self) -> set:
+        """BUGFIX prefetch-thin-pool: the compact fresh-exclusion hint handed to
+        the shared retrieval (`_gather_retrieval(fresh_ledger_ids=...)`) -- the
+        EVENT IDs (never prefix hashes) of the ACTIVE cycle ledger of the
+        CURRENT session/cycle, read once via `_cycle_context_block` with an
+        empty prompt (no prompt scan, NO `_ensure_loaded`, no long lock). Cold
+        state, a session/cycle identity mismatch, an inactive ledger or a read
+        error -> empty set (hint absent: the gather falls back to
+        protected_ids only). The hint is a DECISION hint for the fallback
+        triggers -- it never filters the returned pool."""
+        sid = self._session()
+        cycle = self.cycle
+        if not sid or cycle is None or cycle.get("session_id") != sid:
+            return set()
+        # `_cycle_context_block` degrades to (False, set(), set()) on a read
+        # error -- the same conservative fallback.
+        active, event_ids, _keys = self._cycle_context_block(prompt_messages=())
+        return event_ids if active else set()
+
     def _cycle_filter_candidates(self, candidates, prompt_messages=()):
         """SPEC-WEFTCTX-10 REQ-10-02.2: drop fresh-recall candidates already in
         the current cycle context (ledger event_id, or an exact prefix-key match
@@ -1243,13 +1262,19 @@ class SawtoothAssembler:
         if budget <= 0 or not query:
             return "", (), []
         engine = self.engine
+        # BUGFIX prefetch-thin-pool: the P1 recall operation counts the fallback
+        # triggers over the EFFECTIVE FRESH pool (protected tail + active cycle
+        # ledger excluded), so inline and prefetch decide identically.
+        fresh_ledger_ids = self._fresh_hint_event_ids()
         engine.context_router.reference_time = _dt.datetime.fromtimestamp(now or self.clock(), _dt.timezone.utc)
         try:
             if skip_tail_dedup:
                 candidates = self._with_tail_dropped(
-                    *engine._gather_retrieval(query, skip_tail_dedup=True))
+                    *engine._gather_retrieval(query, skip_tail_dedup=True,
+                                              fresh_ledger_ids=fresh_ledger_ids))
             else:
-                candidates = self._with_tail_dropped(*engine._gather_retrieval(query))
+                candidates = self._with_tail_dropped(
+                    *engine._gather_retrieval(query, fresh_ledger_ids=fresh_ledger_ids))
         finally:
             engine.context_router.reference_time = None
         lines, events = self._select_fill(candidates, prompt, budget, line_overhead)
@@ -1295,13 +1320,20 @@ class SawtoothAssembler:
         if budget <= 0:
             return (), scope
         engine = self.engine
+        # BUGFIX prefetch-thin-pool: the retained pool is still the FULL ranked
+        # list (publish filters stay authoritative); only the fallback-trigger
+        # decision inside `_gather_retrieval` uses the effective fresh pool
+        # (protected tail + active cycle ledger event IDs, read once).
+        fresh_ledger_ids = self._fresh_hint_event_ids()
         engine.context_router.reference_time = _dt.datetime.fromtimestamp(self.clock(), _dt.timezone.utc)
         try:
             if skip_tail_dedup:
                 candidates = self._with_tail_dropped(
-                    *engine._gather_retrieval(query, skip_tail_dedup=True))
+                    *engine._gather_retrieval(query, skip_tail_dedup=True,
+                                              fresh_ledger_ids=fresh_ledger_ids))
             else:
-                candidates = self._with_tail_dropped(*engine._gather_retrieval(query))
+                candidates = self._with_tail_dropped(
+                    *engine._gather_retrieval(query, fresh_ledger_ids=fresh_ledger_ids))
         finally:
             engine.context_router.reference_time = None
         ranked = sorted(candidates, key=lambda c: (-c.score, c.event_id))

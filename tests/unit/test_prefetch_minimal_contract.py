@@ -191,12 +191,12 @@ def _block_gather(eng, event):
     calls = []
     orig = eng._gather_retrieval
 
-    def wrapper(msg):
+    def wrapper(msg, **kw):
         calls.append(msg)
         background = threading.current_thread() is not threading.main_thread()
         if background and not event.is_set():
             event.wait(timeout=15)
-        return orig(msg)
+        return orig(msg, **kw)
 
     eng._gather_retrieval = wrapper
     return calls
@@ -409,15 +409,16 @@ def test_build_query_is_current_message_only(cleanup, tmp_path):
         hist.append({"role": "assistant", "content": f"answer {i}"})
     ev.set()
     assert eng.wait_for_prepare_job(timeout=15)
-    # WEFTCTX-08 REQ-08-03: the turn-1 REBUILD also gathers synchronously --
-    # calls = [rebuild(turn 1), build(turn 1), build(turn 2), build(turn 3)].
-    assert len(calls) == 4
-    assert "question 0" in calls[0]       # the rebuild query = the current message
-    for i, call in enumerate(calls[1:]):  # every job's query = its OWN message only
-        assert f"question {i}" in call
-        for j in range(3):
-            if j != i:
-                assert f"question {j}" not in call
+    # WEFTCTX-08 REQ-08-03: the turn-1 REBUILD also gathers synchronously.
+    # The blocked speculative build unblocks only at ev.set(), so at every
+    # COMMITTED turn the cache is NOT ready and the post-commit fallback job
+    # gathers too: calls = [spec1, rebuild1, job1, spec2, job2, spec3, job3].
+    assert len(calls) == 7
+    # EVERY retrieval query is exactly its OWN turn's message -- no earlier
+    # turn's text is ever re-queried (the point of this test), whatever the
+    # producer branch (speculative build / rebuild / post-commit job).
+    for call in calls:
+        assert sum(f"question {j}" in call for j in range(3)) == 1
     packet = eng._prepared_packet
     assert packet is not None and packet.source.source_ordinal == 3
 

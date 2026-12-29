@@ -2688,7 +2688,8 @@ class WeftCore:
         return final_messages
 
     def _gather_retrieval(self, current_user_message: str, *,
-                          skip_tail_dedup: bool = False):
+                          skip_tail_dedup: bool = False,
+                          fresh_ledger_ids: Optional[set] = None):
         """Retrieval stage shared by legacy assembly and sawtooth rebuilds: bootstrap
         cross-session probe, router, dedup against the recent tail, fallbacks.
 
@@ -2698,7 +2699,20 @@ class WeftCore:
         when the protected-tail window is one turn stale (the current turn is
         not ingested yet) -- the raw candidates are kept and the tail exclusion
         is re-applied at publish time against the committed-head window
-        (`_publish_prepared`), preserving the post-commit-job semantics."""
+        (`_publish_prepared`), preserving the post-commit-job semantics.
+
+        BUGFIX prefetch-thin-pool: the fallback triggers (`too_few`/`too_thin`/
+        `still_thin`) measure the EFFECTIVE FRESH pool -- candidates minus the
+        protected tail and, when the P1 callers pass `fresh_ledger_ids`
+        (sawtooth `_fresh_hint_event_ids`: the event IDs of the ACTIVE cycle
+        ledger), minus those ledger IDs too. Visible tail/ledger candidates
+        must not make a thin fresh pool look thick and suppress the
+        wide/clean-query refill (with `skip_tail_dedup=True` they used to
+        inflate the pool the triggers counted). The legacy caller (the
+        compress assembly below) passes NO hint -- its evaluation stays
+        pool-based, unchanged. The hint NEVER filters the returned
+        `deduped_candidates` nor the `seen_ids` of the fallback passes: it is
+        a decision hint only; the publish-time filters stay authoritative."""
         # B5: bootstrap cross-session probe. On the first ingest of a new
         # session, run a global semantic search using the first user message.
         # Results surface via [CROSS-SESSION CANDIDATES] so the LLM sees
@@ -2766,29 +2780,43 @@ class WeftCore:
                     f"candidates already in protected tail"
                 )
 
-        # Post-dedup fallback: if dedup gutted the pool (KNN returned mostly
-        # the same events that already sit in protected tail — typical right
-        # after RESUME-ingest, when the current segment is tiny), do another
-        # router pass that explicitly searches across the whole session and
-        # union the results. Without this the retrieved block degrades to 1–4
-        # chunks instead of the configured ~30% of the budget.
+        # Post-dedup fallback: if the fresh pool is thin (KNN returned mostly
+        # the same events that already sit in protected tail or in the current
+        # cycle context — typical right after RESUME-ingest, when the current
+        # segment is tiny), do another router pass that explicitly searches
+        # across the whole session and union the results. Without this the
+        # retrieved block degrades to 1–4 chunks instead of the configured
+        # ~30% of the budget.
+        fresh_exclude = protected_ids
+        if fresh_ledger_ids:
+            fresh_exclude = protected_ids | set(fresh_ledger_ids)
+        fresh_candidates = [c for c in router_result.candidates_selected
+                            if c.event_id not in fresh_exclude]
+
+        def _fresh_tokens(cands):
+            return (sum(self.prompt_builder.tokenizer(str(c.content or ""))
+                        for c in cands) if cands else 0)
+
         min_candidates = int(self.config.get("router_min_candidates") or 0)
         retrieved_budget_ratio = float(self.config.get("retrieved_budget_ratio"))
         retrieved_budget_estimate = int(self._budget_tokens * retrieved_budget_ratio)
-        deduped_token_estimate = sum(
-            self.prompt_builder.tokenizer(str(c.content or "")) for c in deduped_candidates
-        ) if deduped_candidates else 0
-        too_few = min_candidates > 0 and len(deduped_candidates) < min_candidates
+        fresh_token_estimate = _fresh_tokens(fresh_candidates)
+        fresh_tokens_pre_wide = fresh_token_estimate
+        too_few = min_candidates > 0 and len(fresh_candidates) < min_candidates
         too_thin = (
             retrieved_budget_estimate > 0
-            and deduped_token_estimate < int(
+            and fresh_token_estimate < int(
                 retrieved_budget_estimate * self.config.get("fallback_thin_pool_ratio"))
         )
+        fallback_wide_triggered = False
+        fallback_clean_query_triggered = False
         if (self.config.get("fallback_wide_segment_enabled")
                 and (too_few or too_thin) and self.current_segment_id != "all"):
+            fallback_wide_triggered = True
             logger.info(
-                f"Dedup-fallback: pool too thin (n={len(deduped_candidates)}, "
-                f"tokens={deduped_token_estimate}, budget≈{retrieved_budget_estimate}) — "
+                f"Dedup-fallback: fresh pool too thin (fresh_n={len(fresh_candidates)}, "
+                f"fresh_tokens={fresh_token_estimate}, "
+                f"budget≈{retrieved_budget_estimate}) — "
                 f"retrying router across all segments of session {self.session_id}."
             )
             wide_input = router.RouterInput(
@@ -2811,6 +2839,11 @@ class WeftCore:
                         f"Dedup-fallback: +{len(added)} cross-segment candidates "
                         f"(total {len(deduped_candidates)})"
                     )
+                # recount fresh over the UNION pool (not the initial
+                # router_result) -- the clean-query trigger reads this.
+                fresh_candidates = [c for c in deduped_candidates
+                                    if c.event_id not in fresh_exclude]
+                fresh_token_estimate = _fresh_tokens(fresh_candidates)
             except Exception as e:
                 logger.warning(f"Dedup-fallback: wide router pass failed: {e}")
 
@@ -2823,20 +2856,19 @@ class WeftCore:
         # using ONLY the user's current message, segment='all'. This
         # restores the "fresh question, fresh search" behaviour without
         # touching query construction in the hot path.
-        deduped_token_estimate = sum(
-            self.prompt_builder.tokenizer(str(c.content or "")) for c in deduped_candidates
-        ) if deduped_candidates else 0
+        fresh_token_estimate = _fresh_tokens(fresh_candidates)
         still_thin = (
             retrieved_budget_estimate > 0
-            and deduped_token_estimate < int(
+            and fresh_token_estimate < int(
                 retrieved_budget_estimate * self.config.get("fallback_still_thin_ratio"))
             and bool(current_user_message)
             and self.config.get("fallback_clean_query_enabled")
         )
         if still_thin:
+            fallback_clean_query_triggered = True
             logger.info(
-                f"Clean-query fallback: pool still thin "
-                f"(tokens={deduped_token_estimate} / budget≈{retrieved_budget_estimate}) — "
+                f"Clean-query fallback: fresh pool still thin "
+                f"(fresh_tokens={fresh_token_estimate} / budget≈{retrieved_budget_estimate}) — "
                 f"retrying with raw user message only."
             )
             try:
@@ -2878,6 +2910,9 @@ class WeftCore:
                         f"Clean-query fallback: +{len(added)} candidates "
                         f"(total {len(deduped_candidates)})"
                     )
+                    fresh_candidates = [c for c in deduped_candidates
+                                        if c.event_id not in fresh_exclude]
+                    fresh_token_estimate = _fresh_tokens(fresh_candidates)
             except Exception as e:
                 logger.warning(f"Clean-query fallback failed: {e}")
 
@@ -2887,6 +2922,16 @@ class WeftCore:
             if len(deduped_candidates) != before:
                 logger.info(f"Same-text dedup: {before} -> {len(deduped_candidates)} candidates")
 
+        # BUGFIX prefetch-thin-pool: compact pool diagnostics (no texts, no ID
+        # dumps): the fresh evaluation the fallback triggers used.
+        logger.info(
+            f"Retrieval pool: candidate_refs_total={len(router_result.candidates_selected)}, "
+            f"fresh_refs={len(fresh_candidates)}, "
+            f"fresh_tokens={fresh_tokens_pre_wide}->{fresh_token_estimate}, "
+            f"budget≈{retrieved_budget_estimate}, "
+            f"fallback_wide_triggered={fallback_wide_triggered}, "
+            f"fallback_clean_query_triggered={fallback_clean_query_triggered}"
+        )
         return router_result, deduped_candidates, protected_ids
 
     def _record_graph_edges(self, ev: Dict, event_id: str):

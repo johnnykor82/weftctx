@@ -70,7 +70,7 @@ def _turn_recall(cleanup, tmp_path, cands, **overrides):
     class _RouterResult:
         candidates_selected = []
 
-    eng._gather_retrieval = lambda q: (_RouterResult(), cands, set())
+    eng._gather_retrieval = lambda q, **kw: (_RouterResult(), cands, set())
     return saw._turn_recall([], "вопрос", {"high": 800, "low": 600}, 1_700_000_000.0)
 
 

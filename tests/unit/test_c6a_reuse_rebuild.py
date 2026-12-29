@@ -95,9 +95,9 @@ def _spy_gather(engine):
     calls = []
     orig = engine._gather_retrieval
 
-    def wrapper(msg):
+    def wrapper(msg, **kw):
         calls.append(msg)
-        return orig(msg)
+        return orig(msg, **kw)
 
     engine._gather_retrieval = wrapper
     return calls
