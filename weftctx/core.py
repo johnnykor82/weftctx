@@ -1174,6 +1174,11 @@ class WeftCore:
         key = ("uid", uid) if uid else ("index", position, incoming_message)
         if self._active_turn_key != key:
             self._active_turn_event_ids.clear()
+            # FIX-4: a new active occurrence ends the previous turn -- the
+            # trusted anchor pin must not outlive its turn even when the
+            # previous turn never reached its outcome (UID-less follow-up
+            # turns skip the capture reset entirely).
+            self._trusted_turn_anchor_event_id = None
             self._active_turn_key = copy.deepcopy(key)
         # Compaction may shift the same host incoming message in its buffer.
         self._active_turn_start_index = position
@@ -2386,7 +2391,8 @@ class WeftCore:
                                 # turn lifecycle).
                                 if (msg_idx == self._active_turn_start_index
                                         and ev.get("role") == "user"
-                                        and self._trusted_turn_anchor_event_id is None):
+                                        and self._trusted_turn_anchor_event_id is None
+                                        and self._anchor_pin_matches_trusted_turn()):
                                     self._trusted_turn_anchor_event_id = existing_id
                             if (ev["type"] == "tool_call" and ev.get("tool_call_id")
                                     and existing_id in self._legacy_tool_calls):
@@ -2411,7 +2417,8 @@ class WeftCore:
                             # only the admitted occurrence's own position pins.
                             if (msg_idx == self._active_turn_start_index
                                     and ev.get("role") == "user"
-                                    and self._trusted_turn_anchor_event_id is None):
+                                    and self._trusted_turn_anchor_event_id is None
+                                    and self._anchor_pin_matches_trusted_turn()):
                                 self._trusted_turn_anchor_event_id = event_id
                         if not inserted:
                             continue
@@ -2781,6 +2788,18 @@ class WeftCore:
             return []
         return [{"id": r["id"], "role": r["role"], "content": r["content"] or ""}
                 for r in reversed(rows)]
+
+    def _anchor_pin_matches_trusted_turn(self) -> bool:
+        """FIX-4: the anchor pin is strictly a TRUSTED-producer field -- it may
+        be pinned only while the active native occurrence IS the captured
+        trusted turn (the incoming uid equals the trusted TurnContext's
+        durable uid). A UID-less native turn (no trusted admission) never
+        pins, so its gather resolves identity through the live active-turn
+        tracking instead of a stale pin."""
+        if self._trusted_turn is None:
+            return False
+        uid = self._last_native_turn_uid
+        return isinstance(uid, str) and uid == self._trusted_turn[0].durable_uid
 
     def _anchor_current_event_id(self) -> Optional[str]:
         """FIX-1 anchor identity: the stored id of the CURRENT user message

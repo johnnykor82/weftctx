@@ -972,3 +972,92 @@ def test_continuation_with_same_uid_as_incoming_does_not_move_pin(tmp_path):
                        budget_tokens=WINDOW,
                        trusted_admission={"source_mode": "explicit_text", "turn_id": "t1"})
     assert eng._trusted_turn_anchor_event_id == admitted_id
+
+
+# --- core: FIX-4 the pin is strictly a trusted-producer field (no stale leaks) -----------
+
+def _router_result_recorder(eng):
+    from weftctx_plugin.weftctx.router import RouterResult
+    inputs = []
+
+    def run(inp):
+        inputs.append(inp)
+        return RouterResult(intent="general", signals={}, query="",
+                            candidates_retrieved=0, candidates_selected=[])
+
+    eng.context_router.run = run
+    return inputs
+
+
+def test_uidless_native_turns_resolve_identity_live_not_stale_pin(tmp_path):
+    """Dot's counterexample: two UID-less native turns (no message_uid, no
+    trusted_admission) with a real on_turn_complete between them. The pin is
+    never set without a matching trusted producer; the second turn's gather
+    resolves identity through the live active-turn tracking and keeps the
+    previous reply in the anchor."""
+    eng = _engine(tmp_path, name="uidless.db", query_anchor_user_messages=3,
+                  query_user_weight=0.7, protected_tail_turns=0)
+    eng.on_session_start("uid-sess")
+    sysmsg = {"role": "system", "content": "sys"}
+
+    def native_select(messages, incoming):
+        eng.select_context([sysmsg] + copy.deepcopy(messages),
+                           conversation_messages=copy.deepcopy(messages),
+                           incoming_message=copy.deepcopy(incoming),
+                           budget_tokens=WINDOW)   # no trusted_admission, no uid
+
+    m1 = [{"role": "user", "content": "first topic"}]
+    native_select(m1, m1[-1])
+    assert eng._trusted_turn_anchor_event_id is None    # UID-less: never pinned
+    eng.on_turn_complete(m1 + [{"role": "assistant", "content": "a1"}],
+                         turn_status="completed", turn_saved=True)
+    assert eng._trusted_turn_anchor_event_id is None    # nothing survives the turn
+
+    m2 = m1 + [{"role": "assistant", "content": "a1"},
+               {"role": "user", "content": "second topic"}]
+    native_select(m2, m2[-1])
+    assert eng._trusted_turn_anchor_event_id is None
+
+    inputs = _router_result_recorder(eng)
+    eng._gather_retrieval("second topic", skip_tail_dedup=True)
+    primary = inputs[0]
+    assert [ev["content"] for ev in primary.anchor_events] == ["first topic"]
+    text = eng.context_router._build_user_anchor(primary, 3)
+    assert text == "first topic\nsecond topic"          # history kept, not dropped
+
+
+def test_trusted_turn_pin_does_not_leak_into_uidless_followup(tmp_path):
+    """Trusted turn (uid admitted, never completed) followed by a UID-less
+    native turn: the key change clears the stale trusted pin; the UID-less
+    gather resolves the live identity and neither message is excluded."""
+    eng, _executor = _native_engine(tmp_path, "tr2uid.db")
+    history = [
+        {"role": "user", "content": "first topic"},
+        {"role": "assistant", "content": "answer 1"},
+        {"role": "user", "content": "now", "message_uid": "u-now"},
+    ]
+    incoming = copy.deepcopy(history[-1])
+    request = [{"role": "system", "content": "sys"}] + copy.deepcopy(history)
+    eng.select_context(request, conversation_messages=copy.deepcopy(history),
+                       incoming_message=copy.deepcopy(incoming),
+                       budget_tokens=WINDOW,
+                       trusted_admission={"source_mode": "explicit_text", "turn_id": "t1"})
+    assert eng._trusted_turn_anchor_event_id is not None    # trusted turn pinned
+    # no on_turn_complete for the trusted turn; a UID-less turn follows
+    m2 = history + [{"role": "assistant", "content": "answer 2"},
+                    {"role": "user", "content": "second topic"}]
+    incoming2 = copy.deepcopy(m2[-1])
+    request2 = [{"role": "system", "content": "sys"}] + copy.deepcopy(m2)
+    eng.select_context(request2, conversation_messages=copy.deepcopy(m2),
+                       incoming_message=copy.deepcopy(incoming2),
+                       budget_tokens=WINDOW)                # no admission, no uid
+    # the active-key change cleared the stale trusted pin
+    assert eng._trusted_turn_anchor_event_id is None
+
+    inputs = _router_result_recorder(eng)
+    eng._gather_retrieval("second topic", skip_tail_dedup=True)
+    primary = inputs[0]
+    # both earlier user messages are before the live current identity
+    assert [ev["content"] for ev in primary.anchor_events] == ["first topic", "now"]
+    text = eng.context_router._build_user_anchor(primary, 3)
+    assert text == "first topic\nnow\nsecond topic"
