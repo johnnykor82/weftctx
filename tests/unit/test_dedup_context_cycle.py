@@ -98,9 +98,21 @@ def _inline(eng, query, candidates, prompt=(), marks=None):
     return eng.sawtooth._turn_recall(list(prompt), query, marks or dict(MARKS), T)
 
 
+def _seed_candidates(eng, candidates):
+    """fix3: the publish-time selection reads content from the store by
+    `event_id` -- the capture candidates exist as store events (as on the real
+    path, where retrieval surfaces store rows)."""
+    sid = eng.session_id
+    for c in candidates:
+        eng.store.add_event(sid, f"seg_{sid}_1", c.type, "user",
+                            c.content or "", event_id=c.event_id)
+
+
 def _build(eng, query, candidates, skip_tail_dedup=False):
-    """The capture half of the prefetch build (fix2): retrieval + ranking ONLY
-    -- the retained ranked pool, no filtering and no budget fill at capture."""
+    """The capture half of the prefetch build (fix3): retrieval + ranking ONLY
+    -- the retained ranked candidate METADATA `((event_id, score, type, size),
+    ...)`, NO content, no filtering and no budget fill at capture."""
+    _seed_candidates(eng, candidates)
     _stub_gather(eng, candidates)
     built = eng._run_recall_build(query, skip_tail_dedup)
     assert built is not None
@@ -108,9 +120,10 @@ def _build(eng, query, candidates, skip_tail_dedup=False):
 
 
 def _finalize(eng, pool, exclude_ids=frozenset()):
-    """The ONE publish-time selection (fix2): sawtooth `_recall_finalize` --
-    the shared inline filter+fill over the whole pool (the DB64 window is the
-    caller's `exclude_ids`)."""
+    """The ONE publish-time selection (fix3): sawtooth `_recall_finalize` --
+    the shared inline filter+fill semantics over the ranked candidate METADATA
+    with small ranked-order store reads (the DB64 window is the caller's
+    `exclude_ids`)."""
     return eng.sawtooth._recall_finalize(pool, exclude_ids=exclude_ids)
 
 
@@ -186,12 +199,13 @@ def test_dt01_inline_repeat_after_protected_tail_exit(cleanup, tmp_path):
 def test_dt01_prefetch_repeat_after_protected_tail_exit(cleanup, tmp_path):
     eng = cleanup(_engine(tmp_path))
     _do_rebuild(eng, [{"role": "user", "content": "current question for cycle"}])
-    # the capture retains the ranked pool untouched (fix2: no filtering at capture)
+    # the capture retains the WHOLE ranked metadata list untouched (fix3: no
+    # filtering, no prefix cut at capture)
     pool = _build(eng, "q", [
         _cand("user_message", "ev1", "E1-already-shown-in-this-cycle"),
         _cand("user_message", "ev2", "E2-also-shown-in-this-cycle", score=0.8),
     ])
-    assert {c.event_id for c in pool} == {"ev1", "ev2"}
+    assert {m[0] for m in pool} == {"ev1", "ev2"}
     packet = _publish(eng, pool)
     assert {r.event_id for r in packet.refs} == {"ev1", "ev2"}
     text = eng.sawtooth._render_attached_recall(
@@ -568,8 +582,14 @@ def test_dt15_old_cycle_without_ledger_conservative_and_tail_kept(cleanup, tmp_p
     assert "PROTECTED-TAIL" not in block
     assert _ledger(eng)["active"] is False              # old cycle: nothing recorded
     # the publish-side protected-tail barrier (DB64 window) still applies when
-    # the ledger is absent -- and it excludes from the WHOLE pool before the fill
-    eng.store.add_event(eng.session_id, f"seg_{eng.session_id}_1", "user_message",
+    # the ledger is absent -- and it excludes from the WHOLE pool before the
+    # fill. fix3: both candidates are store events (the publish reads content
+    # by id); the window (limit=protected_tail_turns=1) holds the NEWEST event:
+    # ev_other is seeded OLD, ev_tail is the recent tail.
+    seg = f"seg_{eng.session_id}_1"
+    eng.store.add_event(eng.session_id, seg, "user_message",
+                        "user", "E_OTHER visible", event_id="ev_other")
+    eng.store.add_event(eng.session_id, seg, "user_message",
                         "user", "E_TAIL recent event", event_id="ev_tail")
     packet = _publish(eng, _build(eng, "q", [
         _cand("user_message", "ev_tail", "E_TAIL recent event"),

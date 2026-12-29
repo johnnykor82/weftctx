@@ -1,11 +1,15 @@
 """BUGFIX prefetch-recall-visibility-prefilter (SPEC-WEFTCTX-08 r2
-REQ-08-01.1, REQ-08-01.5, REQ-08-02.4; AC-08-01) -- fix2 rework per the Dot
-verdict (CHANGES_REQUIRED on bef83290): the selection/filtering/budget fill
-run ONCE at publish (after COMMITTED turn N, BEFORE prepare/CAS) over the
-WHOLE retained ranked pool; the packet carries ONLY the final confirmed set
-and the N+1 render only filters/trims the confirmed lines -- no refill after
-the CAS, no second retrieval/rerank/LLM, the DB64 window excludes from the
-whole pool before the fill.
+REQ-08-01.1, REQ-08-01.5, REQ-08-02.4; AC-08-01) -- fix3 (PLAN-FIX3-r3,
+owner decision 2026-12-29): the selection/filtering/budget fill run ONCE at
+publish (after COMMITTED turn N, BEFORE prepare/CAS), but the capture retains
+ONLY compact candidate METADATA (`(event_id, score, type, size)`, the WHOLE
+ranked list -- no content in memory, no prefix cut, no 200/800000 cache keys);
+the publish-time selection reads the content from the store in small
+ranked-order batches and applies the SAME shared filter+fill semantics as the
+inline path. The packet carries ONLY the final confirmed set and the N+1
+render only filters/trims the confirmed lines -- no refill after the CAS, no
+second retrieval/rerank/LLM, the DB64 window excludes from the whole ranked
+list before the fill and its read is fail-closed.
 
 Synthetic fixtures only (harness reused from test_dedup_context_cycle /
 test_c10_producer): no real model, gateway, conversation or live DB."""
@@ -18,14 +22,13 @@ from test_c10_producer import (
 )
 from test_dedup_context_cycle import (
     PROFILE, SCOPE, _build, _cand, _do_rebuild, _engine, _finalize, _inline,
-    _line, _publish, _stub_gather, cleanup,
+    _line, _publish, _seed_candidates, _stub_gather, cleanup,
 )
 from weftctx_plugin.weftctx.prepare_attach import (
     PreparedPacket, SourceSnapshot, SourceMode,
 )
 from weftctx_plugin.weftctx.sawtooth import (
-    PREFETCH_STALENESS_NOTE, RECALL_HEADER, _PREFETCH_POOL_MAX_CANDIDATES,
-    _PREFETCH_POOL_MAX_CHARS,
+    PREFETCH_STALENESS_NOTE, RECALL_HEADER,
 )
 
 _ID_RE = re.compile(r"\[(?:user_message|assistant_message|tool_call|tool_output) id=([A-Za-z0-9_]+)\]")
@@ -34,6 +37,20 @@ _ID_RE = re.compile(r"\[(?:user_message|assistant_message|tool_call|tool_output)
 def _seed_event(eng, etype, eid, content):
     sid = eng.session_id
     eng.store.add_event(sid, f"seg_{sid}_1", etype, "user", content, event_id=eid)
+
+
+def _db64_layout(eng, kept, excluded, fillers=5):
+    """fix3 store layout for the DB64 tests: `kept` (eid, content) is seeded
+    FIRST -- an OLD event outside the recent window -- `excluded` LAST -- the
+    NEWEST event inside the `protected_tail_turns` window -- with filler
+    events between so the window (limit=protected_tail_turns) holds only the
+    fillers + `excluded`. As in a real session: the DB64-excluded candidate is
+    a very recent event, the valid successor is older (but still a store
+    event -- fix3 reads every candidate's content from the store)."""
+    _seed_event(eng, "user_message", kept[0], kept[1])
+    for i in range(fillers):
+        _seed_event(eng, "user_message", f"ev_fill{i}", "filler context")
+    _seed_event(eng, "user_message", excluded[0], excluded[1])
 
 
 def _packet(lines):
@@ -85,7 +102,9 @@ def test_regression_cycle92_visible_candidates_never_spend_budget(cleanup, tmp_p
     eng = cleanup(_engine(tmp_path, name="regression.db"))
     _visible_setup(eng)
     pool = _build(eng, "q", _cycle92_cands())
-    assert {c.event_id for c in pool} >= {"ev_big1", "ev_big2", "ev_ov"}  # capture keeps all
+    # capture keeps the WHOLE ranked list as metadata (no content, no cut)
+    assert {m[0] for m in pool} >= {"ev_big1", "ev_big2", "ev_ov"}
+    assert all(len(m) == 4 for m in pool)                   # (event_id, score, type, size)
     packet = _publish(eng, pool)
     ids = [eid for eid, _ in packet.recall_lines]
     assert "ev_big1" not in ids and "ev_big2" not in ids and "ev_ov" not in ids
@@ -133,6 +152,10 @@ def test_real_path_capture_override_publish_cas_render(tmp_path):
         _select(host, [u1], u1, admission=_admission(turn_id="t1"))
         # ORDER pinned: turn N's override exists BEFORE the committed publish
         assert eng.sawtooth.overrides, "turn N's override must precede the publish"
+        assert eng.wait_for_prepare_job(timeout=10)   # the speculative build settled
+        # E2E (fix3): the duplicate IS in the captured ranked metadata --
+        # gone only after the publish-time selection filters it
+        assert "ev_dup" in {m[0] for m in eng._speculative_build.pool}
         _complete(host, [u1], status="completed", saved=True)
         assert eng.wait_for_prepare_job(timeout=10)
         packet = eng._prepared_packet
@@ -169,16 +192,18 @@ def test_real_path_capture_override_publish_cas_render(tmp_path):
 
 def test_db64_excluded_top_does_not_return_next_takes_budget(cleanup, tmp_path):
     """The DB64 window (get_recent_events(limit=protected_tail_turns)) excludes
-    the top candidate A from the whole pool BEFORE the single fill; the next
-    valid B takes the budget and is published -- A cannot return at any later
-    point (there is no later selection)."""
+    the top candidate A from the WHOLE ranked metadata list BEFORE any store
+    read; the next valid B (an older store event) takes the budget and is
+    published -- A cannot return at any later point (there is no later
+    selection)."""
     eng = cleanup(_engine(tmp_path, name="db64.db", protected_tail_turns=5))
     _do_rebuild(eng, [{"role": "user", "content": "current question"}])
-    _seed_event(eng, "user_message", "ev_a", "ALPHA top excluded by DB64")
+    _db64_layout(eng, ("ev_b", "BRAVO takes the budget"),
+                 ("ev_a", "ALPHA top excluded by DB64"))
     cands = [_cand("user_message", "ev_a", "ALPHA top excluded by DB64", score=1.0),
              _cand("user_message", "ev_b", "BRAVO takes the budget", score=0.9)]
     pool = _build(eng, "q", cands)
-    assert {c.event_id for c in pool} == {"ev_a", "ev_b"}    # the capture keeps both
+    assert {m[0] for m in pool} == {"ev_a", "ev_b"}    # the capture keeps both
     packet = _publish(eng, pool)
     assert [r.event_id for r in packet.refs] == ["ev_b"]
     assert [eid for eid, _ in packet.recall_lines] == ["ev_b"]
@@ -190,7 +215,8 @@ def test_db64_drops_all_primary_valid_successor_still_published(cleanup, tmp_pat
     on the FINAL events and the packet is attachable (not tail-only empty)."""
     eng = cleanup(_engine(tmp_path, name="db64b.db", protected_tail_turns=5))
     _do_rebuild(eng, [{"role": "user", "content": "current question"}])
-    _seed_event(eng, "user_message", "ev_a", "ALPHA top excluded by DB64")
+    _db64_layout(eng, ("ev_b", "BRAVO second"),
+                 ("ev_a", "ALPHA top excluded by DB64"))
     saw = eng.sawtooth
     tok = eng.prompt_builder.tokenizer
     a_line = _line("user_message", "ev_a", "ALPHA top excluded by DB64")
@@ -212,8 +238,8 @@ def test_db64_drops_all_primary_valid_successor_still_published(cleanup, tmp_pat
 def test_db64_excluded_id_never_returns_inactive_ledger_no_marker(cleanup, tmp_path):
     """Dot blocker 1 (worst case): the DB64-excluded id does not return even
     with an INACTIVE ledger (nothing else suppresses it) and NO `id=` marker in
-    the N+1 prompt -- the exclusion happened on the whole pool at the ONE
-    selection."""
+    the N+1 prompt -- the exclusion happened on the whole ranked list at the
+    ONE selection (before any store read)."""
     eng = cleanup(_engine(tmp_path, name="db64c.db", protected_tail_turns=5))
     _do_rebuild(eng, [{"role": "user", "content": "current question"}])
     # simulate a cycle that predates the ledger: no rows -> it suppresses NOTHING
@@ -224,7 +250,8 @@ def test_db64_excluded_id_never_returns_inactive_ledger_no_marker(cleanup, tmp_p
         conn.commit()
     finally:
         conn.close()
-    _seed_event(eng, "user_message", "ev_a", "ALPHA excluded by DB64 only")
+    _db64_layout(eng, ("ev_b", "BRAVO stays"),
+                 ("ev_a", "ALPHA excluded by DB64 only"))
     cands = [_cand("user_message", "ev_a", "ALPHA excluded by DB64 only", score=1.0),
              _cand("user_message", "ev_b", "BRAVO stays", score=0.9)]
     packet = _publish(eng, _build(eng, "q", cands))
@@ -484,8 +511,9 @@ def test_all_visible_empty_selection_is_normal(cleanup, tmp_path):
 
 def test_speculative_and_fallback_publish_final_set(cleanup, tmp_path):
     """Both build variants (speculative skip_tail_dedup=True at capture; the
-    post-commit fallback skip_tail_dedup=False) retain the pool; the publish
-    produces the final set -- and the packet carries NO refill pool anywhere."""
+    post-commit fallback skip_tail_dedup=False) retain the ranked candidate
+    METADATA; the publish produces the final set from store reads -- and the
+    packet carries NO content/refill pool anywhere."""
     for skip in (True, False):
         eng = cleanup(_engine(tmp_path, name=f"paths_{skip}.db"))
         _visible_setup(eng)
@@ -494,7 +522,7 @@ def test_speculative_and_fallback_publish_final_set(cleanup, tmp_path):
                                                               else "fallback"),
                        score=0.8)]
         pool = _build(eng, "q", cands, skip_tail_dedup=skip)
-        assert {c.event_id for c in pool} == {"ev_big1", "ev_new"}
+        assert {m[0] for m in pool} == {"ev_big1", "ev_new"}
         packet = _publish(eng, pool)
         assert [eid for eid, _ in packet.recall_lines] == ["ev_new"]
         assert not hasattr(packet, "refill_pool")
@@ -558,25 +586,292 @@ def test_no_second_retrieval_after_capture(cleanup, tmp_path):
     assert len(calls) == 1                              # publish + render: zero more
 
 
-def test_pool_is_bounded(cleanup, tmp_path):
-    """The retained pool (capture -> publish, in-memory only) is bounded by
-    candidate count AND total chars, in ranked order -- the tail is cut first."""
-    eng = cleanup(_engine(tmp_path, name="bounded.db"))
+# --- fix3 retention: compact metadata only, the WHOLE ranked list, no prefix cut -----
+
+def test_pool_retains_full_ranked_metadata_without_content(cleanup, tmp_path):
+    """Owner decision 2026-12-29 (PLAN-FIX3-r3 §2): the retained pool between
+    capture and publish is compact METADATA only -- `(event_id, score, type,
+    size)` tuples in ranked order, the WHOLE list (NO prefix cut by count or
+    volume; the fix2 200/800000 cache keys are gone): huge events do not
+    truncate the retention and no content survives the capture."""
+    eng = cleanup(_engine(tmp_path, name="meta.db"))
     _do_rebuild(eng, [{"role": "user", "content": "current question"}])
     cands = [_cand("user_message", f"ev{i:03d}", f"C{i:03d} content",
                    score=1.0 - i * 0.001) for i in range(250)]
     pool = _build(eng, "q", cands)
-    assert len(pool) == _PREFETCH_POOL_MAX_CANDIDATES
-    expected_top = {c.event_id for c in
-                    sorted(cands, key=lambda c: (-c.score, c.event_id))
-                    [:_PREFETCH_POOL_MAX_CANDIDATES]}
-    assert {c.event_id for c in pool} == expected_top   # the ranked head is kept
-    # the chars cap: huge user/assistant events stop the retention
-    eng2 = cleanup(_engine(tmp_path, name="bounded2.db"))
+    expected = sorted(cands, key=lambda c: (-c.score, c.event_id))
+    assert len(pool) == 250                            # NO prefix cut
+    assert [(m[0], m[1], m[2], m[3]) for m in pool] == [
+        (c.event_id, c.score, c.type, len(c.content)) for c in expected]
+    assert all(isinstance(m, tuple) and len(m) == 4 for m in pool)
+    # huge events: retained as (id, score, type, size) metadata, never cut
+    eng2 = cleanup(_engine(tmp_path, name="meta_big.db"))
     _do_rebuild(eng2, [{"role": "user", "content": "current question"}])
-    big = [_cand("user_message", "ev_h1", "H" * 300_000, score=1.0),
-           _cand("user_message", "ev_h2", "H" * 300_000, score=0.9),
-           _cand("user_message", "ev_h3", "H" * 300_000, score=0.8)]
+    big = [_cand("user_message", f"ev_h{i}", "H" * 300_000, score=1.0 - i * 0.1)
+           for i in range(3)]
     pool2 = _build(eng2, "q", big)
-    assert len(pool2) == 2                              # 300k + 300k kept, the third cut
-    assert sum(len(c.content or "") for c in pool2) <= _PREFETCH_POOL_MAX_CHARS
+    assert len(pool2) == 3                             # the third one is NOT cut
+    assert [m[3] for m in pool2] == [300_000] * 3      # size only -- no content
+    assert sum(len(m) for m in pool2) == 12            # compact tuples
+
+
+def test_rank201_candidate_reaches_recall_without_extra_gather(cleanup, tmp_path):
+    """No prefix cut: with the top-200 excluded at publish, a VALID rank-201+
+    candidate still enters the recall (fix2 cut it at capture) -- and the
+    publish performs ZERO further gather/rerank calls."""
+    eng = cleanup(_engine(tmp_path, name="rank201.db"))
+    _do_rebuild(eng, [{"role": "user", "content": "current question"}])
+    cands = [_cand("user_message", f"ev{i:03d}", f"C{i:03d} content",
+                   score=1.0 - i * 0.001) for i in range(210)]
+    # spy installed AFTER `_stub_gather` (it wraps the stub, same pattern as
+    # `test_no_second_retrieval_after_capture`; `_build` would re-stub, so the
+    # capture is driven directly here)
+    _seed_candidates(eng, cands)
+    _stub_gather(eng, cands)
+    calls = []
+    stubbed = eng._gather_retrieval
+
+    def spy(msg, **kw):
+        calls.append(msg)
+        return stubbed(msg, **kw)
+
+    eng._gather_retrieval = spy
+    pool = eng._run_recall_build("q", skip_tail_dedup=True)
+    assert pool is not None
+    assert len(calls) == 1                             # the capture gathered once
+    top200 = {m[0] for m in sorted(pool, key=lambda m: (-m[1], m[0]))[:200]}
+    lines, _events = _finalize(eng, pool, exclude_ids=top200)
+    ids = [eid for eid, _ in lines]
+    assert "ev200" in ids and "ev209" in ids           # rank 201..210 selectable
+    assert not (top200 & set(ids))
+    assert len(calls) == 1                             # publish: no second gather
+
+
+def test_huge_tool_output_capped_and_tail_not_blocked(cleanup, tmp_path):
+    """A >500k raw `tool_output` passes visibility/ledger/same-text on the
+    FULL original text and is THEN capped at `context_tool_output_max_chars`
+    (500) with the id note -- it neither blocks the ranked tail nor enters the
+    packet uncapped."""
+    eng = cleanup(_engine(tmp_path, name="huge_tool.db",
+                          context_tool_output_max_chars=500))
+    _do_rebuild(eng, [{"role": "user", "content": "current question"}])
+    cands = [_cand("tool_output", "ev_huge", "T" * 600_000, score=1.0),
+             _cand("user_message", "ev_tail1", "TAIL-ONE after the huge event",
+                   score=0.9),
+             _cand("user_message", "ev_tail2", "TAIL-TWO after the huge event",
+                   score=0.8)]
+    pool = _build(eng, "q", cands)
+    lines, _events = _finalize(eng, pool)
+    by_id = dict(lines)
+    assert by_id["ev_huge"].startswith("[tool_output id=ev_huge] " + "T" * 500)
+    assert "ответ обрезан" in by_id["ev_huge"] and "ev_huge" in by_id["ev_huge"]
+    assert "T" * 501 not in by_id["ev_huge"]
+    # the tail is NOT blocked by the huge candidate
+    assert "TAIL-ONE" in by_id["ev_tail1"]
+    assert "TAIL-TWO" in by_id["ev_tail2"]
+
+
+# --- DB64 fail-closed on BOTH producer paths (PLAN-FIX3-r3 §5) ------------------------
+
+def _publish_traces(eng):
+    import json
+    with open(eng.observability.trace_path, encoding="utf-8") as f:
+        return [r for r in (json.loads(line) for line in f if line.strip())
+                if r.get("kind") == "c6a_prefetch_publish"]
+
+
+def _fail_publish_db64(eng, monkeypatch):
+    """Fail ONLY the publish-side `get_recent_events` read (the caller frame is
+    `_publish_prepared`); the retrieval path keeps working, so the fail-closed
+    assertion is about the publish, not about a broken gather."""
+    import sys
+    orig = eng.store.get_recent_events
+
+    def flaky(*a, **k):
+        if sys._getframe(1).f_code.co_name == "_publish_prepared":
+            raise sqlite3.OperationalError("db64 read error")
+        return orig(*a, **k)
+
+    monkeypatch.setattr(eng.store, "get_recent_events", flaky)
+
+
+def test_db64_read_error_speculative_publish_fail_closed(tmp_path, monkeypatch):
+    """The speculative-cache publish branch: a failed `get_recent_events` read
+    is NOT an empty exclusion set -- no publish, no `mark_prepared`, no CAS,
+    tail-only (the post-commit retry/fallback fails the same way)."""
+    clock = Clock()
+    host = _host(tmp_path / "db64err_spec.db", clock,
+                 assembly_retrieved_min_ratio=0, assembly_retrieved_max_ratio=0)
+    try:
+        eng = host.engine
+        _seed_indexed(eng, eng.session_id, "ev_marker", "MEMORY-MARKER-EV1 alpha content")
+        u1 = _user(0, words=800, uid="u1")
+        _select(host, [u1], u1, admission=_admission(turn_id="t1"))
+        assert eng.wait_for_prepare_job(timeout=10)    # speculative build cached
+        assert eng._speculative_build is not None
+        # the duplicate IS in the captured ranked metadata (fix3: E2E below --
+        # present at capture, gone after the publish filters it)
+        assert "ev_marker" in {m[0] for m in eng._speculative_build.pool}
+        _fail_publish_db64(eng, monkeypatch)
+        _complete(host, [u1], status="completed", saved=True)
+        assert eng.wait_for_prepare_job(timeout=10)    # the fallback retried
+        assert eng._prepared_packet is None            # no publish
+        assert _gen_rows(eng.store) == []              # no CAS generation
+        traces = _publish_traces(eng)
+        assert traces and all(t.get("stop_reason") == "failure" for t in traces)
+        # N+1: tail-only fallback, no attached block
+        u2 = _user(1, uid="u2")
+        hist2 = [u1, {"role": "assistant", "content": "answer 0"}, u2]
+        sent2 = _select(host, hist2, u2, admission=_admission(turn_id="t2"))
+        joined = "\n".join(m.get("content", "") for m in (sent2 or [])
+                           if isinstance(m, dict) and isinstance(m.get("content"), str))
+        assert "[WEFTCTX FALLBACK]" in joined
+        assert not any(t.get("canonical_attached") is True for t in _prefetch_traces(eng))
+    finally:
+        _shutdown(host)
+
+
+def test_db64_read_error_post_commit_fallback_fail_closed(tmp_path, monkeypatch):
+    """The post-commit fallback branch (no speculative cache): the same
+    fail-closed rule -- no publish, no `mark_prepared`, no CAS, tail-only."""
+    clock = Clock()
+    host = _host(tmp_path / "db64err_fallback.db", clock,
+                 assembly_retrieved_min_ratio=0, assembly_retrieved_max_ratio=0)
+    try:
+        eng = host.engine
+        monkeypatch.setattr(eng, "_submit_speculative_prepare",
+                            lambda *a, **k: None)
+        _seed_indexed(eng, eng.session_id, "ev_marker", "MEMORY-MARKER-EV1 alpha content")
+        u1 = _user(0, words=800, uid="u1")
+        _select(host, [u1], u1, admission=_admission(turn_id="t1"))
+        _fail_publish_db64(eng, monkeypatch)
+        _complete(host, [u1], status="completed", saved=True)
+        assert eng.wait_for_prepare_job(timeout=10)
+        assert eng._prepared_packet is None
+        assert _gen_rows(eng.store) == []
+        traces = _publish_traces(eng)
+        assert traces and all(t.get("stop_reason") == "failure" for t in traces)
+    finally:
+        _shutdown(host)
+
+
+def test_ratio_zero_background_does_not_gather(cleanup, tmp_path):
+    """PLAN-FIX3-r3 §4: ratio=0 / budget<=0 -- the cheap guard runs BEFORE the
+    capture retrieval: the background never does the heavy gather."""
+    eng = cleanup(_engine(tmp_path, name="ratio0.db",
+                          layout_turn_recall_ratio=0.0,
+                          layout_turn_recall_min_tokens=0))
+    _do_rebuild(eng, [{"role": "user", "content": "current question"}])
+    _stub_gather(eng, [_cand("user_message", "ev1", "SHOULD-NOT-BE-GATHERED")])
+    calls = []
+    stubbed = eng._gather_retrieval
+
+    def spy(msg, **kw):
+        calls.append(msg)
+        return stubbed(msg, **kw)
+
+    eng._gather_retrieval = spy
+    pool = eng._run_recall_build("q", skip_tail_dedup=True)
+    assert pool == () and calls == []                  # no heavy gather
+    lines, events = _finalize(eng, pool)
+    assert lines == () and events == []
+    assert eng.sawtooth._last_recall_stop_reason == "budget_disabled"
+
+
+def test_stop_reason_normal_paths(cleanup, tmp_path):
+    """Trace honesty (PLAN-FIX3-r3 §8): the normal-path stop reason is
+    `source_exhausted` (every candidate processed with budget room left) or
+    `budget_filled` (the budget constrained the walk); defensive/error stops
+    (`incomplete`/`failure`) are separate -- there is NO cache-cap reason."""
+    eng = cleanup(_engine(tmp_path, name="stopreason.db"))
+    _do_rebuild(eng, [{"role": "user", "content": "current question"}])
+    cands = [_cand("user_message", f"ev{i}", f"C{i} small line",
+                   score=1.0 - i * 0.01) for i in range(3)]
+    pool = _build(eng, "q", cands)
+    _finalize(eng, pool)
+    assert eng.sawtooth._last_recall_stop_reason == "source_exhausted"
+    # a budget that cannot take the second line (11 tokens each): the walk is
+    # budget-constrained
+    eng.sawtooth._turn_recall_budget = lambda marks: 15
+    _finalize(eng, pool)
+    assert eng.sawtooth._last_recall_stop_reason == "budget_filled"
+
+
+# --- store read outcomes at publish: skip vs fail (PLAN-FIX3-r3 §3.5) ----------------
+
+def test_missing_or_deleted_row_is_skipped_and_selection_continues(cleanup, tmp_path):
+    """A candidate revoked/deleted between capture and publish (row absent at
+    the streaming read) is EXCLUDED and the walk continues to the next."""
+    eng = cleanup(_engine(tmp_path, name="deleted.db"))
+    _do_rebuild(eng, [{"role": "user", "content": "current question"}])
+    cands = [_cand("user_message", "ev1", "ALPHA one", score=1.0),
+             _cand("user_message", "ev2", "BRAVO two", score=0.9),
+             _cand("user_message", "ev3", "CHARLIE three", score=0.8)]
+    pool = _build(eng, "q", cands)
+    conn = sqlite3.connect(eng.store.db_path)
+    try:
+        conn.execute("DELETE FROM events WHERE id='ev2'")
+        conn.commit()
+    finally:
+        conn.close()
+    packet = _publish(eng, pool)
+    assert [r.event_id for r in packet.refs] == ["ev1", "ev3"]
+
+
+def test_type_or_size_mismatch_row_is_skipped(cleanup, tmp_path):
+    """A row whose `type`/`size` no longer matches the capture snapshot is
+    excluded and the walk continues (the invariant breach is never published)."""
+    eng = cleanup(_engine(tmp_path, name="mismatch.db"))
+    _do_rebuild(eng, [{"role": "user", "content": "current question"}])
+    cands = [_cand("user_message", "ev1", "ALPHA one", score=1.0),
+             _cand("user_message", "ev2", "BRAVO two", score=0.9),
+             _cand("user_message", "ev3", "CHARLIE three", score=0.8)]
+    pool = _build(eng, "q", cands)
+    conn = sqlite3.connect(eng.store.db_path)
+    try:
+        # ev2: content changed (size mismatch) AND type changed
+        conn.execute("UPDATE events SET content='BRAVO-two-changed', "
+                     "type='assistant_message' WHERE id='ev2'")
+        conn.commit()
+    finally:
+        conn.close()
+    packet = _publish(eng, pool)
+    assert [r.event_id for r in packet.refs] == ["ev1", "ev3"]
+
+
+def test_fetch_error_fails_publish_not_empty(cleanup, tmp_path):
+    """A store fetch I/O error during the streaming selection is NOT an empty
+    result: `_publish_prepared` returns False (fail publish, tail-only) and is
+    traced as `failure`, never as an exhaustion."""
+    from test_dedup_context_cycle import _Gate, _turn_context
+    eng = cleanup(_engine(tmp_path, name="fetcherr.db"))
+    _do_rebuild(eng, [{"role": "user", "content": "current question"}])
+    cands = [_cand("user_message", "ev1", "ALPHA one", score=1.0),
+             _cand("user_message", "ev2", "BRAVO two", score=0.9)]
+    pool = _build(eng, "q", cands)
+
+    def boom(_ids):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    eng.store.fetch_events_by_ids = boom
+    ok = eng._publish_prepared(_Gate(), _turn_context(eng), "query",
+                               pool, eng._prepare_generation)
+    assert ok is False
+    assert eng._prepared_packet is None
+    assert all(t.get("stop_reason") == "failure" for t in _publish_traces(eng))
+
+
+def test_generation_mismatch_discards_stale_selection(cleanup, tmp_path):
+    """A generation bump (new admission / reset) between capture and publish
+    discards the old selection: no publish, no packet, nothing late."""
+    from test_dedup_context_cycle import _Gate, _turn_context
+    eng = cleanup(_engine(tmp_path, name="genmm.db"))
+    _do_rebuild(eng, [{"role": "user", "content": "current question"}])
+    cands = [_cand("user_message", "ev1", "ALPHA one", score=1.0)]
+    pool = _build(eng, "q", cands)
+    generation = eng._prepare_generation
+    eng._prepare_generation += 1                       # superseded admission
+    ok = eng._publish_prepared(_Gate(), _turn_context(eng), "query",
+                               pool, generation)
+    assert ok is False
+    assert eng._prepared_packet is None

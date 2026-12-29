@@ -106,12 +106,14 @@ _C10_TURN_STATUSES = frozenset({"completed", "failed", "interrupted", "cancelled
 
 class _SpeculativeBuild(NamedTuple):
     """WEFTCTX-07: ONE in-memory speculative build slot (built at admission,
-    published post-COMMITTED). WEFTCTX-08 + BUGFIX fix2: the build is the heavy
-    half of the inline recall operation -- retrieval + ranking ONLY (`query` is
-    the CURRENT user message); `pool` is the bounded ranked candidate pool
-    retained until publish, where the ONE selection/budget fill runs
-    (`_publish_prepared` -> sawtooth `_recall_finalize`). The slot dies with the
-    publish -- the pool never reaches the packet nor the N+1 render.
+    published post-COMMITTED). WEFTCTX-08 + BUGFIX fix2/fix3: the build is the
+    heavy half of the inline recall operation -- retrieval + ranking ONLY
+    (`query` is the CURRENT user message); `pool` is the ranked candidate
+    METADATA retained until publish -- `((event_id, score, type, size), ...)`,
+    NO content held in memory (owner decision 2026-12-29); the ONE
+    selection/budget fill runs at publish from store reads
+    (`_publish_prepared` -> sawtooth `_recall_finalize`). The slot dies with
+    the publish -- the metadata never reaches the packet nor the N+1 render.
     `generation` is the admission generation the build was launched under -- a
     bump (new admission, session reset/end) invalidates the result and it is
     never published."""
@@ -1353,18 +1355,21 @@ class WeftCore:
     def _run_recall_build(self, query: str, skip_tail_dedup: bool
                           ) -> Optional[Tuple[Any, ...]]:
         """WEFTCTX-08 REQ-08-01/02 + BUGFIX prefetch-recall-visibility-prefilter
-        (fix2): the background prefetch build is the heavy half of the inline
-        recall operation over the CURRENT user message (query = the message of
-        turn N): retrieval + ranking ONLY (sawtooth `_recall_candidate_pool`) --
-        NO prompt-dependent filter and NO budget fill at capture; candidates are
-        never dropped irrevocably there. The ONE selection/fill runs at publish
-        (`_publish_prepared` -> sawtooth `_recall_finalize`): the publish-time
-        visibility view (P1 + shown overrides, incl. turn N's own, cold-restore
-        aware), the DB64 committed-tail exclusion, the ledger, same-text and
-        `id=`-marker filters apply to the WHOLE ranked pool BEFORE the single
-        budget fill -- the SAME shared helper inline uses.
+        (fix2/fix3): the background prefetch build is the heavy half of the
+        inline recall operation over the CURRENT user message (query = the
+        message of turn N): retrieval + ranking ONLY (sawtooth
+        `_recall_candidate_pool`) -- NO prompt-dependent filter and NO budget
+        fill at capture. The WHOLE ranked list is retained as compact
+        METADATA `(event_id, score, type, size)` -- NO content in memory, NO
+        prefix cut (the 201st candidate stays selectable); ratio=0 /
+        budget<=0 -> the cheap guard skips the heavy gather entirely. The ONE
+        selection/fill runs at publish (`_publish_prepared` -> sawtooth
+        `_recall_finalize`): the publish-time visibility view (P1 + shown
+        overrides, incl. turn N's own, cold-restore aware), the DB64
+        committed-tail exclusion, the ledger, same-text and `id=`-marker
+        filters + ONE stateful budget fill over small ranked-order store reads.
 
-        Returns the bounded ranked candidate pool (retained until publish,
+        Returns the ranked candidate metadata (retained until publish,
         in-memory only) or None when the sawtooth watermarks are invalid (the
         sawtooth is disabled for the session; a packet could never be
         claimed). No durable write; the callers own the generation re-check and
@@ -1390,37 +1395,53 @@ class WeftCore:
         lock, with the generation re-check: a restart never resurrects a late
         packet. True when the packet is published.
 
-        BUGFIX prefetch-recall-visibility-prefilter (fix2): the ONE final
+        BUGFIX prefetch-recall-visibility-prefilter (fix2/fix3): the ONE final
         selection happens HERE -- after COMMITTED turn N, BEFORE
-        prepare/CAS: sawtooth `_recall_finalize` applies the publish-time
-        visibility view + the DB64 exclusion + the ledger/same-text/`id=`
-        filters to the WHOLE ranked pool and fills the budget ONCE from the head
-        of the ranked list (the shared inline helper). Only this final confirmed
-        set enters the packet; the N+1 render adds nothing."""
+        prepare/CAS. `pool` is the ranked candidate METADATA from the capture
+        (`(event_id, score, type, size)`, no content): under the SHORT
+        `_lifecycle_lock` an immutable snapshot is taken (frozen visibility
+        view, marks/budget, ledger state, generation) together with the DB64
+        committed-tail `recent_ids`; the heavy half (store content reads in
+        small ranked-order batches, filters, the ONE stateful fill -- sawtooth
+        `_recall_finalize`/`_select_fill_stream`) runs OUTSIDE the lock on that
+        snapshot; generation/session/cycle are re-checked under the lock before
+        `mark_prepared`. Only this final confirmed set enters the packet; the
+        N+1 render adds nothing."""
         # WEFTCTX-07: protected-tail exclusion against the COMMITTED-head
         # window. The speculative gather ran at admission (stale tail window,
         # dedup skipped there), so the exclusion happens HERE -- exactly the
         # window the post-commit job would have deduped against. For the
-        # post-commit job the gather already deduped: a no-op. BUGFIX fix2:
-        # `recent_ids` excludes from the WHOLE pool BEFORE the single fill --
-        # an excluded id can never return through selection or render.
+        # post-commit job the gather already deduped: a no-op. BUGFIX fix3:
+        # DB64 FAIL-CLOSED (PLAN-FIX3-r3 §5): a failed `get_recent_events`
+        # read is NOT an empty exclusion set -- warning + False, no
+        # mark_prepared/CAS, tail-only (the existing post-commit
+        # retry/fallback may still run; if it fails too, no packet).
         try:
-            recent_ids = {ev.get("id") for ev in
-                          (self.store.get_recent_events(
-                              self.session_id,
-                              limit=self.config.get("protected_tail_turns")) or [])
-                          if ev.get("id")}
+            with self._lifecycle_lock:
+                snapshot = self.sawtooth._publish_snapshot()
+                recent_ids = {ev.get("id") for ev in
+                              (self.store.get_recent_events(
+                                  self.session_id,
+                                  limit=self.config.get("protected_tail_turns")) or [])
+                              if ev.get("id")}
         except Exception as e:
             logger.warning(f"weftctx: publish-time tail dedup failed: {e}")
-            recent_ids = set()
-        # BUGFIX fix2: the ONE final selection at publish (the visibility view,
-        # DB64 exclusion, ledger, same-text and `id=`-marker filters over the
-        # whole pool + ONE budget fill from the head -- the shared inline
-        # helper). Fail closed: without a final set there is nothing to publish.
+            self.sawtooth._trace_event("c6a_prefetch_publish",
+                                       {"stop_reason": "failure",
+                                        "reason": "db64_read_error"})
+            return False
+        # BUGFIX fix3: the ONE final selection at publish -- heavy store reads
+        # and the shared stateful fill OUTSIDE the lock on the snapshot. An
+        # I/O/fetch error is NOT an empty result: fail the publish (a
+        # typed fallback stays tail-only).
         try:
-            lines, events = self.sawtooth._recall_finalize(pool, exclude_ids=recent_ids)
+            lines, events = self.sawtooth._recall_finalize(
+                pool, exclude_ids=recent_ids, snapshot=snapshot)
         except Exception as e:
             logger.warning(f"weftctx: publish-time recall finalize failed: {e}")
+            self.sawtooth._trace_event("c6a_prefetch_publish",
+                                       {"stop_reason": "failure",
+                                        "reason": "finalize_error"})
             return False
         cycle = self.sawtooth.cycle
         snap2 = self.store.load_admission_state(
@@ -1445,10 +1466,25 @@ class WeftCore:
             return False
         # Durable claim + publish under the lock, with the generation re-check:
         # an admission that landed after the retrieval discards this result.
+        # BUGFIX fix3 (PLAN-FIX3-r3 §7): the snapshot's session/cycle must
+        # still be current too -- a stale selection is discarded, never
+        # mutated into the new cycle; the ACL/forget revisions stay validated
+        # by the existing store CAS at confirm (the engine tracks no revision
+        # axis of its own).
         with self._lifecycle_lock:
             if generation != self._prepare_generation:
                 logger.info(f"weftctx: prepare-job for ordinal {tc.admission_ordinal} "
                             f"superseded before publish -- result discarded")
+                return False
+            cycle_now = self.sawtooth.cycle
+            if (snapshot.get("session_id") != self.session_id
+                    or snapshot.get("cycle_id") !=
+                    (int(cycle_now["cycle_id"]) if cycle_now else None)):
+                logger.info(f"weftctx: prepare-job for ordinal {tc.admission_ordinal} "
+                            f"snapshot stale at publish -- result discarded")
+                self.sawtooth._trace_event("c6a_prefetch_publish",
+                                           {"stop_reason": "incomplete",
+                                            "reason": "stale_snapshot"})
                 return False
             try:
                 if not gate.mark_prepared(tc.admission_ordinal,
@@ -1459,6 +1495,13 @@ class WeftCore:
                 logger.warning(f"weftctx: prepare-job failed: {e}")
                 return False
             self._prepared_packet = packet
+        # BUGFIX fix3: the selection trace -- the stop reason of the ONE final
+        # selection (`budget_filled`/`source_exhausted` normally; the defensive
+        # `incomplete` and the failure paths are traced separately above and
+        # never as an exhaustion) + the proposed/selected counters.
+        self.sawtooth._trace_event("c6a_prefetch_publish", {
+            "stop_reason": self.sawtooth._last_recall_stop_reason,
+            "candidate_refs": len(pool), "selected_refs": len(lines)})
         logger.info(f"weftctx: prepare-job done for committed turn "
                     f"uid={tc.durable_uid} ordinal={tc.admission_ordinal} "
                     f"refs={len(packet.refs)} heavy_done={packet.heavy_done}")
