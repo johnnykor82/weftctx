@@ -2373,12 +2373,20 @@ class WeftCore:
                             if (self._active_turn_start_index is not None and
                                     msg_idx >= self._active_turn_start_index):
                                 self._active_turn_event_ids.add(existing_id)
-                                # FIX-2: pin the CURRENT turn's user-message id
-                                # (post-ingest identity for the anchor snapshot;
-                                # last user event at/after the active turn's
-                                # position -- never a text match, never another
-                                # turn's event).
-                                if ev.get("role") == "user" and self._trusted_turn is not None:
+                                # FIX-2/FIX-3: pin the ADMITTED occurrence's id
+                                # -- the event of the incoming message itself
+                                # (its buffer position, set by _bind_native_turn
+                                # before ingest). A later host-generated
+                                # synthetic continuation of the SAME logical
+                                # turn must NOT overwrite the pin: it has a
+                                # later msg_idx, and when it even reuses the
+                                # incoming uid the position scan may land on
+                                # it -- a proven pin is never rewritten within
+                                # the turn (reset happens only with the trusted
+                                # turn lifecycle).
+                                if (msg_idx == self._active_turn_start_index
+                                        and ev.get("role") == "user"
+                                        and self._trusted_turn_anchor_event_id is None):
                                     self._trusted_turn_anchor_event_id = existing_id
                             if (ev["type"] == "tool_call" and ev.get("tool_call_id")
                                     and existing_id in self._legacy_tool_calls):
@@ -2399,8 +2407,11 @@ class WeftCore:
                         if (self._active_turn_start_index is not None and
                                 msg_idx >= self._active_turn_start_index):
                             self._active_turn_event_ids.add(event_id)
-                            # FIX-2: see the existing_id branch above.
-                            if ev.get("role") == "user" and self._trusted_turn is not None:
+                            # FIX-2/FIX-3: see the existing_id branch above --
+                            # only the admitted occurrence's own position pins.
+                            if (msg_idx == self._active_turn_start_index
+                                    and ev.get("role") == "user"
+                                    and self._trusted_turn_anchor_event_id is None):
                                 self._trusted_turn_anchor_event_id = event_id
                         if not inserted:
                             continue
@@ -2736,23 +2747,33 @@ class WeftCore:
         logger.info(f"Context assembled. Output messages: {len(final_messages)}")
         return final_messages
 
-    def _anchor_user_snapshot(self, n: int) -> List[Dict[str, Any]]:
+    def _anchor_user_snapshot(self, n: int,
+                              before_id: Optional[str] = None) -> List[Dict[str, Any]]:
         """FIX-1 query anchor: a bounded, session-scoped selection of the last
         `n` role=user events of the CURRENT session, chronological. Independent
         of the protected_tail window (a long agentic turn can push the recent
         user replies out of it) and of `recent_events` (which the classifier
         and dependency bonuses keep for themselves). Returns [] on failure --
-        the anchor then degrades to the current message only."""
+        the anchor then degrades to the current message only.
+
+        FIX-3: `before_id` bounds the window to the user events STRICTLY
+        BEFORE the admitted occurrence (ingest order, rowid): a later
+        host-generated synthetic continuation of the same logical turn is not
+        a previous user reply and must not enter the anchor silently."""
         if n <= 0 or not self.session_id:
             return []
+        sql = ("SELECT id, role, content FROM events"
+               " WHERE session_id=? AND role='user'")
+        params: List[Any] = [self.session_id]
+        if before_id:
+            sql += " AND rowid < (SELECT rowid FROM events WHERE id=?)"
+            params.append(before_id)
+        sql += " ORDER BY timestamp DESC, rowid DESC LIMIT ?"
+        params.append(int(n))
         try:
             conn = self.store._get_connection()
             try:
-                rows = conn.execute(
-                    "SELECT id, role, content FROM events"
-                    " WHERE session_id=? AND role='user'"
-                    " ORDER BY timestamp DESC, rowid DESC LIMIT ?",
-                    (self.session_id, int(n))).fetchall()
+                rows = conn.execute(sql, params).fetchall()
             finally:
                 conn.close()
         except Exception as e:
@@ -2867,16 +2888,17 @@ class WeftCore:
         anchor_events = None
         if anchor_n > 0 and (anchor_weight > 0.0
                              or bool(self.config.get("fallback_clean_query_enabled"))):
-            anchor_events = self._anchor_user_snapshot(anchor_n)
-            if anchor_events:
-                # FIX-2: the producer's pinned id (post-commit prepare-job)
-                # wins; the live active-turn tracking covers the in-request
-                # gathers; unknown identity -> no exclusion (never a text
-                # match, never another turn's newest event).
-                current_id = anchor_current_event_id or self._anchor_current_event_id()
-                if current_id:
-                    anchor_events = [ev for ev in anchor_events
-                                     if ev.get("id") != current_id]
+            # FIX-2/FIX-3: identity resolution FIRST -- the producer's pinned
+            # admitted-occurrence id wins; the live active-turn tracking is
+            # the in-request fallback; unknown identity -> no bound (never a
+            # text match, never another turn's newest event). The snapshot
+            # keeps only the user events strictly BEFORE the occurrence: the
+            # occurrence itself and any later continuation of the same
+            # logical turn stay out of the previous anchor.
+            current_id = (anchor_current_event_id
+                          or self._trusted_turn_anchor_event_id
+                          or self._anchor_current_event_id())
+            anchor_events = self._anchor_user_snapshot(anchor_n, before_id=current_id)
 
         router_input = router.RouterInput(
             message=current_user_message,

@@ -605,9 +605,9 @@ def test_gather_excludes_current_event_by_identity_post_ingest(monkeypatch, tmp_
     inputs = _record_inputs(monkeypatch, eng)
     eng._gather_retrieval("now", skip_tail_dedup=True)
     anchor = inputs[0].anchor_events
-    # LIMIT-3 window post-ingest is [u2, u3, cur]; excluding "cur" by identity
-    # leaves the last N-1 history events -- u1 is older than the window.
-    assert [ev["id"] for ev in anchor] == ["u2", "u3"]
+    # FIX-3: the window is bounded STRICTLY BEFORE "cur" -- the last 3 user
+    # events preceding it are u1, u2, u3 ("cur" itself never enters).
+    assert [ev["id"] for ev in anchor] == ["u1", "u2", "u3"]
     text = eng.context_router._build_user_anchor(inputs[0], 3)
     assert text == "Да\nДа\nnow"          # identical history kept, current once
 
@@ -825,3 +825,150 @@ def test_post_commit_job_excludes_current_only_by_identity(tmp_path):
     assert [ev["content"] for ev in primary.anchor_events] == ["topic", "Да"]
     text = eng.context_router._build_user_anchor(primary, 3)
     assert text == "topic\nДа\nДа"
+
+
+# --- core: FIX-3 the pin is the ADMITTED occurrence, not the newest user event ----------
+
+def _continuation_buffer(history, continuation_uid):
+    """The host-generated synthetic continuation shape pinned by
+    tests/unit/test_native_turn_exclusion.py: assistant tool_calls + tool
+    result + a synthetic user line appended to the SAME logical turn."""
+    return history + [
+        {"role": "assistant", "tool_calls": [
+            {"id": "c1", "function": {"name": "context_search", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "retrieved result"},
+        {"role": "user", "content": "host-generated continuation",
+         "message_uid": continuation_uid},
+    ]
+
+
+def _run_queued(executor, index=-1):
+    fn, args, _kwargs = executor.tasks[index]
+    fn(*args)
+
+
+def test_native_continuation_keeps_admitted_pin_and_excludes_it_from_anchor(tmp_path):
+    """Dot's blocker: a second native select_context of the SAME turn (same
+    incoming uid) with a synthetic user continuation appended must NOT move
+    the pin -- it stays the admitted "now" event; the post-commit job's
+    snapshot excludes the admitted occurrence AND the continuation."""
+    eng, executor = _native_engine(tmp_path, "cont.db")
+    history = [
+        {"role": "user", "content": "first topic"},
+        {"role": "assistant", "content": "answer 1"},
+        {"role": "user", "content": "second topic"},
+        {"role": "user", "content": "now", "message_uid": "u-now"},
+    ]
+    incoming = copy.deepcopy(history[-1])
+    request = [{"role": "system", "content": "sys"}] + copy.deepcopy(history)
+    eng.select_context(request, conversation_messages=copy.deepcopy(history),
+                       incoming_message=copy.deepcopy(incoming),
+                       budget_tokens=WINDOW,
+                       trusted_admission={"source_mode": "explicit_text", "turn_id": "t1"})
+    admitted_id = _latest_user_event_id(eng)
+    assert eng._trusted_turn_anchor_event_id == admitted_id
+
+    # the same logical turn continues: same incoming uid, buffer extended
+    messages = _continuation_buffer(history, "synthetic")
+    request2 = [{"role": "system", "content": "sys"}] + copy.deepcopy(messages)
+    eng.select_context(request2, conversation_messages=copy.deepcopy(messages),
+                       incoming_message=copy.deepcopy(incoming),
+                       budget_tokens=WINDOW,
+                       trusted_admission={"source_mode": "explicit_text", "turn_id": "t1"})
+    # the synthetic continuation must NOT overwrite the admitted pin
+    assert eng._trusted_turn_anchor_event_id == admitted_id
+
+    from weftctx_plugin.weftctx.router import RouterResult
+    inputs = []
+
+    def run(inp):
+        inputs.append(inp)
+        return RouterResult(intent="general", signals={}, query="",
+                            candidates_retrieved=0, candidates_selected=[])
+
+    eng.context_router.run = run
+    eng.on_turn_complete(messages + [{"role": "assistant", "content": "answer 2"}],
+                         turn_status="completed", turn_saved=True)
+    # speculative (queued at admission, never ready) + the post-commit job
+    assert len(executor.tasks) == 2
+    assert executor.tasks[-1][0] == eng._run_prepare_job
+    _run_queued(executor)
+
+    primary = inputs[0]
+    ids = {ev["id"] for ev in primary.anchor_events}
+    assert admitted_id not in ids                    # current excluded by identity
+    assert [ev["content"] for ev in primary.anchor_events] == ["first topic", "second topic"]
+    text = eng.context_router._build_user_anchor(primary, 3)
+    assert text == "first topic\nsecond topic\nnow"  # current once, no continuation
+    assert "host-generated continuation" not in text
+
+
+def test_delayed_speculative_with_continuation_keeps_admitted_pin(tmp_path):
+    """The queued speculative build starting after the continuation ingest
+    still reads the admitted pin: the same anchor, current exactly once."""
+    eng, executor = _native_engine(tmp_path, "spec2.db")
+    history = [
+        {"role": "user", "content": "first topic"},
+        {"role": "assistant", "content": "answer 1"},
+        {"role": "user", "content": "second topic"},
+        {"role": "user", "content": "now", "message_uid": "u-now"},
+    ]
+    incoming = copy.deepcopy(history[-1])
+    request = [{"role": "system", "content": "sys"}] + copy.deepcopy(history)
+    eng.select_context(request, conversation_messages=copy.deepcopy(history),
+                       incoming_message=copy.deepcopy(incoming),
+                       budget_tokens=WINDOW,
+                       trusted_admission={"source_mode": "explicit_text", "turn_id": "t1"})
+    admitted_id = _latest_user_event_id(eng)
+    messages = _continuation_buffer(history, "synthetic")
+    request2 = [{"role": "system", "content": "sys"}] + copy.deepcopy(messages)
+    eng.select_context(request2, conversation_messages=copy.deepcopy(messages),
+                       incoming_message=copy.deepcopy(incoming),
+                       budget_tokens=WINDOW,
+                       trusted_admission={"source_mode": "explicit_text", "turn_id": "t1"})
+    assert eng._trusted_turn_anchor_event_id == admitted_id
+
+    from weftctx_plugin.weftctx.router import RouterResult
+    inputs = []
+
+    def run(inp):
+        inputs.append(inp)
+        return RouterResult(intent="general", signals={}, query="",
+                            candidates_retrieved=0, candidates_selected=[])
+
+    eng.context_router.run = run
+    # the admission-time speculative task runs LATE -- after the continuation
+    _run_queued(executor, 0)
+    assert eng._speculative_build is not None
+    primary = inputs[0]
+    assert admitted_id not in {ev["id"] for ev in primary.anchor_events}
+    assert [ev["content"] for ev in primary.anchor_events] == ["first topic", "second topic"]
+    assert eng.context_router._build_user_anchor(primary, 3) == \
+        "first topic\nsecond topic\nnow"
+
+
+def test_continuation_with_same_uid_as_incoming_does_not_move_pin(tmp_path):
+    """Two user events in one turn where the continuation reuses the incoming
+    uid: the position match still pins the admitted occurrence (the FIRST
+    match of _bind_native_turn), the continuation never replaces it."""
+    eng, executor = _native_engine(tmp_path, "sameuid.db")
+    history = [
+        {"role": "user", "content": "first topic"},
+        {"role": "assistant", "content": "answer 1"},
+        {"role": "user", "content": "second topic"},
+        {"role": "user", "content": "now", "message_uid": "u-now"},
+    ]
+    incoming = copy.deepcopy(history[-1])
+    request = [{"role": "system", "content": "sys"}] + copy.deepcopy(history)
+    eng.select_context(request, conversation_messages=copy.deepcopy(history),
+                       incoming_message=copy.deepcopy(incoming),
+                       budget_tokens=WINDOW,
+                       trusted_admission={"source_mode": "explicit_text", "turn_id": "t1"})
+    admitted_id = _latest_user_event_id(eng)
+    messages = _continuation_buffer(history, "u-now")   # SAME uid
+    request2 = [{"role": "system", "content": "sys"}] + copy.deepcopy(messages)
+    eng.select_context(request2, conversation_messages=copy.deepcopy(messages),
+                       incoming_message=copy.deepcopy(incoming),
+                       budget_tokens=WINDOW,
+                       trusted_admission={"source_mode": "explicit_text", "turn_id": "t1"})
+    assert eng._trusted_turn_anchor_event_id == admitted_id
