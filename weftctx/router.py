@@ -65,6 +65,11 @@ class RouterInput:
     # (last `query_anchor_user_messages` user messages), without the
     # goal/current_step/summary state glue.
     anchor_only: bool = False
+    # FIX-1 anchor snapshot: the core's bounded, session-scoped selection of
+    # the last user events (pure history -- the core removes the current
+    # message's own event when its identity is known). None = no snapshot was
+    # taken (legacy path); the anchor then falls back to recent_events.
+    anchor_events: Optional[List[Dict[str, Any]]] = None
 
 # Previous anchor messages are truncated to this many characters so a long
 # old notification cannot drown the query vector; the current message is
@@ -837,34 +842,42 @@ class ContextRouter:
     def _build_user_anchor(self, inp: RouterInput, n: int) -> str:
         """The last `n` user messages as one anchor text, chronological.
 
+        Source: `inp.anchor_events` — the core's bounded session-scoped
+        snapshot of the last user events (pure history: the core removes the
+        current message's own event when its identity is known). Falls back
+        to recent_events for callers without a snapshot.
+
         The current message enters whole (its [RETRIEVED CONTEXT] block
-        stripped); previous messages come from recent_events (role=user,
-        chronological in the store result) and are truncated to
+        stripped); previous messages are truncated to
         ANCHOR_PREVIOUS_MESSAGE_MAX_CHARS so a long old notification cannot
         drown the vector. An empty current message falls back to the most
-        recent user event. The current message is never duplicated when
-        recent_events already carries it (dedup by event id / normalized
-        text).
+        recent event of the source. Distinct historical events with
+        identical text are NOT deduped here: only the core's identity-based
+        exclusion (known event id, post-ingest stage) removes the current
+        message's own event — an older event equal by text is a real prior
+        utterance and stays.
         """
         if n <= 0:
             return ""
+        source = inp.anchor_events if inp.anchor_events is not None else (inp.recent_events or [])
         msg_clean = _RETRIEVED_PREFIX_RE.sub("", inp.message or "").strip()
+        fallback_latest = False
         if not msg_clean:
-            # Fallback: the most recent user event (recent_events is
-            # chronological; reversed() walks newest-first).
-            for ev in reversed(inp.recent_events or []):
+            # Fallback: the most recent event (chronological source;
+            # reversed() walks newest-first). That event IS the current
+            # message now -- the history walk must not append it a second time.
+            for ev in reversed(source):
                 if ev.get("role") != "user":
                     continue
                 content = _RETRIEVED_PREFIX_RE.sub("", str(ev.get("content") or "")).strip()
                 if content:
                     msg_clean = content
+                    fallback_latest = True
                     break
-        current_key = text_key(msg_clean) if msg_clean else ""
-        seen_ids = set()
-        seen_texts = {current_key} if current_key else set()
         previous: List[str] = []
         take = (n - 1) if msg_clean else n
-        for ev in reversed(inp.recent_events or []):   # newest-first
+        skipped_fallback = False
+        for ev in reversed(source):               # newest-first
             if len(previous) >= take:
                 break
             if ev.get("role") != "user":
@@ -872,12 +885,9 @@ class ContextRouter:
             content = _RETRIEVED_PREFIX_RE.sub("", str(ev.get("content") or "")).strip()
             if not content:
                 continue
-            eid = str(ev.get("id") or "")
-            key = text_key(content)
-            if (eid and eid in seen_ids) or (key and key in seen_texts):
+            if fallback_latest and not skipped_fallback:
+                skipped_fallback = True           # the event entered as current
                 continue
-            seen_ids.add(eid)
-            seen_texts.add(key)
             previous.append(content[:ANCHOR_PREVIOUS_MESSAGE_MAX_CHARS])
         previous.reverse()                        # chronological order
         parts = previous + ([msg_clean] if msg_clean else [])
@@ -886,14 +896,42 @@ class ContextRouter:
     def _build_state_text(self, inp: RouterInput) -> str:
         """State part of the weighted query: goal + current_step +
         last_tool_output_summary. CLARIFICATION entities stay out — in the
-        weighted mode the anchor is the user's own words."""
+        weighted mode the anchor is the user's own words. Missing/None fields
+        are skipped BEFORE any str() conversion: `str(None)` would put the
+        literal "None" into the state vector."""
         state = inp.execution_state or {}
-        parts = [
-            state.get("goal", ""),
-            state.get("current_step", ""),
-            state.get("last_tool_output_summary", ""),
-        ]
-        return " ".join(filter(None, (str(p).strip() for p in parts))).strip()
+        parts = []
+        for key in ("goal", "current_step", "last_tool_output_summary"):
+            value = state.get(key)
+            if value is None:
+                continue
+            text = str(value).strip()
+            if text:
+                parts.append(text)
+        return " ".join(parts)
+
+    @staticmethod
+    def _unit(vec) -> Optional[List[float]]:
+        """Unit-length copy of `vec`; missing or zero-norm → None (absent)."""
+        if not vec:
+            return None
+        norm = math.sqrt(sum(x * x for x in vec))
+        if norm <= 0:
+            return None
+        return [x / norm for x in vec]
+
+    def _embed_one(self, text: str) -> Optional[List[float]]:
+        """Single-text embedding through the batch API (same provider,
+        breaker and validation); empty text or failure → None."""
+        if not text or not text.strip():
+            return None
+        try:
+            embs = self.indexer.get_embeddings_batch(
+                [text], read_timeout=index.QUERY_READ_TIMEOUT)
+        except Exception as e:
+            logger.warning(f"Query embedding failed: {e}")
+            return None
+        return embs[0] if embs else None
 
     def _weighted_query_vector(self, user_text: str, state_text: str,
                                weight: float) -> Optional[List[float]]:
@@ -902,7 +940,20 @@ class ContextRouter:
         grow). A component that is missing or has zero norm counts as absent
         (the other component's vector is used); both absent → None and
         retrieval is skipped. The result is renormalized for consistency;
-        cosine KNN does not depend on the scale."""
+        cosine KNN does not depend on the scale.
+
+        FIX-1 (w=1): the state must not influence the vector AT ALL — it is
+        not sent to the provider, so a provider that rejects the second text
+        cannot sink the valid user vector with it. The state fallback then
+        applies only through the agreed empty-component rule (user text
+        absent/zero-norm)."""
+        if weight >= 1.0 and user_text and user_text.strip():
+            u = self._unit(self._embed_one(user_text))
+            if u is not None:
+                return u
+            # Empty-component rule: the user component is absent/zero-norm →
+            # the state vector is used.
+            return self._unit(self._embed_one(state_text))
         try:
             embs = self.indexer.get_embeddings_batch(
                 [user_text, state_text], read_timeout=index.QUERY_READ_TIMEOUT)
@@ -910,17 +961,8 @@ class ContextRouter:
             logger.warning(f"Weighted query embeddings failed: {e}")
             return None
 
-        def unit(vec):
-            if not vec:
-                return None
-            norm = math.sqrt(sum(x * x for x in vec))
-            if norm <= 0:
-                return None
-            return [x / norm for x in vec]
-
-        user_emb = embs[0] if len(embs) > 0 else None
-        state_emb = embs[1] if len(embs) > 1 else None
-        u, s = unit(user_emb), unit(state_emb)
+        u = self._unit(embs[0] if len(embs) > 0 else None)
+        s = self._unit(embs[1] if len(embs) > 1 else None)
         if u is None and s is None:
             return None
         if u is None:

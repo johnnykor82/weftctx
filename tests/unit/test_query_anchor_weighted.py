@@ -123,12 +123,34 @@ def test_anchor_takes_last_n_user_messages_chronological():
     assert anchor == "second old\nthird old\nnow"
 
 
-def test_anchor_current_message_entered_exactly_once():
+def test_anchor_keeps_distinct_history_events_with_same_text():
+    """FIX-1: distinct historical events with identical text are real prior
+    utterances -- the router never dedups them by text. Removing the current
+    message's own event is the core's identity-based job (post-ingest stage),
+    covered at the core level below."""
     router = _router()
-    recent = [_uevent("e8", "older topic"), _uevent("e9", "ping now")]
-    anchor = router._build_user_anchor(_inp("ping now", recent=recent), 3)
-    assert anchor.count("ping now") == 1
-    assert "older topic" in anchor
+    recent = [_uevent("u1", "older topic"), _uevent("u2", "Да"), _uevent("u3", "Да")]
+    anchor = router._build_user_anchor(_inp("now", recent=recent), 3)
+    assert anchor == "Да\nДа\nnow"
+
+
+def test_anchor_prefers_core_snapshot_over_recent_events():
+    router = _router()
+    inp = _inp("now", recent=[_uevent("x9", "tail noise")])
+    inp.anchor_events = [{"id": "a1", "role": "user", "content": "hist1"},
+                         {"id": "a2", "role": "user", "content": "hist2"}]
+    assert router._build_user_anchor(inp, 3) == "hist1\nhist2\nnow"
+
+
+def test_state_text_skips_none_fields():
+    """FIX-1: str(None)=="None" must never reach the state vector."""
+    router = _router()
+    cold = {"goal": "", "current_step": "", "last_tool_output_summary": None}
+    assert router._build_state_text(_inp(state=cold)) == ""
+    assert router._build_state_text(
+        _inp(state={"goal": "g", "last_tool_output_summary": None})) == "g"
+    full = {"goal": "g", "current_step": "s", "last_tool_output_summary": "sum"}
+    assert router._build_state_text(_inp(state=full)) == "g s sum"
 
 
 def test_anchor_strips_retrieved_context_blocks():
@@ -178,6 +200,33 @@ def test_weighted_vector_mixes_normalized_embeddings():
 def test_weight_one_ignores_state_vector():
     idx = _FakeIndexer(embeddings={"u": [3.0, 0.0], "s": [0.0, 4.0]})
     assert _router(idx)._weighted_query_vector("u", "s", 1.0) == pytest.approx([1.0, 0.0])
+
+
+class _RejectingSecondTextIndexer(_FakeIndexer):
+    """Provider that answers a single-text request but rejects any batch
+    carrying a second text (a rejected second input sinks the whole list)."""
+
+    def get_embeddings_batch(self, texts, read_timeout=None):
+        self.embed_batches.append(list(texts))
+        if len(texts) > 1:
+            return [None] * len(texts)
+        return [self._embeddings.get(texts[0])]
+
+
+def test_w1_does_not_send_state_to_provider():
+    """FIX-1: at w=1 the state must not reach the provider at all -- a
+    provider rejecting the second text cannot sink the valid user vector."""
+    idx = _RejectingSecondTextIndexer(embeddings={"now": [3.0, 0.0]})
+    vec = _router(idx)._weighted_query_vector("now", "OLD STATE", 1.0)
+    assert vec == pytest.approx([1.0, 0.0])
+    assert idx.embed_batches == [["now"]]        # state never in a request
+
+
+def test_w1_falls_back_to_state_only_when_user_component_absent():
+    idx = _RejectingSecondTextIndexer(embeddings={"s": [0.0, 2.0]})   # "now" -> None
+    vec = _router(idx)._weighted_query_vector("now", "s", 1.0)
+    assert vec == pytest.approx([0.0, 1.0])
+    assert idx.embed_batches == [["now"], ["s"]]  # one call per present component
 
 
 def test_weighted_vector_falls_back_to_present_component():
@@ -283,6 +332,18 @@ def test_weighted_mode_empty_user_anchor_uses_state_vector_only():
     assert rerank_queries == ["g"]
 
 
+def test_weighted_mode_cold_state_has_no_none_text():
+    """FIX-1: the default cold state (summary=None) must produce an EMPTY
+    state text, not the literal "None": the vector is the user anchor alone."""
+    idx = _FakeIndexer(embeddings={"now": [1.0, 0.0]},
+                       results=[{"event_id": "e1", "similarity": 0.9}])
+    cold = {"goal": "", "current_step": "", "last_tool_output_summary": None}
+    router, result, rerank_queries = _weighted_setup(idx, state=cold, message="now")
+    assert idx.embed_batches[0] == ["now", ""]     # state text is empty, not "None"
+    assert idx.vector_searches[0][0] == pytest.approx([1.0, 0.0])
+    assert rerank_queries == ["now"]
+
+
 def test_weighted_mode_both_components_empty_skips_retrieval():
     idx = _FakeIndexer()
     router, result, rerank_queries = _weighted_setup(idx, state={}, message="")
@@ -325,7 +386,7 @@ WINDOW = 20000
 T = 1_700_000_000.0
 
 
-def _engine(tmp_path, **overrides):
+def _engine(tmp_path, name="anchor.db", **overrides):
     values = {
         "assembly_mode": "sawtooth", "pass_through_overhead_initial": 0,
         "llm_enrichment_enabled": False, "reranker_enabled": True,
@@ -343,8 +404,8 @@ def _engine(tmp_path, **overrides):
     }
     cfg = PluginConfig(values)
     cfg._config.update(values)
-    eng = WeftCore(db_path=str(tmp_path / "anchor.db"), config=cfg)
-    eng.observability.trace_path = str(tmp_path / "anchor.db") + ".trace.jsonl"
+    eng = WeftCore(db_path=str(tmp_path / name), config=cfg)
+    eng.observability.trace_path = str(tmp_path / name) + ".trace.jsonl"
     eng.indexer.get_embedding = lambda text: None
     eng.indexer.get_embeddings_batch = lambda texts: [None] * len(texts)
     eng.context_length = WINDOW
@@ -471,3 +532,133 @@ def test_clean_query_disabled_means_no_second_pass(monkeypatch, tmp_path):
     _rr, _deduped, _protected = eng._gather_retrieval("q", skip_tail_dedup=True)
     assert calls["search"] == 1                   # primary only
     assert len(rerank_queries) == 1               # the pipeline still reranks
+
+# --- core: FIX-1 anchor snapshot (real store) -------------------------------------------
+
+def _user_event(eng, eid, content, ts):
+    eng.store.add_event(eng.session_id, f"seg_{eng.session_id}_1", "user_message",
+                        "user", content, event_id=eid, timestamp=ts)
+
+
+def _record_inputs(monkeypatch, eng, result=None):
+    """Spy on context_router.run; records every RouterInput."""
+    from weftctx_plugin.weftctx.router import RouterResult
+    inputs = []
+
+    def run(inp):
+        inputs.append(inp)
+        if result is not None:
+            return result
+        return RouterResult(intent="general", signals={}, query="",
+                            candidates_retrieved=0, candidates_selected=[])
+
+    monkeypatch.setattr(eng.context_router, "run", run)
+    return inputs
+
+
+def test_anchor_snapshot_sees_user_messages_beyond_tail_window(monkeypatch, tmp_path):
+    """FIX-1 counterexample: `first topic`, `second topic`, then 70 tool/
+    assistant events, current `now`, N=3 -- the anchor still finds the user
+    replies (the protected_tail window is all tool events there)."""
+    eng = _engine(tmp_path, name="beyond.db",
+                  query_anchor_user_messages=3, query_user_weight=0.7)
+    _user_event(eng, "u1", "first topic", "2026-12-29 09:00:00")
+    _user_event(eng, "u2", "second topic", "2026-12-29 09:00:01")
+    _user_event(eng, "u3", "third topic", "2026-12-29 09:00:02")
+    for i in range(70):
+        eng.store.add_event(eng.session_id, f"seg_{eng.session_id}_1",
+                            "tool_output", "tool", f"tool {i} " + "z" * 40,
+                            event_id=f"t{i}", timestamp=f"2026-12-29 10:00:{i:02d}")
+    inputs = _record_inputs(monkeypatch, eng)
+    eng._gather_retrieval("now", skip_tail_dedup=True)
+    anchor = inputs[0].anchor_events
+    # exactly the last 3 user events, chronological, no tool events
+    assert [ev["id"] for ev in anchor] == ["u1", "u2", "u3"]
+    assert all(ev["role"] == "user" for ev in anchor)
+    # the router builds the anchor text from the snapshot (pure history here):
+    # last N-1 history + current
+    text = eng.context_router._build_user_anchor(inputs[0], 3)
+    assert text == "second topic\nthird topic\nnow"
+
+
+def test_anchor_snapshot_is_session_scoped(monkeypatch, tmp_path):
+    eng = _engine(tmp_path, name="scope.db", query_anchor_user_messages=2)
+    _user_event(eng, "u1", "mine one", "2026-12-29 09:00:00")
+    _user_event(eng, "u2", "mine two", "2026-12-29 09:00:01")
+    eng.store.add_event("other-session", "seg_other_1", "user_message", "user",
+                        "foreign", event_id="f1", timestamp="2026-12-29 09:00:02")
+    snapshot = eng._anchor_user_snapshot(5)
+    assert [ev["id"] for ev in snapshot] == ["u1", "u2"]
+
+
+def test_gather_excludes_current_event_by_identity_post_ingest(monkeypatch, tmp_path):
+    """Post-ingest stage: the current message was just stored (its id is
+    tracked for the active native turn) -- the snapshot drops THAT event by
+    identity; identical-text history (u2/u3 "Да") is kept."""
+    eng = _engine(tmp_path, name="post.db",
+                  query_anchor_user_messages=3, query_user_weight=0.7)
+    _user_event(eng, "u1", "older topic", "2026-12-29 09:00:00")
+    _user_event(eng, "u2", "Да", "2026-12-29 09:00:01")
+    _user_event(eng, "u3", "Да", "2026-12-29 09:00:02")
+    _user_event(eng, "cur", "now", "2026-12-29 09:00:03")   # just ingested
+    eng._active_turn_event_ids = {"cur"}
+    inputs = _record_inputs(monkeypatch, eng)
+    eng._gather_retrieval("now", skip_tail_dedup=True)
+    anchor = inputs[0].anchor_events
+    # LIMIT-3 window post-ingest is [u2, u3, cur]; excluding "cur" by identity
+    # leaves the last N-1 history events -- u1 is older than the window.
+    assert [ev["id"] for ev in anchor] == ["u2", "u3"]
+    text = eng.context_router._build_user_anchor(inputs[0], 3)
+    assert text == "Да\nДа\nnow"          # identical history kept, current once
+
+
+def test_gather_anchor_pre_ingest_keeps_all_history(monkeypatch, tmp_path):
+    """Pre-ingest (speculative) stage: the current message is NOT in the DB
+    and its identity is unknown -- no event is dropped, identical texts stay,
+    the anchor is the last N-1 history + current."""
+    eng = _engine(tmp_path, name="pre.db",
+                  query_anchor_user_messages=3, query_user_weight=0.7)
+    _user_event(eng, "u1", "older topic", "2026-12-29 09:00:00")
+    _user_event(eng, "u2", "Да", "2026-12-29 09:00:01")
+    _user_event(eng, "u3", "Да", "2026-12-29 09:00:02")
+    inputs = _record_inputs(monkeypatch, eng)
+    eng._gather_retrieval("now", skip_tail_dedup=True)
+    anchor = inputs[0].anchor_events
+    assert [ev["id"] for ev in anchor] == ["u1", "u2", "u3"]
+    text = eng.context_router._build_user_anchor(inputs[0], 3)
+    assert text == "Да\nДа\nnow"
+
+
+def test_gather_anchor_current_missing_from_db(monkeypatch, tmp_path):
+    """Current message absent from the DB entirely (fresh host message): the
+    anchor is the full history window + current, no identity to exclude."""
+    eng = _engine(tmp_path, name="missing.db",
+                  query_anchor_user_messages=2, query_user_weight=0.7)
+    _user_event(eng, "u1", "only history", "2026-12-29 09:00:00")
+    inputs = _record_inputs(monkeypatch, eng)
+    eng._gather_retrieval("now", skip_tail_dedup=True)
+    assert [ev["id"] for ev in inputs[0].anchor_events] == ["u1"]
+    text = eng.context_router._build_user_anchor(inputs[0], 2)
+    assert text == "only history\nnow"
+
+
+def test_gather_anchor_snapshot_only_when_used(monkeypatch, tmp_path):
+    """Legacy main (w=0 AND N=0) -- and w=0/N=3 with the clean fallback off:
+    the anchor is not used anywhere, so no history query runs."""
+    eng = _engine(tmp_path, name="legacy.db")
+    inputs = _record_inputs(monkeypatch, eng)
+    eng._gather_retrieval("q", skip_tail_dedup=True)
+    assert inputs[0].anchor_events is None
+
+    eng = _engine(tmp_path, name="noanchor.db", query_anchor_user_messages=3,
+                  fallback_clean_query_enabled=False)
+    inputs = _record_inputs(monkeypatch, eng)
+    eng._gather_retrieval("q", skip_tail_dedup=True)
+    assert inputs[0].anchor_events is None
+
+    # clean enabled + N=3: the clean pass uses the anchor -> snapshot taken
+    eng = _engine(tmp_path, name="clean.db", query_anchor_user_messages=3)
+    _user_event(eng, "u1", "hist", "2026-12-29 09:00:00")
+    inputs = _record_inputs(monkeypatch, eng)
+    eng._gather_retrieval("q", skip_tail_dedup=True)
+    assert [ev["id"] for ev in inputs[0].anchor_events] == ["u1"]

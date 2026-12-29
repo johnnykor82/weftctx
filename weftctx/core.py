@@ -2687,6 +2687,56 @@ class WeftCore:
         logger.info(f"Context assembled. Output messages: {len(final_messages)}")
         return final_messages
 
+    def _anchor_user_snapshot(self, n: int) -> List[Dict[str, Any]]:
+        """FIX-1 query anchor: a bounded, session-scoped selection of the last
+        `n` role=user events of the CURRENT session, chronological. Independent
+        of the protected_tail window (a long agentic turn can push the recent
+        user replies out of it) and of `recent_events` (which the classifier
+        and dependency bonuses keep for themselves). Returns [] on failure --
+        the anchor then degrades to the current message only."""
+        if n <= 0 or not self.session_id:
+            return []
+        try:
+            conn = self.store._get_connection()
+            try:
+                rows = conn.execute(
+                    "SELECT id, role, content FROM events"
+                    " WHERE session_id=? AND role='user'"
+                    " ORDER BY timestamp DESC, rowid DESC LIMIT ?",
+                    (self.session_id, int(n))).fetchall()
+            finally:
+                conn.close()
+        except Exception as e:
+            logger.warning(f"Anchor snapshot query failed: {e}")
+            return []
+        return [{"id": r["id"], "role": r["role"], "content": r["content"] or ""}
+                for r in reversed(rows)]
+
+    def _anchor_current_event_id(self) -> Optional[str]:
+        """FIX-1 anchor identity: the stored id of the CURRENT user message
+        when its turn is already ingested (post-ingest stage) -- the newest
+        user event of the session that belongs to the active native turn
+        (`_active_turn_event_ids`, populated during ingest). None = identity
+        unknown (pre-ingest speculative gather or untracked turn): callers
+        must NOT dedup by text in that case."""
+        if not self.session_id or not self._active_turn_event_ids:
+            return None
+        try:
+            ids = sorted(self._active_turn_event_ids)
+            conn = self.store._get_connection()
+            try:
+                row = conn.execute(
+                    "SELECT id FROM events WHERE session_id=? AND role='user'"
+                    " AND id IN (" + ",".join("?" for _ in ids) + ")"
+                    " ORDER BY timestamp DESC, rowid DESC LIMIT 1",
+                    (self.session_id, *ids)).fetchone()
+            finally:
+                conn.close()
+        except Exception as e:
+            logger.warning(f"Anchor identity query failed: {e}")
+            return None
+        return row["id"] if row else None
+
     def _gather_retrieval(self, current_user_message: str, *,
                           skip_tail_dedup: bool = False,
                           fresh_ledger_ids: Optional[set] = None):
@@ -2754,13 +2804,34 @@ class WeftCore:
 
         recent_events_db = self.store.get_recent_events(self.session_id, limit=self.config.get("protected_tail_turns"))
 
+        # FIX-1 anchor snapshot: ONE bounded selection of the last user events
+        # per gather, shared by the primary/wide/clean passes. Taken only when
+        # the anchor is actually used (weighted main pass, or the clean-query
+        # fallback which builds its query from the anchor); the legacy main
+        # path (w=0 AND N=0) does not query history at all. The current
+        # message's own event is excluded by IDENTITY when known (post-ingest
+        # stage) -- never by text: an older event equal by text is a real
+        # prior utterance.
+        anchor_n = int(self.config.get("query_anchor_user_messages") or 0)
+        anchor_weight = float(self.config.get("query_user_weight") or 0.0)
+        anchor_events = None
+        if anchor_n > 0 and (anchor_weight > 0.0
+                             or bool(self.config.get("fallback_clean_query_enabled"))):
+            anchor_events = self._anchor_user_snapshot(anchor_n)
+            if anchor_events:
+                current_id = self._anchor_current_event_id()
+                if current_id:
+                    anchor_events = [ev for ev in anchor_events
+                                     if ev.get("id") != current_id]
+
         router_input = router.RouterInput(
             message=current_user_message,
             execution_state=self._current_state,
             segment_id=self.current_segment_id,
             recent_events=recent_events_db,
             token_budget=self._budget_tokens,
-            session_id=self.session_id
+            session_id=self.session_id,
+            anchor_events=anchor_events,
         )
 
         router_result = self.context_router.run(router_input)
@@ -2830,6 +2901,7 @@ class WeftCore:
                 recent_events=recent_events_db,
                 token_budget=self._budget_tokens,
                 session_id=self.session_id,
+                anchor_events=anchor_events,
             )
             try:
                 wide_result = self.context_router.run(wide_input)
@@ -2889,6 +2961,7 @@ class WeftCore:
                     token_budget=self._budget_tokens,
                     session_id=self.session_id,
                     anchor_only=True,
+                    anchor_events=anchor_events,
                 )
                 clean_result = self.context_router.run(clean_input)
                 seen_ids = {c.event_id for c in deduped_candidates} | protected_ids
