@@ -401,8 +401,10 @@ def test_build_query_is_current_message_only(cleanup, tmp_path):
     ev = threading.Event()
     calls = _block_gather(eng, ev)
     hist = []
+    turn_texts = []
     for i in range(3):
         u = _user(i, words=800 if i == 0 else 20, uid=f"u{i+1}")
+        turn_texts.append(u["content"])
         hist.append(u)
         _select(host, list(hist), u, admission=_admission(turn_id=f"t{i+1}"))
         _complete(host, list(hist), status="completed", saved=True)
@@ -412,13 +414,24 @@ def test_build_query_is_current_message_only(cleanup, tmp_path):
     # WEFTCTX-08 REQ-08-03: the turn-1 REBUILD also gathers synchronously.
     # The blocked speculative build unblocks only at ev.set(), so at every
     # COMMITTED turn the cache is NOT ready and the post-commit fallback job
-    # gathers too: calls = [spec1, rebuild1, job1, spec2, job2, spec3, job3].
-    assert len(calls) == 7
-    # EVERY retrieval query is exactly its OWN turn's message -- no earlier
-    # turn's text is ever re-queried (the point of this test), whatever the
-    # producer branch (speculative build / rebuild / post-commit job).
-    for call in calls:
-        assert sum(f"question {j}" in call for j in range(3)) == 1
+    # gathers too -- 7 gathers total. The producer order across the two
+    # threads (speculative vs rebuild) is NOT assumed; what is pinned is the
+    # MULTIPLICITY per turn: turn 1 has three producers (speculative build,
+    # rebuild, post-commit job), turns 2-3 have two (speculative + job).
+    # Dot FIX-1: EQUALITY with the original turn texts (not substrings) --
+    # every query is exactly its own turn's message, never another turn's.
+    # The only documented variant: the rebuild site passes
+    # `content.strip()` (core `_process_context_messages`), the admission
+    # capture passes the raw content. Per-turn multiplicity: turn 1 has
+    # three producers (2 raw + 1 stripped), turns 2-3 have two (raw).
+    pairs = [(t, t.strip()) for t in turn_texts]
+    per_turn = [0, 0, 0]
+    for q in calls:
+        hits = [i for i, (raw, stripped) in enumerate(pairs)
+                if q == raw or q == stripped]
+        assert len(hits) == 1          # exact own-turn text, no other turn
+        per_turn[hits[0]] += 1
+    assert per_turn == [3, 2, 2]
     packet = eng._prepared_packet
     assert packet is not None and packet.source.source_ordinal == 3
 

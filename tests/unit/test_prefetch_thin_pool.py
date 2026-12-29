@@ -332,6 +332,26 @@ def test_clean_query_without_wide_when_wide_disabled(cleanup, tmp_path):
     assert calls["router"] == 1 and calls["search"] == 1
 
 
+# --- threshold boundary: still_thin fresh tokens 149/150/151 AFTER the wide pass ---
+
+@pytest.mark.parametrize("wide_chars,search_called", [(436, True), (440, False), (444, False)])
+def test_still_thin_threshold_after_wide_is_strict_less(cleanup, tmp_path,
+                                                        wide_chars, search_called):
+    eng = cleanup(_engine(tmp_path))
+    small = [_cand("f1", chars=160)]             # 40 fresh tokens < THIN -> wide
+    # the wide pass lifts fresh to 40 + wide_chars//4 = 149 / 150 / 151;
+    # STILL = 150 -> the clean-query runs ONLY at 149 (strict <)
+    assert 40 + wide_chars // 4 in (STILL - 1, STILL, STILL + 1)
+    lift = [_cand("w1", chars=wide_chars, score=0.8)]
+    _seed_events(eng, small + lift)
+    _seed_filler_tail(eng)
+    calls = _stub_router(eng, small, wide=lift,
+                          search_rows=[_search_row("c1")])
+    _spec_pool(eng)
+    assert calls["router"] == 2                   # primary + wide, never more
+    assert (calls["search"] == 1) is search_called
+
+
 # --- call caps: at most one wide + one clean-query per gather ---------------------
 
 def test_at_most_one_wide_and_one_clean_per_gather(cleanup, tmp_path):
@@ -446,6 +466,44 @@ def test_fresh_hint_cold_and_identity_mismatch(cleanup, tmp_path):
     assert eng.sawtooth._fresh_hint_event_ids() == set()   # no ledger rows
 
 
+def test_fresh_hint_new_cycle_old_ledger_is_empty(cleanup, tmp_path):
+    """Dot FIX-1 (static case): the current cycle advanced in the SAME
+    session -- the hint reads the NEW cycle's ledger (no rows) and must NOT
+    leak the old cycle's ledger ids."""
+    eng = cleanup(_engine(tmp_path))
+    _set_ledger(eng, ["l1", "l2"], cycle_id=7)
+    _set_cycle(eng, cycle_id=8)
+    assert eng.sawtooth._fresh_hint_event_ids() == set()
+
+
+def test_fresh_hint_cycle_changes_mid_read_is_conservative(cleanup, tmp_path, monkeypatch):
+    """Dot FIX-1 blocker 1 (race): a foreground rebuild advances `self.cycle`
+    (same session) WHILE the hint's loader read is in flight -- the loader
+    returns the pinned (old) cycle's rows, but the post-read identity check
+    must invalidate the snapshot: empty hint, protected-only decision."""
+    eng = cleanup(_engine(tmp_path))
+    _set_cycle(eng, cycle_id=7)
+    _set_ledger(eng, ["l1", "l2"], cycle_id=7)
+    orig_loader = eng.store.load_cycle_context_events
+
+    def loader_then_cycle_swap(*args, **kwargs):
+        row = orig_loader(*args, **kwargs)        # the OLD cycle's rows
+        _set_cycle(eng, cycle_id=8)               # rebuild advanced the cycle
+        return row
+
+    monkeypatch.setattr(eng.store, "load_cycle_context_events", loader_then_cycle_swap)
+    assert eng.sawtooth._fresh_hint_event_ids() == set()
+    # and the gather decision with the invalidated hint is protected-only:
+    # a ledger-dominated pool is evaluated WITHOUT the stale ledger ids
+    pool = [_cand("l1", chars=800), _cand("f1", chars=16)]
+    _seed_events(eng, pool)
+    _seed_filler_tail(eng)
+    calls = _stub_router(eng, pool)
+    _rr, _d, _p = eng._gather_retrieval("q", skip_tail_dedup=True,
+                                        fresh_ledger_ids=eng.sawtooth._fresh_hint_event_ids())
+    assert calls["router"] == 1                   # pool 204 tokens: thick, no wide
+
+
 def test_fresh_hint_read_error_is_conservative(cleanup, tmp_path, monkeypatch):
     eng = cleanup(_engine(tmp_path))
     _set_cycle(eng)
@@ -531,7 +589,12 @@ def test_pool_diagnostics_logged(cleanup, tmp_path, caplog):
                               fresh_ledger_ids=set(ledger_ids))
     text = caplog.text
     assert "candidate_refs_total=2" in text
-    assert "fresh_refs=1" in text
-    assert "fresh_tokens=4->4" in text
+    # initial / post-wide / post-clean are separate, unambiguous columns
+    # (Dot FIX-1): '-' marks a stage that did not run (clean-query off here)
+    assert "fresh_refs=1, fresh_tokens=4," in text
+    assert "fresh_refs_post_wide=1" in text
+    assert "fresh_tokens_post_wide=4" in text
+    assert "fresh_refs_post_clean=-" in text
+    assert "fresh_tokens_post_clean=-" in text
     assert "fallback_wide_triggered=True" in text
     assert "fallback_clean_query_triggered=False" in text

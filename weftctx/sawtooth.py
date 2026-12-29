@@ -710,20 +710,50 @@ class SawtoothAssembler:
         """BUGFIX prefetch-thin-pool: the compact fresh-exclusion hint handed to
         the shared retrieval (`_gather_retrieval(fresh_ledger_ids=...)`) -- the
         EVENT IDs (never prefix hashes) of the ACTIVE cycle ledger of the
-        CURRENT session/cycle, read once via `_cycle_context_block` with an
-        empty prompt (no prompt scan, NO `_ensure_loaded`, no long lock). Cold
-        state, a session/cycle identity mismatch, an inactive ledger or a read
-        error -> empty set (hint absent: the gather falls back to
-        protected_ids only). The hint is a DECISION hint for the fallback
-        triggers -- it never filters the returned pool."""
+        CURRENT session/cycle, read once (no prompt scan, NO `_ensure_loaded`,
+        no long lock, no new search).
+
+        Dot FIX-1 blocker 1: the identity tuple (profile_id, host_scope,
+        session_id, cycle_id) is PINNED before the read; the loader runs on the
+        pinned key (NOT re-derived from the mutable state inside
+        `_cycle_context_block`); after the read the engine session/cycle must
+        STILL match the pinned tuple -- a foreground rebuild that advanced
+        `self.cycle` mid-read invalidates the snapshot. Cold state, an identity
+        mismatch (before OR after the read), an inactive ledger or a read error
+        -> empty set (hint absent: the gather falls back to protected_ids
+        only). The hint is a DECISION hint for the fallback triggers -- it
+        never filters the returned pool and no publish check changes."""
         sid = self._session()
         cycle = self.cycle
         if not sid or cycle is None or cycle.get("session_id") != sid:
             return set()
-        # `_cycle_context_block` degrades to (False, set(), set()) on a read
-        # error -- the same conservative fallback.
-        active, event_ids, _keys = self._cycle_context_block(prompt_messages=())
-        return event_ids if active else set()
+        try:
+            cycle_id = int(cycle["cycle_id"])
+        except (KeyError, TypeError, ValueError):
+            return set()
+        profile = self._ledger_profile()          # host scope is the constant
+        try:
+            row = self.engine.store.load_cycle_context_events(
+                profile, _CYCLE_LEDGER_HOST_SCOPE, sid, cycle_id)
+        except Exception as e:
+            logger.warning(f"sawtooth: fresh ledger hint read failed: {e}")
+            return set()
+        # post-read identity re-check (same pinned tuple): any change of the
+        # engine session, the profile or the cycle during the read invalidates
+        # the snapshot -- conservative empty hint.
+        if self._session() != sid or self._ledger_profile() != profile:
+            return set()
+        cur = self.cycle
+        if cur is None or cur.get("session_id") != sid:
+            return set()
+        try:
+            if int(cur["cycle_id"]) != cycle_id:
+                return set()
+        except (KeyError, TypeError, ValueError):
+            return set()
+        if not row.get("active"):
+            return set()
+        return set(row.get("event_ids") or ())
 
     def _cycle_filter_candidates(self, candidates, prompt_messages=()):
         """SPEC-WEFTCTX-10 REQ-10-02.2: drop fresh-recall candidates already in

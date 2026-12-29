@@ -2801,7 +2801,11 @@ class WeftCore:
         retrieved_budget_ratio = float(self.config.get("retrieved_budget_ratio"))
         retrieved_budget_estimate = int(self._budget_tokens * retrieved_budget_ratio)
         fresh_token_estimate = _fresh_tokens(fresh_candidates)
-        fresh_tokens_pre_wide = fresh_token_estimate
+        # Dot FIX-1: unambiguous per-stage counters for the diagnostics line
+        # (initial / post-wide / post-clean; None = the stage did not run).
+        initial_fresh_refs, initial_fresh_tokens = len(fresh_candidates), fresh_token_estimate
+        post_wide_fresh_refs = post_wide_fresh_tokens = None
+        post_clean_fresh_refs = post_clean_fresh_tokens = None
         too_few = min_candidates > 0 and len(fresh_candidates) < min_candidates
         too_thin = (
             retrieved_budget_estimate > 0
@@ -2840,10 +2844,13 @@ class WeftCore:
                         f"(total {len(deduped_candidates)})"
                     )
                 # recount fresh over the UNION pool (not the initial
-                # router_result) -- the clean-query trigger reads this.
+                # router_result) -- the still_thin trigger and the diagnostics
+                # read this ONE recount.
                 fresh_candidates = [c for c in deduped_candidates
                                     if c.event_id not in fresh_exclude]
                 fresh_token_estimate = _fresh_tokens(fresh_candidates)
+                post_wide_fresh_refs = len(fresh_candidates)
+                post_wide_fresh_tokens = fresh_token_estimate
             except Exception as e:
                 logger.warning(f"Dedup-fallback: wide router pass failed: {e}")
 
@@ -2855,8 +2862,9 @@ class WeftCore:
         # AFTER the wide-segment pass, run one more router-bypass search
         # using ONLY the user's current message, segment='all'. This
         # restores the "fresh question, fresh search" behaviour without
-        # touching query construction in the hot path.
-        fresh_token_estimate = _fresh_tokens(fresh_candidates)
+        # touching query construction in the hot path. (fresh_token_estimate
+        # is already current here: the wide block's recount, or the initial --
+        # no third tokenization pass.)
         still_thin = (
             retrieved_budget_estimate > 0
             and fresh_token_estimate < int(
@@ -2913,6 +2921,8 @@ class WeftCore:
                     fresh_candidates = [c for c in deduped_candidates
                                         if c.event_id not in fresh_exclude]
                     fresh_token_estimate = _fresh_tokens(fresh_candidates)
+                    post_clean_fresh_refs = len(fresh_candidates)
+                    post_clean_fresh_tokens = fresh_token_estimate
             except Exception as e:
                 logger.warning(f"Clean-query fallback failed: {e}")
 
@@ -2923,11 +2933,17 @@ class WeftCore:
                 logger.info(f"Same-text dedup: {before} -> {len(deduped_candidates)} candidates")
 
         # BUGFIX prefetch-thin-pool: compact pool diagnostics (no texts, no ID
-        # dumps): the fresh evaluation the fallback triggers used.
+        # dumps). Dot FIX-1: the per-stage counters are unambiguous --
+        # initial / post-wide / post-clean are separate fields ('-' = the
+        # stage did not run); the wide columns carry the values the
+        # still_thin trigger actually read.
         logger.info(
             f"Retrieval pool: candidate_refs_total={len(router_result.candidates_selected)}, "
-            f"fresh_refs={len(fresh_candidates)}, "
-            f"fresh_tokens={fresh_tokens_pre_wide}->{fresh_token_estimate}, "
+            f"fresh_refs={initial_fresh_refs}, fresh_tokens={initial_fresh_tokens}, "
+            f"fresh_refs_post_wide={'-' if post_wide_fresh_refs is None else post_wide_fresh_refs}, "
+            f"fresh_tokens_post_wide={'-' if post_wide_fresh_tokens is None else post_wide_fresh_tokens}, "
+            f"fresh_refs_post_clean={'-' if post_clean_fresh_refs is None else post_clean_fresh_refs}, "
+            f"fresh_tokens_post_clean={'-' if post_clean_fresh_tokens is None else post_clean_fresh_tokens}, "
             f"budget≈{retrieved_budget_estimate}, "
             f"fallback_wide_triggered={fallback_wide_triggered}, "
             f"fallback_clean_query_triggered={fallback_clean_query_triggered}"
