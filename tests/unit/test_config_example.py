@@ -36,9 +36,22 @@ def test_every_path_has_a_description():
         assert D.DESCRIPTIONS.get(path, "").strip(), path
 
 
+def test_every_path_has_an_english_description():
+    assert set(D.DESCRIPTIONS_EN) == set(D.DESCRIPTIONS)
+    for path in C.KEY_PATHS.values():
+        assert D.DESCRIPTIONS_EN.get(path, "").strip(), path
+
+
 def test_every_group_has_title_and_intro():
     for prefix in _group_prefixes():
         title, intro = D.GROUP_TITLES[prefix]
+        assert title.strip() and intro.strip(), prefix
+
+
+def test_every_group_has_an_english_title_and_intro():
+    assert set(D.GROUP_TITLES_EN) == set(D.GROUP_TITLES)
+    for prefix in _group_prefixes():
+        title, intro = D.GROUP_TITLES_EN[prefix]
         assert title.strip() and intro.strip(), prefix
 
 
@@ -64,8 +77,13 @@ def test_generation_is_deterministic(gen):
 def test_example_round_trips_to_defaults():
     with open(EXAMPLE, encoding="utf-8") as f:
         flat = C.flatten_yaml(yaml.safe_load(f))
-    assert set(flat) == set(C.DEFAULT_CONFIG)
+    # internal keys are real registry keys but deliberately not documented
+    assert set(flat) == set(C.DEFAULT_CONFIG) - set(C.INTERNAL_KEYS)
+    for key in C.INTERNAL_KEYS:
+        assert key not in flat, key
     for key, value in C.DEFAULT_CONFIG.items():
+        if key in C.INTERNAL_KEYS:
+            continue
         if key in SECRETS:
             assert flat[key] == "", key
         else:

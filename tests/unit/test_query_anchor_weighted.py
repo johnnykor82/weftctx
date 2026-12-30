@@ -19,16 +19,17 @@ from weftctx_plugin.weftctx.core import WeftCore
 
 # --- config ----------------------------------------------------------------------
 
-def test_query_anchor_defaults_are_legacy():
-    assert DEFAULT_CONFIG["query_anchor_user_messages"] == 0
-    assert DEFAULT_CONFIG["query_user_weight"] == 0.0
+def test_query_anchor_defaults_are_production():
+    # 0.9.0: the built-in defaults are the production setup (anchor on).
+    assert DEFAULT_CONFIG["query_anchor_user_messages"] == 3
+    assert DEFAULT_CONFIG["query_user_weight"] == 0.7
 
 
 @pytest.mark.parametrize("bad", [True, False, -1, "abc", 2.5, None])
 def test_invalid_anchor_messages_falls_back_to_default(bad, caplog):
     with caplog.at_level(logging.WARNING):
         cfg = PluginConfig({"query_anchor_user_messages": bad})
-    assert cfg.get("query_anchor_user_messages") == 0
+    assert cfg.get("query_anchor_user_messages") == DEFAULT_CONFIG["query_anchor_user_messages"]
     assert any("query_anchor_user_messages" in r.message for r in caplog.records)
 
 
@@ -36,7 +37,7 @@ def test_invalid_anchor_messages_falls_back_to_default(bad, caplog):
 def test_invalid_user_weight_falls_back_to_default(bad, caplog):
     with caplog.at_level(logging.WARNING):
         cfg = PluginConfig({"query_user_weight": bad})
-    assert cfg.get("query_user_weight") == 0.0
+    assert cfg.get("query_user_weight") == DEFAULT_CONFIG["query_user_weight"]
     assert any("query_user_weight" in r.message for r in caplog.records)
 
 
@@ -249,7 +250,8 @@ def test_weighted_vector_both_absent_is_none():
 
 def test_legacy_mode_searches_by_combined_query_text():
     idx = _FakeIndexer()
-    router = _router(idx)   # defaults: anchor 0, weight 0
+    # legacy mode pinned explicitly: the built-in default is anchor-on since 0.9.0
+    router = _router(idx, query_anchor_user_messages=0, query_user_weight=0.0)
     result = router.run(_inp("now", state={"goal": "old goal", "current_step": "step"}))
     assert idx.text_searches == [("old goal step now", "seg1")]
     assert idx.vector_searches == []
@@ -260,7 +262,9 @@ def test_legacy_mode_searches_by_combined_query_text():
 def test_legacy_mode_reranker_gets_combined_query(monkeypatch):
     idx = _FakeIndexer(results=[{"event_id": "e1", "similarity": 0.9,
                                  "embedding_model_id": "", "segment_id": "seg1"}])
-    router = _router(idx, reranker_enabled=True)
+    # legacy mode pinned explicitly: the built-in default is anchor-on since 0.9.0
+    router = _router(idx, reranker_enabled=True,
+                     query_anchor_user_messages=0, query_user_weight=0.0)
     monkeypatch.setattr(router, "_build_dependency_bonuses", lambda inp: {})
     cand = R.RetrievalCandidate(event_id="e1", score=0.5, content="c",
                                 type="user_message", timestamp="2026-12-29 10:00:00")
@@ -363,7 +367,8 @@ def test_weighted_mode_embedding_failure_skips_retrieval():
 
 def test_anchor_only_pass_uses_user_anchor_without_state():
     idx = _FakeIndexer()
-    router = _router(idx)   # legacy weights: the clean pass does not depend on w
+    # legacy weights pinned explicitly: the clean pass does not depend on w
+    router = _router(idx, query_anchor_user_messages=0, query_user_weight=0.0)
     result = router.run(_inp("now", state={"goal": "OLD GOAL", "current_step": "st"},
                              recent=[_uevent("e8", "older topic")], anchor_only=True))
     # N=0 -> current message only; the state never enters the query
@@ -397,6 +402,11 @@ def _engine(tmp_path, name="anchor.db", **overrides):
         "router_min_candidates": 0,             # isolate the token reason
         "fallback_wide_segment_enabled": False,  # clean pass runs right after primary
         "fallback_clean_query_enabled": True,
+        # legacy anchor/fallback baseline pinned explicitly: the built-in
+        # defaults are the production setup (anchor on, fallbacks off) since 0.9.0
+        "query_anchor_user_messages": 0,
+        "query_user_weight": 0.0,
+        "fallback_still_thin_ratio": 0.5,
         "relevance_min_similarity": 0.5,
         "relevance_min_pool": 0,
         "dependency_max_depth": 0,

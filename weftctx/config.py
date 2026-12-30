@@ -47,16 +47,16 @@ DEFAULT_CONFIG = {
     "embedding_provider": "jina_compatible",
     "embedding_model": "jina-embeddings-v5-text-small-retrieval-mlx",
     "embedding_endpoint": "http://127.0.0.1:8000",
-    "embedding_api_key": "1234",
+    "embedding_api_key": "",
     "embedding_dim": 1024,
-    "embedding_batch_size": 16,              # сколько текстов за один запрос к эмбеддинг-серверу
+    "embedding_batch_size": 1,               # сколько текстов за один запрос к эмбеддинг-серверу
 
     # Segmentation
     # RU: Сегментация сессии — детектит смену темы и режет сессию на сегменты.
     "segmentation_enabled": True,
     "segmentation_cold_start_min_events": 3,  # Пока в сегменте меньше стольких эмбеддингов, дрейф = 0
     "segmentation_large_warn_events": 300,    # Предупреждение в лог, если сегмент вырос больше (признак сломанного дрейфа)
-    "drift_threshold": 0.35,                 # Порог дрейфа эмбеддинга для границы сегмента
+    "drift_threshold": 0.33,                 # Порог дрейфа эмбеддинга для границы сегмента
     "drift_weights": [0.4, 0.3, 0.3],        # Веса сигналов: similarity / entity / explicit-switch
     # Centroid cache: how many segment centroids to keep in memory (LRU).
     # RU: Кеш центроидов: сколько центроидов сегментов держать в памяти (LRU).
@@ -83,8 +83,8 @@ DEFAULT_CONFIG = {
     #   текущей LLM-модели Hermes (то что Hermes передал в update_model).
     "llm_enrichment_enabled": True,
     "delta_extraction_enabled": False,
-    "enricher_endpoint": "",                # пусто → берём от Hermes
-    "enricher_model": "",                   # пусто → берём от Hermes
+    "enricher_endpoint": "http://127.0.0.1:4000/v1",  # пусто → берём от Hermes
+    "enricher_model": "default",            # пусто → берём от Hermes
     "enricher_api_key": "",                 # пусто → берём от Hermes
     "enricher_every_n_turns": 5,            # вызывать каждые N turn-ов
     "enricher_every_n_tool_calls": 50,      # и каждые N вызовов инструментов (0 = не запускать)
@@ -137,24 +137,24 @@ DEFAULT_CONFIG = {
     # RU: Порог для cross-segment фолбэка. Если по текущему сегменту KNN
     #   нашёл меньше N кандидатов (или dedup-против protected_tail оставил
     #   меньше N), плагин делает второй проход по всей сессии. 0 = выкл.
-    "router_min_candidates": 12,
+    "router_min_candidates": 0,
     # RU: Фолбэки сборки в engine.compress(): широкий поиск по сессии после dedup
     #   и повторный поиск по «чистому» запросу. Пороги — доля retrieved-бюджета:
     #   пул тоньше thin_pool_ratio → широкий проход; всё ещё тоньше
     #   still_thin_ratio → поиск только по сообщению пользователя.
-    "fallback_wide_segment_enabled": True,
-    "fallback_clean_query_enabled": True,
-    "fallback_thin_pool_ratio": 0.2,
-    "fallback_still_thin_ratio": 0.5,
+    "fallback_wide_segment_enabled": False,
+    "fallback_clean_query_enabled": False,
+    "fallback_thin_pool_ratio": 0.0,
+    "fallback_still_thin_ratio": 0.0,
     # RU: Якорь запроса из последних сообщений пользователя. N — сколько
     #   последних user-сообщений входит в запрос (текущее сообщение целиком,
     #   предыдущие — обрезанные до 500 символов). 0 — прежнее поведение
     #   (запрос только из состояния и текущего сообщения).
-    "query_anchor_user_messages": 0,
+    "query_anchor_user_messages": 3,
     # RU: Вес пользовательского якоря во ВЗВЕШЕННЫХ ЭМБЕДДИНГАХ запроса:
     #   v = w * unit(embed(якорь)) + (1 - w) * unit(embed(state)).
     #   Диапазон 0..1; 0 — прежнее поведение (один эмбеддинг склеенной строки).
-    "query_user_weight": 0.0,
+    "query_user_weight": 0.7,
     # RU: Одноразовая проба прошлых сессий на старте новой сессии
     #   ([CROSS-SESSION CANDIDATES]); k — сколько сессий-кандидатов брать.
     "bootstrap_probe_enabled": True,
@@ -169,14 +169,14 @@ DEFAULT_CONFIG = {
     "reranker_enabled": True,
     "reranker_endpoint": "http://127.0.0.1:4000/v1/rerank",
     "reranker_model": "rerank",
-    "reranker_api_key": "sk-local-litellm",
+    "reranker_api_key": "",
     "reranker_top_k": 0,                     # 0 = keep all after rerank / 0 = оставить все после rerank
     # RU: Имя параметра лимита в теле запроса к реранкеру: "" — не слать ничего
     #   (NVIDIA NIM отвергает top_k), "top_n" или "top_k". Шлётся только при
     #   reranker_top_k > 0, со значением reranker_top_k.
     "reranker_request_limit_param": "",
-    "reranker_search_pool": 40,              # Сколько кандидатов context_search отдаёт реранкеру
-    "reranker_doc_chars": 2000,              # Сколько первых символов документа уходит реранкеру
+    "reranker_search_pool": 300,             # Сколько кандидатов context_search отдаёт реранкеру
+    "reranker_doc_chars": 8000,              # Сколько первых символов документа уходит реранкеру
     "reranker_timeout_seconds": 45,          # Таймаут HTTP-запроса к реранкеру, с
     "reranker_turn_budget_seconds": 60,      # всего на реранкер за один запрос, с; 0 = без лимита
     "reranker_max_docs": 300,                # 0 = все кандидаты; N = только лучшие N идут на реранк
@@ -184,7 +184,7 @@ DEFAULT_CONFIG = {
     #   отправить реранкеру одним запросом. Пул длиннее делится на части и
     #   уходит параллельно, не больше min(mcp.max_parallel,
     #   reranker_global_max_parallel) за раз; 0 — всегда один запрос.
-    "reranker_max_request_chars": 100000,
+    "reranker_max_request_chars": 8000,
     # RU: Сколько дополнительных запросов к реранкеру разрешено на обход отказов
     #   фильтра безопасности (§22). Часть, отвергнутая с 422 (отказ по входу, не
     #   5xx и не тайм-аут), делится пополам и отправляется снова, пока
@@ -203,7 +203,7 @@ DEFAULT_CONFIG = {
     #   завершился аварийно. Разные N у разных процессов: машино-широкий
     #   предел равен N самого «широкого» живого процесса. 0 — лимит выключен
     #   (прежний кап mcp.max_parallel в пределах процесса).
-    "reranker_global_max_parallel": 2,
+    "reranker_global_max_parallel": 100,
     # RU: Режим отправки частей реранкеру: "slot" (дефолт) — следующая часть
     #   стартует, как только освободился любой глобальный слот (машино-широкий
     #   кап — reranker_global_max_parallel); "batch" — части делятся на батчи
@@ -214,8 +214,8 @@ DEFAULT_CONFIG = {
     "reranker_replaces_score": False,        # True = оценка реранкера целиком заменяет нашу (до 0.6.2)
     # Ranking of found memory (relevance gate, recency by rank, same-text dedup).
     "recall_dedup_same_text": True,
-    "relevance_min_similarity": 0.0,         # 0 = без порога
-    "relevance_min_pool": 50,
+    "relevance_min_similarity": 0.6,         # 0 = без порога
+    "relevance_min_pool": 0,
     "recency_mode": "rank",                  # clock | rank
     "recency_rank_plateau": 0.05,
     "recency_rank_mid": 0.25,
@@ -258,7 +258,7 @@ DEFAULT_CONFIG = {
     #   сервера, поэтому это предел не на всю машину: у реранкера теперь свой
     #   машино-широкий предел — reranker_global_max_parallel. 1 — по одному,
     #   как раньше.
-    "mcp_max_parallel": 8,
+    "mcp_max_parallel": 10,
     # RU: Что умеет хост: "memory" — запись, поиск, инструменты памяти;
     #   "assembly" — ядро подменяет сообщения запроса собранным контекстом.
     #   Без "assembly" (режим «только память») select_context лишь записывает
@@ -285,7 +285,7 @@ DEFAULT_CONFIG = {
     # имя хоста). На главном компьютере — имя его собственных записей в метках
     # (`claude_code@main`); задаётся без `remote.ssh`, чтобы это был не режим
     # ноутбука. Пусто на главном — метки без `@имя`, как раньше.
-    "remote_machine": "",
+    "remote_machine": "main",
     "remote_ssh_options": [
         "-o", "BatchMode=yes",
         "-o", "ConnectTimeout=5",
@@ -300,7 +300,7 @@ DEFAULT_CONFIG = {
     "assembly_context_window_tokens": 0,         # 0 = окно, которое сообщил хост
     "assembly_high_watermark_tokens": 0,         # H; 0 = авто: окно × context_window_usage_percent
     "assembly_low_watermark_tokens": 0,          # L; 0 = авто: H × assembly_low_watermark_ratio
-    "assembly_low_watermark_ratio": 0.8,
+    "assembly_low_watermark_ratio": 0.4,
     "assembly_hard_max_tokens": 0,               # 0 = авто: окно × assembly_hard_max_ratio
     "assembly_hard_max_ratio": 0.85,
     "assembly_min_steps_between_rebuilds": 3,
@@ -313,7 +313,7 @@ DEFAULT_CONFIG = {
     "layout_turn_header_enabled": True,
     "layout_turn_recall_ratio": 0.05,
     "layout_turn_recall_min_tokens": 4000,       # нижняя граница свежего поиска в токенах            # доля H на свежий поиск под каждое новое сообщение; 0 = выкл
-    "layout_turn_recall_max_tokens": 0,          # SPEC-WEFTCTX-10 REQ-10-04: абсолютный потолок свежего recall (включая заголовок/пометку/разделители); 0 = выкл
+    "layout_turn_recall_max_tokens": 20000,      # SPEC-WEFTCTX-10 REQ-10-04: абсолютный потолок свежего recall (включая заголовок/пометку/разделители); 0 = выкл
     "layout_memory_stats": "header",             # header | rebuild_snapshot | disabled
     "layout_goal_trail_with_timestamps": False,
     "layout_tail_state": False,                  # SPEC-WEFTCTX-05 B-7: tail-state layout (live state -> user-turn header, P1 state marked historical); default off = OLD layout (golden byte-identical); independent of C inline/shadow/prefetch
@@ -325,11 +325,11 @@ DEFAULT_CONFIG = {
     #   НЕ отменяет B. WEFTCTX-06 phase 01: voice-флаги (mode_voice/voice_enabled/
     #   mnemosyne_skip_voice), C3 heavy-ключи (heavy_speculative/cap) и C9b
     #   partial_rrf удалены; voice до chat_voice_mode (фаза 03) = legacy inline.
-    "context_prepare_mode_text": "inline",         # режим prepare для explicit_text: inline (legacy) | shadow | prefetch | off; unknown → inline + warning (не crash)
+    "context_prepare_mode_text": "prefetch",       # режим prepare для explicit_text: inline (legacy) | shadow | prefetch | off; unknown → inline + warning (не crash)
     "context_prepare_attach_deadline_ms": 200,     # hard attach deadline, мс, допустимы только int [1,200] (incl lock/SQLite/render); невалидное (0/отриц./>200/NaN/bool) → 200 + warning
     # WEFTCTX-06 REQ-06-03: обрезка tool-кандидатов (tool_call/tool_output) ТОЛЬКО в блоке
     # [WEFTCTX RECALL]; user/assistant и tail/seed вне RECALL не обрезаются.
-    "context_tool_output_max_chars": 0,            # 0 = не обрезать; N > 0 = первые N символов + строка с event id; невалидное (отриц./не-int/bool) → 0 + warning
+    "context_tool_output_max_chars": 500,          # 0 = не обрезать; N > 0 = первые N символов + строка с event id; невалидное (отриц./не-int/bool) → 0 + warning
     # Topic-aware rebuild (Ф4). Thresholds calibrated on real sessions, see weftctx/topic.py.
     "topic_aware_seed": True,
     "topic_window_messages": 3,
@@ -494,6 +494,10 @@ KEY_PATHS: Dict[str, str] = {
     "topic_early_rebuild": "topic.early_rebuild",
     "topic_switch_min_tokens": "topic.switch_min_tokens",
 }
+# Internal keys: real registry keys, but deliberately absent from
+# config.yaml.example (not user-facing tuning).
+INTERNAL_KEYS = frozenset({"context_prepare_attach_deadline_ms", "layout_tail_state"})
+
 # Keys restricted to a fixed set of values (anything else: warning + ignored).
 CHOICES: Dict[str, tuple] = {
     "reranker_request_limit_param": ("", "top_n", "top_k"),

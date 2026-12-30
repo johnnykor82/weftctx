@@ -632,8 +632,11 @@ def test_the_final_message_names_the_mode_and_the_next_step(claude_dir, home, mo
 
     assert code == 0
     assert "Новые сессии подхватят память сразу, уже открытые — после перезапуска." in text
-    assert "Режим: ОГРАНИЧЕННЫЙ" in text
-    assert "Настроить: weftctx setup" in text
+    # 0.9.0: the built-in defaults configure all three services (the author's
+    # local addresses), so an empty home reports FULL mode — with the honest
+    # warning that those addresses are the author's and probably not yours.
+    assert "встроенные адреса автора WeftCtx" in text
+    assert "Режим: полный" in text
     assert text.rstrip().endswith("Проверка: weftctx doctor")
 
 

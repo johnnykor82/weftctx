@@ -62,7 +62,7 @@ tokenizer_model: "cl100k_base"
 embedding_provider: "jina_compatible"
 embedding_model: "jina-embeddings-v5-text-small-retrieval-mlx"
 embedding_endpoint: "http://127.0.0.1:8000"
-embedding_api_key: "1234"
+embedding_api_key: ""
 
 segmentation_enabled: true
 drift_threshold: 0.35

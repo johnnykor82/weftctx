@@ -52,9 +52,11 @@ def test_power_shape_keeps_a_heavier_tail_than_exp():
 
 # --- relevance gate ------------------------------------------------------------------
 
-def test_gate_off_by_default_keeps_everything():
+def test_gate_off_keeps_everything():
+    # 0.9.0: the built-in default is the production threshold (0.6); the gate-off
+    # case is now an explicit 0.
     raw = [{"event_id": str(i), "similarity": i / 10} for i in range(10)]
-    assert _router()._relevance_gate(raw) == raw
+    assert _router(relevance_min_similarity=0.0)._relevance_gate(raw) == raw
 
 
 def test_gate_keeps_threshold_and_min_pool():

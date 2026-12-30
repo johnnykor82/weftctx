@@ -137,12 +137,13 @@ def _block(add, tmp_path, cands, name="mb", **overrides):
     return msg["content"]
 
 
-def test_cap_default_zero_byte_identical(cleanup, tmp_path):
+def test_cap_zero_byte_identical(cleanup, tmp_path):
     cands = [_cand("user_message", "ev_u", "U" * 1200),
              _cand("assistant_message", "ev_a", "A" * 1200),
              _cand("tool_call", "ev_c", "C" * 1200),
              _cand("tool_output", "ev_o", "O" * 1200)]
-    out = _block(cleanup, tmp_path, cands)
+    # explicit 0 pinned: the built-in default is the production cap since 0.9.0
+    out = _block(cleanup, tmp_path, cands, context_tool_output_max_chars=0)
     assert "ответ обрезан" not in out
     for c in cands:
         assert f"[{c.type} id={c.event_id}] {c.content}" in out
@@ -210,8 +211,8 @@ def test_cap_zero_budget_renders_no_block(cleanup, tmp_path):
 def _deterministic(host):
     eng = host.engine
     vec = [1.0] + [0.0] * (eng.indexer.embedding_dim - 1)
-    eng.indexer.get_embedding = lambda text: list(vec)
-    eng.indexer.get_embeddings_batch = lambda texts: [list(vec) for _ in texts]
+    eng.indexer.get_embedding = lambda text, **kw: list(vec)
+    eng.indexer.get_embeddings_batch = lambda texts, **kw: [list(vec) for _ in texts]
 
 
 def _p1_block(sent):

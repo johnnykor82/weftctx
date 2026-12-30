@@ -504,9 +504,11 @@ def test_setup_output_never_contains_the_api_key(home):
 def test_doctor_on_an_empty_home_is_readable_and_does_not_crash(home):
     code, text = _doctor_text(home, probe=False)
 
-    assert text.startswith("Режим: ОГРАНИЧЕННЫЙ")
-    assert services.LIMITED_HEADER in text
-    assert "Что сделать: weftctx setup" in text
+    # 0.9.0: the built-in defaults point at local services (embedding, reranker,
+    # enrichment), so an empty home reads as FULL mode — services configured,
+    # not probed here. The limited-mode path is covered by the setup/decline tests.
+    assert text.startswith("Режим: полный")
+    assert services.LIMITED_HEADER not in text
     assert "Итого:" in text
     assert "Traceback" not in text
     assert code == 0  # warnings only: nothing is broken yet

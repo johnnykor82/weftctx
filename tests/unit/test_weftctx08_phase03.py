@@ -37,8 +37,8 @@ def cleanup():
 
 def _deterministic(eng):
     vec = [1.0] + [0.0] * (eng.indexer.embedding_dim - 1)
-    eng.indexer.get_embedding = lambda text: list(vec)
-    eng.indexer.get_embeddings_batch = lambda texts: [list(vec) for _ in texts]
+    eng.indexer.get_embedding = lambda text, **kw: list(vec)
+    eng.indexer.get_embeddings_batch = lambda texts, **kw: [list(vec) for _ in texts]
     return eng
 
 

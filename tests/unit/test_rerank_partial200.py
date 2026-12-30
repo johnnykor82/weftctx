@@ -84,6 +84,9 @@ def _router(tmp_path=None, **overrides):
         "reranker_doc_chars": CHARS,
         "reranker_replaces_score": True,
         "reranker_top_k": 0,
+        # single request, like before the 0.9.0 production defaults (which split
+        # long pools into parts); these tests are about score handling, not parts
+        "reranker_max_request_chars": 0,
         **overrides,
     }
     router._rerank_spent = 0.0

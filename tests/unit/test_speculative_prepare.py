@@ -55,8 +55,8 @@ def _engine(db, clock=None, **overrides):
     # DETERMINISTIC embeddings: the real retrieval path runs unmodified;
     # only the embedding FUNCTION is deterministic (test_c10_producer style).
     vec = [1.0] + [0.0] * (eng.indexer.embedding_dim - 1)
-    eng.indexer.get_embedding = lambda text: list(vec)
-    eng.indexer.get_embeddings_batch = lambda texts: [list(vec) for _ in texts]
+    eng.indexer.get_embedding = lambda text, **kw: list(vec)
+    eng.indexer.get_embeddings_batch = lambda texts, **kw: [list(vec) for _ in texts]
     if clock is not None:
         eng.sawtooth.clock = clock
     return eng

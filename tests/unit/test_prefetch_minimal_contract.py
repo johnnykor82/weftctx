@@ -71,7 +71,12 @@ def _engine(db, clock=None, **overrides):
               # keep the seeded marker OUT of the protected recent tail so the
               # REAL retrieval can surface it (dedup drops tail-protected ids)
               "protected_tail_turns": 2,
-              "context_prepare_mode_text": "prefetch", **WM, **overrides}
+              "context_prepare_mode_text": "prefetch",
+              # legacy anchor baseline pinned explicitly: this test is about the
+              # prepare/attach lifecycle, not the query anchor (the 0.9.0 default
+              # anchor-on adds a background-gather timing dependency)
+              "query_anchor_user_messages": 0, "query_user_weight": 0.0,
+              **WM, **overrides}
     cfg = PluginConfig(values)
     cfg._config.update(values)
     eng = WeftCore(db_path=str(db), config=cfg)
@@ -79,8 +84,8 @@ def _engine(db, clock=None, **overrides):
     # DETERMINISTIC embeddings: the real retrieval path runs unmodified; only
     # the embedding FUNCTION is deterministic.
     vec = [1.0] + [0.0] * (eng.indexer.embedding_dim - 1)
-    eng.indexer.get_embedding = lambda text: list(vec)
-    eng.indexer.get_embeddings_batch = lambda texts: [list(vec) for _ in texts]
+    eng.indexer.get_embedding = lambda text, **kw: list(vec)
+    eng.indexer.get_embeddings_batch = lambda texts, **kw: [list(vec) for _ in texts]
     if clock is not None:
         eng.sawtooth.clock = clock
     return eng

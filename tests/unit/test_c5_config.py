@@ -77,7 +77,8 @@ def _policy_from_config(cfg):
 
 def test_c5_defaults_exact_and_safe():
     d = PluginConfig().as_dict
-    assert d["context_prepare_mode_text"] == "inline"
+    # 0.9.0: the built-in default is the production mode (prefetch).
+    assert d["context_prepare_mode_text"] == "prefetch"
     assert d["context_prepare_attach_deadline_ms"] == 200
     # WEFTCTX-06 phase 01: removed keys stay removed (no silent re-default).
     for k in ("context_prepare_mode_voice", "context_prepare_voice_enabled",
@@ -91,25 +92,29 @@ def test_c5_defaults_exact_and_safe():
     assert isinstance(d["context_prepare_mode_text"], str)
 
 
-def test_no_hidden_activation_defaults_resolve_legacy_inline():
-    """Default config (old config without context_prepare.* resolves to the same
-    defaults) = previous legacy behaviour for BOTH text and voice: config-first,
-    both resolve the default mode_text=inline (no hidden activation)."""
+def test_defaults_resolve_production_mode():
+    """0.9.0: the built-in defaults ARE the production setup — config-first, both
+    text and voice resolve the default mode_text=prefetch. (The legacy
+    byte-identity guarantee for the old inline default now lives in
+    test_golden_explicit_c_off_matches_baseline: an explicit mode_text=inline
+    config still resolves to the legacy behaviour.)"""
     pa = _prepare_attach()
     cfg = PluginConfig()  # no context_prepare.* overrides at all
     text = pa.resolve_policy(pa.SourceMode.EXPLICIT_TEXT, _policy_from_config(cfg))
     voice = pa.resolve_policy(pa.SourceMode.VOICE, _policy_from_config(cfg))
-    assert text.mode is pa.AssemblyMode.INLINE and text.optional_allowed is False
-    assert voice.mode is pa.AssemblyMode.INLINE and voice.optional_allowed is False
-    assert voice.reason == "mode_inline"
+    assert text.mode is pa.AssemblyMode.PREFETCH and text.optional_allowed is True
+    assert voice.mode is pa.AssemblyMode.PREFETCH and voice.optional_allowed is True
+    assert voice.reason == "mode_prefetch"
 
 
 # --- enum validation: unknown -> safe default + warning, never crash ------------
 
-def test_mode_text_unknown_falls_back_to_inline_with_warning(caplog):
+def test_mode_text_unknown_falls_back_to_default_with_warning(caplog):
     with caplog.at_level(logging.WARNING):
         cfg = _cfg(context_prepare_mode_text="bogus")
-    assert cfg.get("context_prepare_mode_text") == "inline"   # legacy, not a crash
+    # config level: invalid value -> warning + the built-in default (0.9.0: prefetch);
+    # the policy level still maps an unknown mode string to legacy inline (below).
+    assert cfg.get("context_prepare_mode_text") == "prefetch"
     assert "context_prepare_mode_text" in caplog.text
 
 
@@ -185,9 +190,9 @@ def test_text_modes_resolve_and_unknown_source_follows_config():
     pc = pa.PolicyConfig(mode_text="bogus")
     d = pa.resolve_policy(pa.SourceMode.EXPLICIT_TEXT, pc)
     assert d.mode is pa.AssemblyMode.INLINE and d.reason == "text_mode_unknown_legacy_inline"
-    # config-first: UNKNOWN source follows the config too (default = inline)
+    # config-first: UNKNOWN source follows the config too (0.9.0 default = prefetch)
     d = pa.resolve_policy(pa.SourceMode.UNKNOWN, _policy_from_config(PluginConfig()))
-    assert d.mode is pa.AssemblyMode.INLINE and d.reason == "mode_inline"
+    assert d.mode is pa.AssemblyMode.PREFETCH and d.reason == "mode_prefetch"
 
 
 def test_config_first_mode_resolution_two_state():
@@ -247,7 +252,9 @@ def test_c_modes_do_not_touch_b_flag(over):
 
 def test_b_flag_does_not_touch_c_modes():
     cfg = _cfg(layout_tail_state=True)
-    assert cfg.get("context_prepare_mode_text") == "inline"
+    # 0.9.0: the built-in default is the production mode (prefetch); the B flag
+    # leaves the C side untouched either way.
+    assert cfg.get("context_prepare_mode_text") == "prefetch"
     assert cfg.get("context_prepare_attach_deadline_ms") == 200
 
 
@@ -464,14 +471,19 @@ def baseline():
     return data
 
 
-@pytest.mark.parametrize("run_key", ["tail_off", "tail_on"])
-def test_golden_c_off_default_config_matches_baseline(baseline, run_key, tmp_path):
-    """AC-05-28a/58a (C5 scope): C5 keys at DEFAULT (C-off, no wiring, no context_prepare
-    overrides at all) -> assembly output byte-identical to the G2 baseline 1be1b97 under
-    the same B flag. Proves no hidden activation and that C1/C2/C5 added nothing to the
-    assembly bytes."""
-    result = run_golden_scenario(tmp_path / run_key, tail_state=(run_key == "tail_on"))
-    _assert_capture_same(baseline["runs"][run_key], result, f"golden default {run_key}")
+def test_golden_default_config_is_production_prefetch():
+    """0.9.0: the DEFAULT config is the production setup (mode_text=prefetch, wired),
+    so the legacy byte-identity golden (baseline 1be1b97) no longer applies to it —
+    that golden held while the default was C-off/inline. The byte-identity guarantee
+    for legacy output now lives in test_golden_explicit_c_off_matches_baseline (an
+    explicit mode_text=inline config is still byte-identical to the baseline). This
+    test pins the new contract: the default config resolves to PREFETCH at the
+    policy layer."""
+    pa = _prepare_attach()
+    d = pa.resolve_policy(pa.SourceMode.EXPLICIT_TEXT,
+                          _policy_from_config(PluginConfig()))
+    assert d.mode is pa.AssemblyMode.PREFETCH and d.optional_allowed is True
+    assert d.reason == "mode_prefetch"
 
 
 def test_golden_explicit_c_off_matches_baseline(baseline, tmp_path):

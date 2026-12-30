@@ -134,7 +134,9 @@ def test_a_laptop_session_keeps_its_own_name(tmp_path):
 def test_without_a_configured_name_there_is_no_machine(tmp_path):
     store = _store(tmp_path)
     _session(store, "claude-sess", "claude_code")
-    tools = ContextTools(store, None, None, None, _Engine())
+    # remote_machine pinned empty: the test is about the no-name case, and the
+    # built-in default is now the production name "main".
+    tools = ContextTools(store, None, None, None, _Engine(remote_machine=""))
 
     label = tools._source_label("2026-11-18T10:00:00+00:00",
                                 store.get_session_sources(["claude-sess"])["claude-sess"])
@@ -174,7 +176,10 @@ def test_the_previous_rows_show_the_name_and_the_offset(tmp_path, zone):
 def test_the_previous_rows_stay_unlabelled_without_a_name(tmp_path):
     store = _store(tmp_path)
     _session(store, "codex:old", "codex")
-    config = PluginConfig({"adapter_capabilities": ["memory"], "embedding_dim": 2})
+    # remote_machine pinned empty: the test is about the no-name case, and the
+    # built-in default is now the production name "main".
+    config = PluginConfig({"adapter_capabilities": ["memory"], "embedding_dim": 2,
+                           "remote_machine": ""})
 
     text = brief.build(str(tmp_path), "codex", "now", "startup", "/work/proj", config) or ""
     rows = [line[2:] for line in text.splitlines() if line.startswith("- ")]

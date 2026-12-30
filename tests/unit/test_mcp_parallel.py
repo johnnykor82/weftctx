@@ -175,17 +175,18 @@ def test_closing_stdin_waits_for_every_running_answer(tmp_path):
 
 
 @pytest.mark.parametrize("config, expected", [
-    ({}, 8),                              # missing → default
+    ({}, 10),                             # missing → default (0.9.0: the production limit)
     ({"mcp_max_parallel": 0}, 1),
     ({"mcp_max_parallel": -4}, 1),
-    ({"mcp_max_parallel": "x"}, 8),
+    ({"mcp_max_parallel": "x"}, 8),       # garbage → the _parallel_value literal 8
     ({"mcp_max_parallel": 3}, 3),
 ])
 def test_max_parallel_comes_from_the_config(tmp_path, config, expected):
     server = MemoryServer(AGENT, _home(tmp_path), config=config, start_worker=False)
 
     assert server.max_parallel == expected
-    assert DEFAULT_CONFIG["mcp_max_parallel"] == 8
+    # 0.9.0: the built-in default is the production limit
+    assert DEFAULT_CONFIG["mcp_max_parallel"] == 10
 
 
 def test_the_constructor_argument_wins_over_the_config(tmp_path):

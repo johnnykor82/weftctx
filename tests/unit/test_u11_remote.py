@@ -11,6 +11,7 @@ import json
 import os
 import pathlib
 import sqlite3
+import types
 
 import pytest
 
@@ -117,7 +118,9 @@ def test_ssh_argv_is_the_one_documented_shape():
 def test_machine_name_falls_back_to_the_short_hostname(monkeypatch):
     assert remote.machine_name(PluginConfig({"remote_machine": "laptop"})) == "laptop"
     monkeypatch.setattr(remote.socket, "gethostname", lambda: "Laptop.local")
-    assert remote.machine_name(PluginConfig({})) == "laptop"
+    # remote_machine pinned empty: the test is about the hostname fallback, and
+    # the 0.9.0 built-in default is the production name "main"
+    assert remote.machine_name(PluginConfig({"remote_machine": ""})) == "laptop"
 
 
 def test_run_remote_reports_a_missing_ssh_without_raising(monkeypatch):
@@ -417,7 +420,10 @@ def test_source_label_shows_the_machine(tmp_path):
     store.create_session("codex:s2", "cli", agent="codex")
 
     sources = store.get_session_sources(["codex:s1", "codex:s2"])
-    tools = ContextTools(None, None, None, None)
+    # engine stub with remote_machine pinned empty: the test is about the
+    # no-configured-name case; the 0.9.0 built-in default is the production "main"
+    tools = ContextTools(None, None, None, None,
+                         types.SimpleNamespace(config={"remote_machine": ""}))
     label = tools._source_label("2026-11-18T10:00:00+00:00", sources["codex:s1"])
     assert label.split(" · ")[0] == f"codex@{MACHINE}"
     assert label.endswith("· /work/proj")

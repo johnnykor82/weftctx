@@ -75,6 +75,34 @@ What to expect:
 - **To try it on a copy of your settings:** `--config-dir DIR`, or the agents' own `CLAUDE_CONFIG_DIR` / `CODEX_HOME`.
 - **To remove:** `weftctx uninstall claude-code` / `weftctx uninstall codex` removes exactly what was added; if the file has not changed since, it is restored byte for byte. Your memory stays.
 
+## Initial setup
+
+After the install, WeftCtx needs the addresses of its three services. `weftctx setup` asks for them interactively and checks each one with a short request; to configure by hand, edit `~/.weftctx/config.yaml` (for the Hermes plugin — the plugin's own `config.yaml`). The three places that matter:
+
+| Service | Keys in `config.yaml` | Without it |
+|---|---|---|
+| **LLM** (state enrichment: goal, decisions, topic tags) | `enrichment.endpoint`, `enrichment.model`, `enrichment.api_key` | empty endpoint — the agent host's own model is used (Hermes passes its model and key); an unreachable endpoint — the previous state stays, the turn is not delayed |
+| **Embeddings** (search by meaning) | `retrieval.embedding.endpoint`, `retrieval.embedding.model`, `retrieval.embedding.dim` | search falls back to words and recency only; topic switches are noticed worse; after 3 failures in a row the server is left alone for 60 seconds |
+| **Reranker** (second-stage ranking) | `retrieval.reranker.endpoint`, `retrieval.reranker.model`, `retrieval.reranker.api_key` | the semantic order is kept as-is; nothing breaks, results are just coarser |
+
+A minimal file with all three (the built-in defaults point at local endpoints — `127.0.0.1:8000` for embeddings, `127.0.0.1:4000` for the reranker and the LLM — so if your services live elsewhere, change the addresses):
+
+```yaml
+retrieval:
+  embedding:
+    endpoint: http://127.0.0.1:11434/v1   # e.g. Ollama
+    model: bge-m3
+    dim: 1024                             # must match the model; setup detects it
+  reranker:
+    endpoint: http://127.0.0.1:4000/v1/rerank
+    model: rerank
+enrichment:
+  endpoint: http://127.0.0.1:11434/v1
+  model: qwen3:4b
+```
+
+Never put a real API key into a file you publish; keep secrets in your local `config.yaml` only. `weftctx doctor` shows which services respond and which do not. The full reference of every setting: [config.yaml.example](config.yaml.example) (Russian and English).
+
 ## Two computers, one memory
 
 <p align="center"><img src="docs/images/03-two-computers.jpg" alt="Laptop sends its local queue over SSH to the main computer with the memory; search comes back" width="760"></p>
@@ -93,9 +121,9 @@ weftctx install claude-code             # or: codex
 ## Fast and sturdy search
 
 - **Search by meaning and by words at once**, across all sessions and agents, then sorted by the reranker. Fresh records get a gentle boost; repeats are shown once.
-- **Parallel calls.** An agent may call several memory tools at once; they run side by side (`mcp.max_parallel`, 8 by default).
+- **Parallel calls.** An agent may call several memory tools at once; they run side by side (`mcp.max_parallel`, 10 by default).
 - **A picky reranker does not break search.** Some hosted rerankers have a content filter that rejects certain texts. WeftCtx splits the request, finds exactly the rejected texts and remembers them in a shared file — so within a few searches everything is ranked in full again, for every agent and after restarts. Scores from different providers of the same model are brought to one scale.
-- **One reranker for the whole machine.** Several sessions may search at once; the reranker sees at most `reranker_global_max_parallel` requests in flight machine-wide (2 by default, `0` disables). Slot files next to the database do the counting, and the operating system frees a slot if the holding process dies.
+- **One reranker for the whole machine.** Several sessions may search at once; the reranker sees at most `reranker_global_max_parallel` requests in flight machine-wide (100 by default, `0` disables). Slot files next to the database do the counting, and the operating system frees a slot if the holding process dies.
 - **You pick how the parts go out.** `reranker_dispatch_mode` (`retrieval.reranker.dispatch_mode`): `slot` (default) starts the next part as soon as any machine-wide slot frees up; `batch` groups the parts into batches of `reranker_global_max_parallel` and starts the next batch only after the whole current one finished. Installations without the key switch to the `slot` behaviour in 0.8.3 (a deliberate default change); an invalid value falls back to `slot` with a warning.
 - **A tired reranker keeps the documents.** A 408/409/500 or a transport timeout is the server's state, not a property of the texts: the part splits and re-sends within the same budget as the 422 splits, and nothing is remembered. An HTTP 200 with only part of the scores is a too-large request too — the documents without a score are re-sent, never zeroed; if the retry budget runs out they sink to the tail marked unscored ("needs a re-run, not a zero"), with one warning line carrying the counters.
 - **A failing service is noticed quickly.** After three failures in a row WeftCtx stops waiting for that service for a while and works in limited mode, instead of making the agent wait on every call.
@@ -178,7 +206,7 @@ agents:
     session_brief: true
 ```
 
-Every setting with a plain-language description (in Russian): [config.yaml.example](config.yaml.example). Environment variables `WEFTCTX_<KEY>` override the file. **One database — one embedding model:** after changing the model run `weftctx reindex` (and `weftctx reindex --drop-old` when it is done).
+Every setting with a plain-language description (in Russian and English): [config.yaml.example](config.yaml.example). Environment variables `WEFTCTX_<KEY>` override the file. **One database — one embedding model:** after changing the model run `weftctx reindex` (and `weftctx reindex --drop-old` when it is done).
 
 ---
 

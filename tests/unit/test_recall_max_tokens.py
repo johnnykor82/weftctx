@@ -140,7 +140,8 @@ def _packet(lines):
 # --- REQ-10-04: config key, validation, documentation ------------------------------
 
 def test_config_default_and_key_path():
-    assert C.DEFAULT_CONFIG["layout_turn_recall_max_tokens"] == 0
+    # 0.9.0: the built-in default is the production cap (20000).
+    assert C.DEFAULT_CONFIG["layout_turn_recall_max_tokens"] == 20000
     assert C.KEY_PATHS["layout_turn_recall_max_tokens"] == "layout.turn_header.recall_max_tokens"
 
 
@@ -152,10 +153,11 @@ def test_valid_max_tokens_accepted():
 
 
 @pytest.mark.parametrize("bad", [-1, -20000, 1.5, "abc", "12.5", True, False])
-def test_invalid_max_tokens_falls_back_to_zero_with_warning(bad, caplog):
+def test_invalid_max_tokens_falls_back_to_default_with_warning(bad, caplog):
     with caplog.at_level(logging.WARNING):
         cfg = PluginConfig({"layout_turn_recall_max_tokens": bad})
-    assert cfg.get("layout_turn_recall_max_tokens") == 0
+    assert cfg.get("layout_turn_recall_max_tokens") == \
+        C.DEFAULT_CONFIG["layout_turn_recall_max_tokens"]
     msgs = " ".join(r.getMessage() for r in caplog.records)
     assert "layout_turn_recall_max_tokens" in msgs
 

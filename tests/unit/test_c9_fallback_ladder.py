@@ -96,8 +96,8 @@ def _deterministic_index(host):
     site's full retrieval (REQ-08-03) can surface the seeded marker."""
     eng = host.engine
     vec = [1.0] + [0.0] * (eng.indexer.embedding_dim - 1)
-    eng.indexer.get_embedding = lambda text: list(vec)
-    eng.indexer.get_embeddings_batch = lambda texts: [list(vec) for _ in texts]
+    eng.indexer.get_embedding = lambda text, **kw: list(vec)
+    eng.indexer.get_embeddings_batch = lambda texts, **kw: [list(vec) for _ in texts]
 
 
 # --- rung 1: deep — confirmed attach renders the recall, NO hint -------------------------

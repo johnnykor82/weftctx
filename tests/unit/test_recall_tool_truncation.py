@@ -4,7 +4,8 @@ WEFTCTX-08 REQ-08-04 extends the SAME helper to [RETRIEVED CONTEXT] (the
 block-level contract is pinned in section 5; the full matrix lives in
 test_weftctx08_phase02).
 
-`context_tool_output_max_chars` (default 0) = no truncation (byte-identical);
+`context_tool_output_max_chars` (0 = no truncation, byte-identical; the 0.9.0
+built-in default is the production cap 500) —
 N > 0 caps the tool-candidate content at N chars + one note line carrying the
 event id usable with fetch_event. user/assistant replies are never truncated;
 tail/seed outside the memory blocks (and the existing oversized-message cap)
@@ -12,7 +13,7 @@ stay untouched.
 """
 import pytest
 
-from weftctx_plugin.config import PluginConfig
+from weftctx_plugin.config import DEFAULT_CONFIG, PluginConfig
 from weftctx_plugin.weftctx.core import WeftCore
 from weftctx_plugin.weftctx.router import RetrievalCandidate
 from weftctx_plugin.weftctx.sawtooth import PREFETCH_STALENESS_NOTE
@@ -74,13 +75,14 @@ def _turn_recall(cleanup, tmp_path, cands, **overrides):
     return saw._turn_recall([], "вопрос", {"high": 800, "low": 600}, 1_700_000_000.0)
 
 
-# --- 1. default 0: the RECALL output stays byte-identical (AC-06-03) -------------------
+# --- 1. explicit 0: the RECALL output stays byte-identical (AC-06-03) -------------------
 
-def test_default_zero_recall_output_unchanged(cleanup, tmp_path):
+def test_zero_recall_output_unchanged(cleanup, tmp_path):
     cands = [_cand("user_message", "ev_u", "U" * 1200),
              _cand("assistant_message", "ev_a", "A" * 1200),
              _cand("tool_output", "ev_t", "T" * 1200)]
-    out = _turn_recall(cleanup, tmp_path, cands)
+    # explicit 0 pinned: the built-in default is the production cap since 0.9.0
+    out = _turn_recall(cleanup, tmp_path, cands, context_tool_output_max_chars=0)
     # golden: the exact legacy format -- header + one "[type id=event_id] content" line
     # per candidate, sorted by (-score, event_id), nothing truncated
     expected = RECALL_HEADER + "\n" + "\n".join(
@@ -90,12 +92,17 @@ def test_default_zero_recall_output_unchanged(cleanup, tmp_path):
     assert "ответ обрезан" not in out
 
 
-def test_explicit_zero_same_as_default(cleanup, tmp_path):
+def test_default_cap_truncates_like_explicit_500(cleanup, tmp_path):
+    # 0.9.0: the built-in default is the production cap; it truncates exactly
+    # like an explicit 500 (and unlike explicit 0, which keeps the legacy text).
     cands = [_cand("tool_call", "ev_t", "T" * 1200)]
     default = _turn_recall(cleanup, tmp_path / "d", cands)
     explicit = _turn_recall(cleanup, tmp_path / "e", cands,
-                            context_tool_output_max_chars=0)
-    assert explicit == default
+                            context_tool_output_max_chars=500)
+    legacy = _turn_recall(cleanup, tmp_path / "z", cands,
+                          context_tool_output_max_chars=0)
+    assert default == explicit
+    assert "T" * 1200 in legacy and "ответ обрезан" not in legacy
 
 
 # --- 2. N > 0: only tool candidates are capped -----------------------------------------
@@ -218,8 +225,9 @@ def test_retrieved_context_block_tool_capped(cleanup, tmp_path):
     assert msg["content"].count("ответ обрезан") == 1
 
 
-def test_retrieved_context_block_default_zero_byte_identical(cleanup, tmp_path):
-    eng = cleanup(_engine(tmp_path))          # default limit 0
+def test_retrieved_context_block_zero_byte_identical(cleanup, tmp_path):
+    # explicit 0 pinned: the built-in default is the production cap since 0.9.0
+    eng = cleanup(_engine(tmp_path, context_tool_output_max_chars=0))
     saw = eng.sawtooth
     cands = [_cand("user_message", "ev_u", "U" * 1200),
              _cand("tool_output", "ev_t", "T" * 1200)]
@@ -247,11 +255,11 @@ def test_existing_oversized_cap_unchanged(cleanup, tmp_path):
 # --- 6. config validation: safe fallback 0, project style (warning + default) ------------
 
 @pytest.mark.parametrize("value,expected", [
-    (-5, 0),          # negative -> fallback
-    ("abc", 0),       # non-numeric -> fallback
-    (5.5, 0),         # non-integer float -> fallback
-    (True, 0),        # bool is not an int here -> fallback
-    (None, 0),        # None -> fallback (active_window_tokens-style None is not this key)
+    (-5, DEFAULT_CONFIG["context_tool_output_max_chars"]),          # negative -> fallback
+    ("abc", DEFAULT_CONFIG["context_tool_output_max_chars"]),       # non-numeric -> fallback
+    (5.5, DEFAULT_CONFIG["context_tool_output_max_chars"]),         # non-integer float -> fallback
+    (True, DEFAULT_CONFIG["context_tool_output_max_chars"]),        # bool is not an int here -> fallback
+    (None, DEFAULT_CONFIG["context_tool_output_max_chars"]),        # None -> fallback (active_window_tokens-style None is not this key)
     (0, 0),
     (500, 500),
     ("500", 500),     # env-style numeric string coerces like the other int keys
@@ -261,5 +269,6 @@ def test_config_validation(value, expected):
     assert cfg.get("context_tool_output_max_chars") == expected
 
 
-def test_default_is_zero():
-    assert PluginConfig().get("context_tool_output_max_chars") == 0
+def test_default_is_production_cap():
+    # 0.9.0: the built-in default is the production cap.
+    assert PluginConfig().get("context_tool_output_max_chars") == 500

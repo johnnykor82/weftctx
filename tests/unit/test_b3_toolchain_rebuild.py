@@ -35,10 +35,14 @@ class Clock:
 
 
 def _engine(db, clock=None, tail_state=True, **overrides):
+    # inline prepare mode pinned explicitly: these tests isolate the rebuild
+    # decisions (topic/watermark); the 0.9.0 default prefetch adds a deferred
+    # rebuild path (deferred_apply) that changes the recorded reason
     values = {"assembly_mode": "sawtooth", "pass_through_overhead_initial": 0,
               "llm_enrichment_enabled": False, "reranker_enabled": False,
               "assembly_token_calibration": False, "assembly_min_steps_between_rebuilds": 1,
-              "layout_tail_state": tail_state, **WM, **overrides}
+              "layout_tail_state": tail_state,
+              "context_prepare_mode_text": "inline", **WM, **overrides}
     cfg = PluginConfig(values)
     cfg._config.update(values)
     eng = WeftCore(db_path=str(db), config=cfg)

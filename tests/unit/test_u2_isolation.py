@@ -16,7 +16,9 @@ SESSIONS = {"hermes-sess": "hermes", "claude-sess": "claude_code", "codex-sess":
 class _Engine:
     def __init__(self, agent, mode="shared"):
         self.agent = agent
-        self.config = {f"agent_{agent}_read": mode}
+        # remote_machine pinned empty: these tests are about read isolation and
+        # source labels, not about the production machine name (default "main").
+        self.config = {f"agent_{agent}_read": mode, "remote_machine": ""}
         self.session_id = "hermes-sess"
         self.current_segment_id = "seg-hermes-sess"
 

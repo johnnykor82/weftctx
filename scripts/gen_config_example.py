@@ -18,7 +18,6 @@ import config_docs  # noqa: E402
 
 OUTPUT = os.path.join(ROOT, "config.yaml.example")
 WIDTH = 78
-SECRET_KEYS = {"embedding_api_key", "reranker_api_key", "enricher_api_key"}
 
 HEADER = """\
 Справочник настроек WeftCtx — плагин weftctx для Hermes (файл создан автоматически).
@@ -45,6 +44,31 @@ WEFTCTX_<СТАРОЕ_ИМЯ_ЗАГЛАВНЫМИ>, например WEFTCTX_DRI
 config.yaml. Неверные значения плагин игнорирует с предупреждением и
 использует встроенное."""
 
+HEADER_EN = """\
+WeftCtx settings reference — the weftctx plugin for Hermes (file generated automatically).
+
+How to use:
+  1. Copy this file to config.yaml next to the plugin
+     (~/.hermes/plugins/weftctx/config.yaml).
+  2. Keep in config.yaml ONLY the lines you want to change.
+     Everything absent from config.yaml is taken from the built-in values.
+  3. The values below ARE the defaults.
+  4. After editing config.yaml, restart Hermes.
+
+Settings are grouped (budget, retrieval, ...). Write the group name and,
+indented by two spaces below it, its keys — as in this file.
+Old flat names (e.g. drift_threshold instead of
+segmentation.drift_threshold) still work, with a warning in the log.
+Every key can be overridden by an environment variable
+WEFTCTX_<LEGACY_KEY_NAME_IN_CAPS>, e.g. WEFTCTX_DRIFT_THRESHOLD=0.3
+(the old HERMES_CTX_ prefix also works; WEFTCTX_ wins).
+The environment variable beats config.yaml, and config.yaml beats the
+built-in values.
+
+Keys marked as secret hold access passwords — do not publish such a
+config.yaml. Invalid values are ignored by the plugin with a warning and
+the built-in value is used."""
+
 
 def scalar(value):
     if isinstance(value, bool):
@@ -56,11 +80,6 @@ def scalar(value):
     if isinstance(value, list):
         return "[" + ", ".join(scalar(v) for v in value) + "]"
     raise TypeError("unsupported default type: %r" % (value,))
-
-
-def shown_default(key):
-    """Value written to the example (secrets are blanked)."""
-    return "" if key in SECRET_KEYS else config.DEFAULT_CONFIG[key]
 
 
 def comment_lines(text, indent):
@@ -76,18 +95,24 @@ def comment_lines(text, indent):
 
 
 def key_comment(key, path):
-    text = config_docs.DESCRIPTIONS[path]
-    if key in SECRET_KEYS:
-        default = "встроенное значение скрыто" if key != "enricher_api_key" else "пусто"
-    else:
-        default = scalar(config.DEFAULT_CONFIG[key])
-    return "%s\nПо умолчанию: %s. Старое имя: %s." % (text, default, key)
+    """RU paragraph, then EN paragraph, then the default/legacy-name lines."""
+    default = scalar(config.DEFAULT_CONFIG[key])
+    ru = config_docs.DESCRIPTIONS[path]
+    en = config_docs.DESCRIPTIONS_EN[path]
+    return "%s\n\n%s\n\nПо умолчанию: %s. Старое имя: %s.\nDefault: %s. Legacy key name: %s." % (
+        ru, en, default, key, default, key)
 
 
 def build_tree():
-    """{group: {leaf: key | subgroup...}} ordered by KEY_PATHS."""
+    """{group: {leaf: key | subgroup...}} ordered by KEY_PATHS.
+
+    Internal keys (config.INTERNAL_KEYS) are excluded: they are real
+    registry keys but not user-facing tuning.
+    """
     tree = {}
     for key, path in config.KEY_PATHS.items():
+        if key in config.INTERNAL_KEYS:
+            continue
         node = tree
         parts = path.split(".")
         for part in parts[:-1]:
@@ -110,16 +135,17 @@ def render_node(node, prefix, depth, out):
         path = prefix + name
         out.append("")
         out.extend(comment_lines(key_comment(key, path), indent))
-        if key in SECRET_KEYS and key != "enricher_api_key":
-            out.append(" " * indent + "# (пустая строка здесь — только для примера, см. выше)")
-        out.append("%s%s: %s" % (" " * indent, name, scalar(shown_default(key))))
+        out.append("%s%s: %s" % (" " * indent, name, scalar(config.DEFAULT_CONFIG[key])))
     for name in groups:
         path = prefix + name
         title, intro = config_docs.GROUP_TITLES[path]
+        title_en, intro_en = config_docs.GROUP_TITLES_EN[path]
         out.append("")
         bar = "=" * (WIDTH - indent) if depth == 0 else "-" * (WIDTH - indent)
         out.append(" " * indent + "# " + bar[2:])
         out.extend(comment_lines("%s (%s)\n%s" % (title, path, intro), indent))
+        out.append("#")
+        out.extend(comment_lines("%s (%s)\n%s" % (title_en, path, intro_en), indent))
         out.append(" " * indent + "# " + bar[2:])
         out.append("%s%s:" % (" " * indent, name))
         render_node(node[name], path + ".", depth + 1, out)
@@ -127,6 +153,8 @@ def render_node(node, prefix, depth, out):
 
 def render():
     out = comment_lines(HEADER, 0)
+    out.append("#")
+    out.extend(comment_lines(HEADER_EN, 0))
     render_node(build_tree(), "", 0, out)
     # top-level groups need no leading blank-line duplication
     return "\n".join(out) + "\n"

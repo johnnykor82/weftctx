@@ -137,7 +137,10 @@ def test_minimum_recent_history_kept_despite_topic(tmp_path):
 
 
 def test_topic_disabled_keeps_plain_sawtooth(tmp_path):
-    host = _host(tmp_path, topic_aware_seed=False)
+    # assembly_low_watermark_ratio pinned to the pre-0.9.0 value: the test is
+    # about topic-off behaviour (old messages stay verbatim in the seed), and the
+    # production default (0.4) shrinks the seed below the older topic messages
+    host = _host(tmp_path, topic_aware_seed=False, assembly_low_watermark_ratio=0.8)
     chat = _turns("рыбалку", 0, 40) + _turns("микроконтроллеры", 40, 12)
     _grow(host, chat[:-3])  # everything before the newest user message
     prompt, rec = _rebuild_now(host, chat[:-1])

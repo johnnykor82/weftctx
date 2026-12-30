@@ -92,7 +92,12 @@ def test_bounded_pool_is_distinct_from_public_k(tmp_path, monkeypatch):
 
 def test_rerank_search_preserves_provenance_and_bounds_unlimited(tmp_path, monkeypatch):
     store, idx = fixture(tmp_path, monkeypatch)
-    router = R.ContextRouter(store, idx, {'reranker_enabled': True, 'reranker_endpoint': 'http://example.test/rerank'})
+    # pre-0.9.0 baseline pinned explicitly: the production defaults now send a
+    # wider pool with longer docs split into parts; this test is about the fused
+    # order and score scaling, not about parts
+    router = R.ContextRouter(store, idx, {'reranker_enabled': True, 'reranker_endpoint': 'http://example.test/rerank',
+                                          'reranker_search_pool': 40, 'reranker_doc_chars': 2000,
+                                          'reranker_max_request_chars': 0})
     rows = [{'event_id': str(n), 'content': 'x'*2500, 'similarity': .8, 'retrieval_score': .01} for n in range(65)]
     sent = []
     class Response:

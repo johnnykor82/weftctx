@@ -22,12 +22,42 @@
 # Ключи с пометкой «секрет» содержат пароли доступа — не публикуйте такой
 # config.yaml. Неверные значения плагин игнорирует с предупреждением и
 # использует встроенное.
+#
+# WeftCtx settings reference — the weftctx plugin for Hermes (file generated
+# automatically).
+#
+# How to use:
+#   1. Copy this file to config.yaml next to the plugin
+#      (~/.hermes/plugins/weftctx/config.yaml).
+#   2. Keep in config.yaml ONLY the lines you want to change.
+#      Everything absent from config.yaml is taken from the built-in values.
+#   3. The values below ARE the defaults.
+#   4. After editing config.yaml, restart Hermes.
+#
+# Settings are grouped (budget, retrieval, ...). Write the group name and,
+# indented by two spaces below it, its keys — as in this file.
+# Old flat names (e.g. drift_threshold instead of
+# segmentation.drift_threshold) still work, with a warning in the log.
+# Every key can be overridden by an environment variable
+# WEFTCTX_<LEGACY_KEY_NAME_IN_CAPS>, e.g. WEFTCTX_DRIFT_THRESHOLD=0.3
+# (the old HERMES_CTX_ prefix also works; WEFTCTX_ wins).
+# The environment variable beats config.yaml, and config.yaml beats the
+# built-in values.
+#
+# Keys marked as secret hold access passwords — do not publish such a
+# config.yaml. Invalid values are ignored by the plugin with a warning and
+# the built-in value is used.
 
 # ============================================================================
 # Бюджет контекста (budget)
 # Сколько токенов плагин разрешает занять собранному промпту и как делит это
 # место между блоками. Токен — это примерно 3-4 символа текста; провайдеры берут
 # деньги и считают лимиты в токенах.
+#
+# Context budget (budget)
+# How many tokens the plugin lets the assembled prompt take and how it splits
+# that space between blocks. A token is roughly 3-4 characters of text;
+# providers charge money and count limits in tokens.
 # ============================================================================
 budget:
 
@@ -38,7 +68,18 @@ budget:
   # Пока вся переписка (с накладными расходами) помещается в бюджет, плагин
   # ничего не меняет и отдаёт историю как есть. Уменьшайте число, чтобы
   # промпты были короче и дешевле даже у модели с огромным окном.
+  #
+  # Total prompt budget in tokens: how much history, retrieved memory and the
+  # state block take together. A positive number (e.g. 60000) wins; the
+  # percentage below is then ignored.
+  # 0 means “not set”: the budget is then computed as a percentage of the
+  # model's context window.
+  # While the whole conversation (plus overhead) fits the budget, the plugin
+  # changes nothing and passes the history through as-is. Lower the number to
+  # get shorter, cheaper prompts even with a model that has a huge window.
+  #
   # По умолчанию: 0. Старое имя: active_window_tokens.
+  # Default: 0. Legacy key name: active_window_tokens.
   absolute_tokens: 0
 
   # Какую долю окна модели занимать, если absolute_tokens = 0.
@@ -46,7 +87,16 @@ budget:
   # инструментов. Окно модели плагин узнаёт у Hermes; пока оно неизвестно,
   # считает 128000. Меньше значение — сборка включается раньше, промпты короче.
   # Не ставьте 0: бюджет станет нулевым.
+  #
+  # Which fraction of the model's context window to use when absolute_tokens = 0.
+  # A fraction from 0 to 1: 0.7 means 70%. The remainder is headroom for the
+  # model's answer and tool results. The plugin learns the window from Hermes;
+  # until it is known it assumes 128000. A smaller value makes assembly kick
+  # in earlier and prompts shorter.
+  # Do not set 0: the budget would become zero.
+  #
   # По умолчанию: 0.7. Старое имя: context_window_usage_percent.
+  # Default: 0.7. Legacy key name: context_window_usage_percent.
   context_window_usage_percent: 0.7
 
   # Стартовая оценка «невидимого» веса запроса в токенах: системный промпт
@@ -55,7 +105,18 @@ budget:
   # После первого ответа модели оценка заменяется реальной, если та больше
   # (только растёт). Увеличьте, если самый первый запрос не влезает в окно
   # модели. 0 — не закладывать ничего заранее.
+  #
+  # Initial estimate of the request's “invisible” weight in tokens: Hermes'
+  # system prompt, tool descriptions, wrapper markup. The plugin only sees the
+  # conversation text and adds this number when deciding whether the request
+  # fits the budget.
+  # After the first model response the estimate is replaced by the real one,
+  # if the real one is larger (it only grows). Raise it if the very first
+  # request does not fit the model's window. 0 — do not reserve anything up
+  # front.
+  #
   # По умолчанию: 16000. Старое имя: pass_through_overhead_initial.
+  # Default: 16000. Legacy key name: pass_through_overhead_initial.
   pass_through_overhead_initial: 16000
 
   # Доля бюджета под блок состояния [EXECUTION STATE] (цель, текущий шаг,
@@ -64,7 +125,17 @@ budget:
   # блока задаёт tools.state_cap_tokens. Три доли (состояние, найденное,
   # хвост) в сумме не должны превышать 1; остаток — запас под текущее
   # сообщение и неточность подсчёта токенов.
+  #
+  # Share of the budget for the [EXECUTION STATE] block (goal, current step,
+  # open questions). A fraction from 0 to 1, relative to the current assembly
+  # mode.
+  # In that mode the number is computed but not hard-applied: the block's real
+  # ceiling is set by tools.state_cap_tokens. The three shares (state,
+  # retrieved, tail) must not sum to more than 1; the remainder is headroom
+  # for the current message and tokenizer imprecision.
+  #
   # По умолчанию: 0.05. Старое имя: state_budget_ratio.
+  # Default: 0.05. Legacy key name: state_budget_ratio.
   state_ratio: 0.05
 
   # Доля бюджета под блок [RETRIEVED CONTEXT] — старые фрагменты, найденные
@@ -75,7 +146,19 @@ budget:
   # 0 — найденное из памяти в промпт не добавляется; проход по чистому вопросу
   # и пороги по объёму (thin_pool_ratio, still_thin_ratio) тоже перестают
   # работать.
+  #
+  # Share of the budget for the [RETRIEVED CONTEXT] block — older fragments
+  # found by semantic search. A fraction from 0 to 1, relative to the current
+  # assembly mode.
+  # More means the model gets more “memories”, but less room is left for the
+  # guaranteed tail. The fallback-search thresholds (thin_pool_ratio,
+  # still_thin_ratio) are computed from this share.
+  # 0 — nothing retrieved from memory is added to the prompt; the clean-query
+  # pass and the size thresholds (thin_pool_ratio, still_thin_ratio) stop
+  # working too.
+  #
   # По умолчанию: 0.3. Старое имя: retrieved_budget_ratio.
+  # Default: 0.3. Legacy key name: retrieved_budget_ratio.
   retrieved_ratio: 0.3
 
   # Что делать, если очередной найденный фрагмент целиком не помещается в
@@ -84,13 +167,27 @@ budget:
   # добавление останавливается. Если меньше — останавливаемся сразу.
   # Меньше число — плотнее заполнение, но больше обрубков; больше — аккуратнее,
   # но часть места пустует.
+  #
+  # What to do when the next retrieved fragment does not fit whole into the
+  # remaining [RETRIEVED CONTEXT] space. If at least this many tokens are
+  # left, the fragment is cut at the end and inserted, after which adding
+  # stops. If fewer are left, we stop immediately.
+  # A smaller number packs the block tighter but produces more truncated
+  # fragments; a larger one is tidier but leaves part of the space unused.
+  #
   # По умолчанию: 200. Старое имя: retrieved_min_partial_tokens.
+  # Default: 200. Legacy key name: retrieved_min_partial_tokens.
   retrieved_min_partial_tokens: 200
 
 # ============================================================================
 # Защищённый хвост (protected_tail)
 # Хвост — самые свежие сообщения диалога. Их плагин кладёт в промпт как есть, не
 # заменяя поиском по памяти, чтобы модель не теряла нить разговора.
+#
+# Protected tail (protected_tail)
+# The tail is the newest messages of the conversation. The plugin puts them into
+# the prompt as-is, without replacing them with memory search, so the model does
+# not lose the thread of the conversation.
 # ============================================================================
 protected_tail:
 
@@ -104,7 +201,20 @@ protected_tail:
   # этого числа. Меньше число — больше места под найденное из памяти.
   # 0 — гарантированной части нет (свежее добавит extend_to_fill, если оно
   # включено).
+  #
+  # The minimum number of newest messages the plugin always puts into the
+  # prompt unchanged. Messages are counted, not question-answer pairs; a tool
+  # call and its result count as one unit.
+  # This number is used elsewhere too: that many recent events are the
+  # reference point for search; until the session has more than that many
+  # events the agent gets a short memory hint; the cross-session probe runs
+  # only at the start of a session, while there are no more events than this.
+  # A smaller number leaves more room for retrieved memory.
+  # 0 — no guaranteed part (the fresh part is still added by extend_to_fill
+  # if it is enabled).
+  #
   # По умолчанию: 64. Старое имя: protected_tail_turns.
+  # Default: 64. Legacy key name: protected_tail_turns.
   floor_turns: 64
 
   # Доля бюджета под защищённый хвост. Доля от 0 до 1. Относится к текущему
@@ -113,7 +223,16 @@ protected_tail:
   # верхний предел: если включён extend_to_fill, хвост потом может вырасти
   # за счёт свободного места. Три доли (состояние, найденное, хвост) в сумме
   # не должны превышать 1.
+  #
+  # Share of the budget for the protected tail. A fraction from 0 to 1,
+  # relative to the current assembly mode. If the floor_turns messages take
+  # more than this share, the oldest of them are dropped (but never below two
+  # messages). This is not a hard upper bound: with extend_to_fill enabled
+  # the tail can grow afterwards into free space. The three shares (state,
+  # retrieved, tail) must not sum to more than 1.
+  #
   # По умолчанию: 0.55. Старое имя: protected_tail_ratio.
+  # Default: 0.55. Legacy key name: protected_tail_ratio.
   ratio: 0.55
 
   # Добирать хвост более старыми сообщениями, пока в бюджете есть свободное
@@ -123,25 +242,52 @@ protected_tail:
   # Включено — окно используется почти полностью, модель видит больше
   # недавней истории. Выключено — промпт может быть заметно короче бюджета.
   # Выключайте, если важнее короткие и дешёвые промпты.
+  #
+  # Extend the tail with older messages while the budget has free space. It
+  # works like this: state, retrieved memory and the minimal tail are placed
+  # first; if space remains, messages from the past are appended to the tail
+  # in whole chunks (newest to oldest) as long as they fit.
+  # Enabled — the window is used almost completely and the model sees more
+  # recent history. Disabled — the prompt may be noticeably shorter than the
+  # budget.
+  # Turn it off if short, cheap prompts matter more.
+  #
   # По умолчанию: true. Старое имя: tail_extension_enabled.
+  # Default: true. Legacy key name: tail_extension_enabled.
   extend_to_fill: true
 
   # Запас в токенах, который добор хвоста (extend_to_fill) не занимает.
   # Нужен, потому что счёт токенов приблизительный: без запаса малейшая
   # ошибка счёта приводила бы к переполнению и лишней обрезке. Увеличьте,
   # если в журнале часто видно «Budget collision». 0 — заполнять впритык.
+  #
+  # A token reserve that tail extension (extend_to_fill) does not use. It is
+  # needed because token counting is approximate: without a reserve the
+  # smallest counting error would overflow the budget and cause needless
+  # trimming. Raise it if the log often shows “Budget collision”. 0 — fill
+  # right up to the limit.
+  #
   # По умолчанию: 256. Старое имя: tail_extension_safety_margin_tokens.
+  # Default: 256. Legacy key name: tail_extension_safety_margin_tokens.
   extension_safety_margin_tokens: 256
 
 # ============================================================================
 # Подсчёт токенов (tokenizer)
 # Как плагин оценивает длину текста в токенах, чтобы уложиться в бюджет.
+#
+# Token counting (tokenizer)
+# How the plugin estimates text length in tokens so the prompt fits the budget.
 # ============================================================================
 tokenizer:
 
   # Выбор способа подсчёта токенов. Сейчас НЕ используется: код этот ключ не
   # читает и всегда считает через tiktoken. Менять бессмысленно.
+  #
+  # Choice of token-counting method. Currently NOT used: the code does not
+  # read this key and always counts via tiktoken. Changing it is pointless.
+  #
   # По умолчанию: "tiktoken". Старое имя: token_counter.
+  # Default: "tiktoken". Legacy key name: token_counter.
   counter: "tiktoken"
 
   # Имя кодировки tiktoken, по которой считается длина текста (например,
@@ -149,7 +295,15 @@ tokenizer:
   # токены считаются иначе. Если такой кодировки нет или tiktoken не
   # запустился, плагин пишет предупреждение и оценивает длину как число
   # символов, делённое на 4.
+  #
+  # The tiktoken encoding name used to measure text length (e.g.
+  # cl100k_base). Counting is approximate: models outside the OpenAI family
+  # tokenize differently. If the encoding is missing or tiktoken fails to
+  # start, the plugin logs a warning and estimates length as characters
+  # divided by 4.
+  #
   # По умолчанию: "cl100k_base". Старое имя: tokenizer_model.
+  # Default: "cl100k_base". Legacy key name: tokenizer_model.
   model: "cl100k_base"
 
 # ============================================================================
@@ -157,6 +311,11 @@ tokenizer:
 # Плагин хранит всю историю в базе и при сборке промпта ищет в ней фрагменты,
 # похожие на текущий вопрос. Здесь настраивается сам поиск и его запасные
 # проходы.
+#
+# Memory retrieval (retrieval)
+# The plugin stores the whole history in a database and, when assembling the
+# prompt, searches it for fragments similar to the current question. This group
+# configures the search itself and its fallback passes.
 # ============================================================================
 retrieval:
 
@@ -165,7 +324,16 @@ retrieval:
   # лишнее всё равно отрежет бюджет. Положительное число (например, 100 или
   # 200) ускоряет сборку на огромных сессиях, но может отсечь полезное.
   # Не путайте с результатами инструмента context_search: у него свой счёт.
+  #
+  # Cap on the number of candidates semantic search returns before scoring
+  # and the budget cut. 0 — no cap: everything similar enough is taken, and
+  # the budget trims the excess anyway. A positive number (e.g. 100 or 200)
+  # speeds up assembly on huge sessions but may cut useful material.
+  # Do not confuse this with the context_search tool results: the tool has
+  # its own count.
+  #
   # По умолчанию: 0. Старое имя: router_top_k.
+  # Default: 0. Legacy key name: router_top_k.
   router_top_k: 0
 
   # Порог для расширения поиска. Если в текущем сегменте найдено меньше
@@ -173,16 +341,34 @@ retrieval:
   # объединяются. Тот же порог применяется после удаления дубликатов хвоста
   # (там расширение дополнительно включается enable_wide_fallback).
   # 0 — выключить это правило.
-  # По умолчанию: 12. Старое имя: router_min_candidates.
-  min_candidates: 12
+  #
+  # Threshold for widening the search. If the current segment yielded fewer
+  # than this many candidates, the search is repeated across the whole
+  # session and the results are unioned. The same threshold applies after
+  # removing tail duplicates (there the widening is additionally governed by
+  # enable_wide_fallback).
+  # 0 — disable this rule.
+  #
+  # По умолчанию: 0. Старое имя: router_min_candidates.
+  # Default: 0. Legacy key name: router_min_candidates.
+  min_candidates: 0
 
   # Запасной проход «по всей сессии» после удаления дубликатов. Из найденного
   # убираются фрагменты, которые и так лежат в хвосте; если осталось слишком
   # мало (меньше min_candidates штук или короче thin_pool_ratio бюджета),
   # поиск повторяется по всем сегментам сессии. Выключено — этого прохода нет,
   # и сразу после возобновления сессии найденного может быть совсем немного.
-  # По умолчанию: true. Старое имя: fallback_wide_segment_enabled.
-  enable_wide_fallback: true
+  #
+  # Fallback “whole session” pass after deduplication. Fragments already in
+  # the tail are removed from the results; if too few remain (fewer than
+  # min_candidates items or shorter than thin_pool_ratio of the budget), the
+  # search is repeated across all segments of the session. Disabled — this
+  # pass does not exist, and right after resuming a session very little may
+  # be retrieved.
+  #
+  # По умолчанию: false. Старое имя: fallback_wide_segment_enabled.
+  # Default: false. Legacy key name: fallback_wide_segment_enabled.
+  enable_wide_fallback: false
 
   # Запасной проход «по чистому вопросу». Обычно запрос к памяти склеивается
   # из цели, текущего шага и вашего сообщения; если цель устарела, поиск
@@ -191,32 +377,67 @@ retrieval:
   # ваши сообщения (якорь query_anchor_user_messages; при 0 — только
   # последнее), и проходит те же фильтры, что и основной поиск.
   # Выключено — этого прохода нет.
-  # По умолчанию: true. Старое имя: fallback_clean_query_enabled.
-  enable_clean_query_fallback: true
+  #
+  # Fallback “clean query” pass. The memory query is usually glued from the
+  # goal, the current step and your message; if the goal is stale, the search
+  # drifts to the old topic. If retrieval is still thin (less than
+  # still_thin_ratio of the budget), the plugin searches the whole session
+  # using only your messages (the query_anchor_user_messages anchor; with 0 —
+  # only the latest one) and applies the same filters as the main search.
+  # Disabled — this pass does not exist.
+  #
+  # По умолчанию: false. Старое имя: fallback_clean_query_enabled.
+  # Default: false. Legacy key name: fallback_clean_query_enabled.
+  enable_clean_query_fallback: false
 
   # Когда включать запасной проход по всей сессии (enable_wide_fallback).
   # Доля от 0 до 1 от бюджета блока найденного: если найденные фрагменты
   # занимают меньше этой доли бюджета, проход запускается. Больше значение —
   # запасной проход срабатывает чаще. 0 — по объёму не срабатывает вообще
   # (остаётся только правило min_candidates по числу фрагментов).
-  # По умолчанию: 0.2. Старое имя: fallback_thin_pool_ratio.
-  thin_pool_ratio: 0.2
+  #
+  # When to run the whole-session fallback pass (enable_wide_fallback). A
+  # fraction from 0 to 1 of the retrieved block's budget: if the retrieved
+  # fragments take less than this share of the budget, the pass runs. A
+  # larger value makes the fallback trigger more often. 0 — the size rule
+  # never triggers (only the min_candidates count rule remains).
+  #
+  # По умолчанию: 0.0. Старое имя: fallback_thin_pool_ratio.
+  # Default: 0.0. Legacy key name: fallback_thin_pool_ratio.
+  thin_pool_ratio: 0.0
 
   # Когда включать проход по чистому вопросу (enable_clean_query_fallback).
   # Доля от 0 до 1 от бюджета блока найденного: если после первого запасного
   # прохода фрагменты всё ещё занимают меньше этой доли, запускается поиск по
   # вашему последнему сообщению. Больше значение — срабатывает чаще.
   # 0 — проход не запускается.
-  # По умолчанию: 0.5. Старое имя: fallback_still_thin_ratio.
-  still_thin_ratio: 0.5
+  #
+  # When to run the clean-query pass (enable_clean_query_fallback). A
+  # fraction from 0 to 1 of the retrieved block's budget: if after the first
+  # fallback pass the fragments still take less than this share, a search by
+  # your latest message runs. A larger value makes it trigger more often.
+  # 0 — the pass never runs.
+  #
+  # По умолчанию: 0.0. Старое имя: fallback_still_thin_ratio.
+  # Default: 0.0. Legacy key name: fallback_still_thin_ratio.
+  still_thin_ratio: 0.0
 
   # Сколько последних ваших сообщений входить в запрос к памяти (якорь).
   # Текущее сообщение берётся целиком, предыдущие — в хронологическом
   # порядке и обрезанные до 500 символов, чтобы длинное старое сообщение не
   # перетирало запрос. N=0 — прежнее поведение: запрос строится только из
   # цели, текущего шага и вашего сообщения. Рабочее значение — 2–3.
-  # По умолчанию: 0. Старое имя: query_anchor_user_messages.
-  query_anchor_user_messages: 0
+  #
+  # How many of your latest messages go into the memory query (the anchor).
+  # The current message is taken whole; previous ones are taken in
+  # chronological order and truncated to 500 characters so a long old message
+  # does not drown the query. N=0 is the previous behaviour: the query is
+  # built only from the goal, the current step and your message. A working
+  # value is 2–3.
+  #
+  # По умолчанию: 3. Старое имя: query_anchor_user_messages.
+  # Default: 3. Legacy key name: query_anchor_user_messages.
+  query_anchor_user_messages: 3
 
   # Вес вашей части запроса во взвешенных эмбеддингах: итоговый вектор =
   # w * (эмбеддинг якоря из ваших сообщений) + (1 - w) * (эмбеддинг цели и
@@ -224,35 +445,71 @@ retrieval:
   # эмбеддинг одной склеенной строки. w=1 — только ваши сообщения, состояние
   # не влияет. Рабочее значение — 0.7 (70% якорю, 30% состоянию). Действует
   # только вместе с query_anchor_user_messages > 0.
-  # По умолчанию: 0.0. Старое имя: query_user_weight.
-  query_user_weight: 0.0
+  #
+  # Weight of your part of the query in the weighted embeddings: final vector
+  # = w * (embedding of the anchor from your messages) + (1 - w) *
+  # (embedding of the goal and current step). Range 0 to 1. w=0 is the
+  # previous behaviour: one embedding of one glued string. w=1 — only your
+  # messages, the state does not matter. A working value is 0.7 (70% anchor,
+  # 30% state). Applies only together with query_anchor_user_messages > 0.
+  #
+  # По умолчанию: 0.7. Старое имя: query_user_weight.
+  # Default: 0.7. Legacy key name: query_user_weight.
+  query_user_weight: 0.7
 
   # --------------------------------------------------------------------------
   # Эмбеддинги — «смысловые отпечатки» текста (retrieval.embedding)
   # Эмбеддинг — это набор чисел, по которому программа сравнивает тексты по
   # смыслу. Их считает отдельный сервер; здесь указано, где он находится и какая
   # модель считает.
+#
+  # Embeddings — semantic fingerprints of text (retrieval.embedding)
+  # An embedding is a set of numbers by which a program compares texts by meaning.
+  # They are computed by a separate server; here you say where that server lives
+  # and which model computes the vectors.
   # --------------------------------------------------------------------------
   embedding:
 
     # Считать ли эмбеддинги. «false» — сервер эмбеддингов не нужен, поиск по
     # памяти идёт только по словам. Подходит, если своего сервера эмбеддингов
     # нет.
+    #
+    # Whether to compute embeddings. “false” — no embedding server is needed and
+    # memory search runs on words only. Fits when you have no embedding server
+    # of your own.
+    #
     # По умолчанию: true. Старое имя: embedding_enabled.
+    # Default: true. Legacy key name: embedding_enabled.
     enabled: true
 
     # Тип провайдера эмбеддингов. Сейчас НЕ используется: код этот ключ не
     # читает и всегда шлёт запрос в формате OpenAI (POST на /v1/embeddings).
     # Значения «ollama» или «openai_compatible» ничего не меняют. Подключить
     # другой сервер можно через endpoint и model, если он понимает такой запрос.
+    #
+    # Embedding provider type. Currently NOT used: the code does not read this
+    # key and always sends an OpenAI-format request (POST to /v1/embeddings).
+    # The values “ollama” or “openai_compatible” change nothing. You can point
+    # at another server via endpoint and model if it understands that request
+    # format.
+    #
     # По умолчанию: "jina_compatible". Старое имя: embedding_provider.
+    # Default: "jina_compatible". Legacy key name: embedding_provider.
     provider: "jina_compatible"
 
     # Имя модели эмбеддингов, которое плагин передаёт серверу. Оно же
     # запоминается вместе с каждым сохранённым вектором. Если сменить модель
     # на другую, старые векторы перестают подходить: поиск ухудшится, пока вы не
     # пересчитаете их (см. reindex_on_model_change). Менять только осознанно.
+    #
+    # The embedding model name the plugin sends to the server. It is also
+    # remembered with every stored vector. If you switch to a different model,
+    # old vectors stop matching: search degrades until you recompute them (see
+    # reindex_on_model_change). Change only deliberately.
+    #
     # По умолчанию: "jina-embeddings-v5-text-small-retrieval-mlx". Старое имя:
+    # embedding_model.
+    # Default: "jina-embeddings-v5-text-small-retrieval-mlx". Legacy key name:
     # embedding_model.
     model: "jina-embeddings-v5-text-small-retrieval-mlx"
 
@@ -260,40 +517,80 @@ retrieval:
     # (http://127.0.0.1:8000) — плагин сам допишет /v1/embeddings; адрес с /v1
     # на конце или с /embeddings на конце тоже понимается. Ожидание ответа —
     # 60 секунд (не настраивается). Если сервер подряд ошибается 3 раза, плагин
-    # на 5 минут перестаёт его дёргать: новые события сохраняются без
+    # на 60 секунд перестаёт его дёргать: новые события сохраняются без
     # эмбеддингов, а поиск опирается на слова и свежесть.
+    #
+    # Address of the embedding server. A bare address (http://127.0.0.1:8000)
+    # works — the plugin appends /v1/embeddings itself; an address ending in
+    # /v1 or /embeddings is understood too. The response wait is 60 seconds
+    # (not configurable). If the server fails 3 times in a row, the plugin
+    # stops calling it for 60 seconds: new events are stored without embeddings
+    # and search falls back to words and recency.
+    #
     # По умолчанию: "http://127.0.0.1:8000". Старое имя: embedding_endpoint.
+    # Default: "http://127.0.0.1:8000". Legacy key name: embedding_endpoint.
     endpoint: "http://127.0.0.1:8000"
 
     # СЕКРЕТ — не публиковать. Ключ доступа к серверу эмбеддингов, передаётся
-    # как «Bearer»-токен. У локального сервера обычно хватает встроенной
-    # заглушки. В этом файле стоит пустая строка только для примера: настоящее
-    # значение по умолчанию зашито в плагин. Не оставляйте пустую строку в
-    # своём config.yaml, если не меняете ключ — она заменит встроенное значение.
-    # По умолчанию: встроенное значение скрыто. Старое имя: embedding_api_key.
-    # (пустая строка здесь — только для примера, см. выше)
+    # как «Bearer»-токен. По умолчанию пусто: сервер получает пустой Bearer-
+    # заголовок, и локальному серверу без авторизации этого хватает. Укажите
+    # ключ, если сервер его проверяет; в публичный config.yaml ключ не
+    # вносите.
+    #
+    # SECRET — do not publish. Access key for the embedding server, sent as a
+    # “Bearer” token. Empty by default: the server receives an empty Bearer
+    # header, which is enough for a local server without auth. Set a key if
+    # your server checks it; never put a real key into a published
+    # config.yaml.
+    #
+    # По умолчанию: "". Старое имя: embedding_api_key.
+    # Default: "". Legacy key name: embedding_api_key.
     api_key: ""
 
     # Размерность вектора — сколько чисел в одном эмбеддинге. Должна точно
     # совпадать с тем, что возвращает модель; векторы другой длины плагин
     # отбрасывает. Должна быть больше нуля. Менять только вместе со сменой
     # модели и пересчётом векторов.
+    #
+    # Vector dimensionality — how many numbers one embedding holds. It must
+    # exactly match what the model returns; vectors of another length are
+    # discarded by the plugin. Must be greater than zero. Change only together
+    # with a model switch and vector recomputation.
+    #
     # По умолчанию: 1024. Старое имя: embedding_dim.
+    # Default: 1024. Legacy key name: embedding_dim.
     dim: 1024
 
     # Сколько текстов плагин отправляет серверу эмбеддингов за один запрос, когда
     # в фоне индексирует новые сообщения. Больше — меньше запросов, но тяжелее
     # каждый; уменьшайте, если сервер падает или ругается на большие пачки.
     # 0 заменяется значением по умолчанию.
-    # По умолчанию: 16. Старое имя: embedding_batch_size.
-    batch_size: 16
+    #
+    # How many texts the plugin sends to the embedding server in one request
+    # while indexing new messages in the background. More — fewer requests but
+    # heavier each; lower it if the server crashes or complains about big
+    # batches.
+    # 0 is replaced by the default value.
+    #
+    # По умолчанию: 1. Старое имя: embedding_batch_size.
+    # Default: 1. Legacy key name: embedding_batch_size.
+    batch_size: 1
 
     # Что делать при запуске, если в базе есть векторы от другой модели
     # эмбеддингов, чем сейчас в настройках. Выключено — только предупреждение в
     # журнале, поиск по старым записям при этом ухудшается. Включено — старые
     # векторы удаляются и все события пересчитываются новой моделью: это долго
     # и нагружает сервер эмбеддингов. После пересчёта верните false.
+    #
+    # What to do at startup if the database holds vectors from a different
+    # embedding model than the one currently configured. Disabled — only a
+    # warning in the log, and search over old records degrades. Enabled — old
+    # vectors are deleted and every event is recomputed with the new model:
+    # this is slow and loads the embedding server. Set it back to false after
+    # the recompute.
+    #
     # По умолчанию: false. Старое имя: reindex_on_model_change.
+    # Default: false. Legacy key name: reindex_on_model_change.
     reindex_on_model_change: false
 
   # --------------------------------------------------------------------------
@@ -302,6 +599,12 @@ retrieval:
   # заново оценивает, насколько каждый найденный фрагмент подходит к вопросу, и
   # переставляет их. Если реранкер недоступен, плагин молча оставляет прежний
   # порядок.
+#
+  # Reranker (retrieval.reranker)
+  # The reranker is a second, more precise ranking pass over the retrieved
+  # fragments: a separate model re-scores how well each fragment matches the
+  # question and reorders them. If the reranker is unavailable, the plugin
+  # silently keeps the previous order.
   # --------------------------------------------------------------------------
   reranker:
 
@@ -311,7 +614,17 @@ retrieval:
     # Выключено — остаётся порядок по смыслу (для инструмента — слитый порядок
     # смыслового и словесного поиска). Любая ошибка реранкера не ломает работу:
     # порядок просто остаётся прежним. Пустой endpoint тоже отключает реранкер.
+    #
+    # Enable the reranker. Enabled — retrieved candidates are sent to the
+    # endpoint, it returns scores, and the order is re-ranked (for both the
+    # automatic prompt assembly and the context_search tool).
+    # Disabled — the semantic order stays (for the tool — the merged order of
+    # semantic and word search). Any reranker error does not break anything:
+    # the order simply stays as it was. An empty endpoint also disables the
+    # reranker.
+    #
     # По умолчанию: true. Старое имя: reranker_enabled.
+    # Default: true. Legacy key name: reranker_enabled.
     enabled: true
 
     # Адрес реранк-сервера, полный (например, http://127.0.0.1:4000/v1/rerank).
@@ -319,22 +632,44 @@ retrieval:
     # форматы Cohere/BGE ({results: [{index, relevance_score}]}) и Jina
     # ({scores: [...]}). Если стоит заглушка, а сервера нет, каждый запрос
     # потратит время на ожидание — отключите реранкер или поправьте адрес.
+    #
+    # Full address of the rerank server (e.g. http://127.0.0.1:4000/v1/rerank).
+    # The server receives {model, query, documents} and returns scores: the
+    # Cohere/BGE format ({results: [{index, relevance_score}]}) and the Jina
+    # format ({scores: [...]}) are understood. If a placeholder is set but no
+    # server exists, every request burns time waiting — disable the reranker or
+    # fix the address.
+    #
     # По умолчанию: "http://127.0.0.1:4000/v1/rerank". Старое имя:
+    # reranker_endpoint.
+    # Default: "http://127.0.0.1:4000/v1/rerank". Legacy key name:
     # reranker_endpoint.
     endpoint: "http://127.0.0.1:4000/v1/rerank"
 
     # Имя модели реранкера, которое плагин шлёт в поле model. В LiteLLM это
     # обычно псевдоним. Пустое значение заменяется на «rerank».
+    #
+    # The reranker model name the plugin sends in the model field. In LiteLLM
+    # this is usually an alias. An empty value is replaced with “rerank”.
+    #
     # По умолчанию: "rerank". Старое имя: reranker_model.
+    # Default: "rerank". Legacy key name: reranker_model.
     model: "rerank"
 
     # СЕКРЕТ — не публиковать. Ключ доступа к реранк-серверу (Bearer-токен).
-    # В этом файле стоит пустая строка только для примера: настоящее значение
-    # по умолчанию зашито в плагин. Не оставляйте пустую строку в своём
-    # config.yaml, если не меняете ключ — она заменит встроенное значение.
-    # Пустой ключ означает «заголовок авторизации не отправлять».
-    # По умолчанию: встроенное значение скрыто. Старое имя: reranker_api_key.
-    # (пустая строка здесь — только для примера, см. выше)
+    # По умолчанию пусто: сервер получает пустой Bearer-заголовок, и локальному
+    # серверу без авторизации (например, LiteLLM без ключей) этого хватает.
+    # Укажите ключ, если сервер его проверяет; в публичный config.yaml ключ не
+    # вносите.
+    #
+    # SECRET — do not publish. Access key for the rerank server (Bearer
+    # token). Empty by default: the server receives an empty Bearer header,
+    # which is enough for a local server without auth (e.g. LiteLLM without
+    # keys). Set a key if your server checks it; never put a real key into a
+    # published config.yaml.
+    #
+    # По умолчанию: "". Старое имя: reranker_api_key.
+    # Default: "". Legacy key name: reranker_api_key.
     api_key: ""
 
     # Сколько лучших кандидатов оставить после реранка при автоматической сборке
@@ -343,7 +678,17 @@ retrieval:
     # по умолчанию серверу ничего не передаётся. Для инструмента context_search
     # плагин сам по этому числу ничего не отбрасывает (число результатов задаёт
     # вызов инструмента); серверу оно уходит так же, как и в автоматической сборке.
+    #
+    # How many best candidates to keep after reranking during automatic prompt
+    # assembly; the rest are dropped on our side, in the plugin. 0 — keep
+    # all. This number is sent to the server only if request_limit_param is
+    # set; by default nothing is passed to the server. For the context_search
+    # tool the plugin drops nothing by this number (the tool call sets the
+    # result count); to the server it is sent the same way as in automatic
+    # assembly.
+    #
     # По умолчанию: 0. Старое имя: reranker_top_k.
+    # Default: 0. Legacy key name: reranker_top_k.
     top_k: 0
 
     # Как передать лимит (top_k выше) самому реранк-серверу. Допустимо: «» (ничего
@@ -351,41 +696,87 @@ retrieval:
     # предупреждением. Пустое по умолчанию, потому что часть серверов (NVIDIA NIM)
     # отвергает параметр top_k целиком. Имя шлётся только когда top_k больше 0,
     # со значением top_k.
+    #
+    # How to pass the limit (top_k above) to the rerank server itself.
+    # Allowed: “” (pass nothing), “top_n” or “top_k”; any other value is
+    # ignored with a warning. Empty by default because some servers (NVIDIA
+    # NIM) reject the top_k parameter entirely. The name is sent only when
+    # top_k is greater than 0, with the value of top_k.
+    #
     # По умолчанию: "". Старое имя: reranker_request_limit_param.
+    # Default: "". Legacy key name: reranker_request_limit_param.
     request_limit_param: ""
 
     # Сколько кандидатов инструмент context_search отдаёт реранкеру. Берутся
     # лучшие по слитому порядку; остальные идут после них в прежнем порядке.
     # Больше — шире охват, но дольше и тяжелее запрос. Для автоматической сборки
     # промпта не применяется: туда на реранк идут все найденные кандидаты.
-    # По умолчанию: 40. Старое имя: reranker_search_pool.
-    search_pool: 40
+    #
+    # How many candidates the context_search tool hands to the reranker. The
+    # best ones by the merged order are taken; the rest follow them in the
+    # previous order. More — wider coverage, but a slower and heavier request.
+    # Not applied to automatic prompt assembly: there all retrieved candidates
+    # go to the rerank.
+    #
+    # По умолчанию: 300. Старое имя: reranker_search_pool.
+    # Default: 300. Legacy key name: reranker_search_pool.
+    search_pool: 300
 
     # Сколько первых символов каждого фрагмента отправляется реранкеру
     # (символов, не токенов). Больше — точнее оценка длинных фрагментов, но
     # тяжелее запрос. Меньше — быстрее. Остальной текст реранкер не видит.
-    # По умолчанию: 2000. Старое имя: reranker_doc_chars.
-    doc_chars: 2000
+    #
+    # How many leading characters of each fragment are sent to the reranker
+    # (characters, not tokens). More — more accurate scoring of long fragments
+    # but a heavier request. Less — faster. The reranker never sees the rest
+    # of the text.
+    #
+    # По умолчанию: 8000. Старое имя: reranker_doc_chars.
+    # Default: 8000. Legacy key name: reranker_doc_chars.
+    doc_chars: 8000
 
     # Сколько секунд ждать ответ реранкера. По истечении срока плагин оставляет
     # прежний порядок и работает дальше. Больше — выше шанс дождаться на
     # медленном сервере, но дольше каждая сборка при сбое. Пока реранкер думает,
     # запрос к модели ждёт.
+    #
+    # How many seconds to wait for the reranker's answer. After the deadline
+    # the plugin keeps the previous order and carries on. More — a better
+    # chance to get an answer from a slow server, but every failed assembly
+    # takes longer. While the reranker thinks, the model request waits.
+    #
     # По умолчанию: 45. Старое имя: reranker_timeout_seconds.
+    # Default: 45. Legacy key name: reranker_timeout_seconds.
     timeout_seconds: 45
 
     # Сколько секунд всего можно ждать реранкер за один запрос к модели. За один
     # запрос поиск может пройти несколько раз (пересборка, свежий поиск,
     # запасные проходы), и без общего лимита ожидания складываются. Когда лимит
     # исчерпан, остальные проходы идут без реранкера. 0 — без общего лимита.
+    #
+    # How many seconds in total the reranker may be waited for during one model
+    # request. One request may run the search several times (rebuild, fresh
+    # search, fallback passes), and without a shared limit the waits add up.
+    # When the budget is exhausted, the remaining passes run without the
+    # reranker. 0 — no shared limit.
+    #
     # По умолчанию: 60. Старое имя: reranker_turn_budget_seconds.
+    # Default: 60. Legacy key name: reranker_turn_budget_seconds.
     turn_budget_seconds: 60
 
     # Сколько лучших кандидатов отправлять реранкеру при сборке промпта. 0 — всех
     # (на длинных сессиях это сотни фрагментов, и реранкер отвечает медленно).
     # Положительное число — только лучшие по первичной оценке; остальные идут
     # после них.
+    #
+    # How many best candidates to send to the reranker during prompt assembly.
+    # 0 — all of them (on long sessions that is hundreds of fragments, and the
+    # reranker answers slowly).
+    # A positive number — only the best by the primary score; the rest follow
+    # them.
+    #
     # По умолчанию: 300. Старое имя: reranker_max_docs.
+    # Default: 300. Legacy key name: reranker_max_docs.
     max_docs: 300
 
     # Сколько всего символов документов можно отправить реранкеру одним запросом.
@@ -397,8 +788,21 @@ retrieval:
     # Бесплатный NVIDIA-эндпоинт отвергает запросы длиннее ~120 000 символов и
     # отвечает 422 с обманчивым текстом «input rejected by content safety
     # screening»; предел ниже этого числа отправляет такую работу частями.
-    # По умолчанию: 100000. Старое имя: reranker_max_request_chars.
-    max_request_chars: 100000
+    #
+    # How many document characters in total may be sent to the reranker in one
+    # request. Counted after the doc_chars cut: the sum over the pool's
+    # documents. A longer pool is split into parts of at most this size; the
+    # parts go in parallel (no more than min(mcp.max_parallel,
+    # global_max_parallel) at a time) and the scores are reassembled by index —
+    # the order is the same as one big request would give. 0 — always a single
+    # request, as before.
+    # The free NVIDIA endpoint rejects requests longer than ~120,000 characters
+    # and answers 422 with the misleading text “input rejected by content
+    # safety screening”; a limit below that number sends such work in parts.
+    #
+    # По умолчанию: 8000. Старое имя: reranker_max_request_chars.
+    # Default: 8000. Legacy key name: reranker_max_request_chars.
+    max_request_chars: 8000
 
     # Сколько дополнительных запросов к реранкеру разрешено на обход
     # отказов фильтра безопасности. Бесплатный NVIDIA отвечает 422
@@ -422,7 +826,29 @@ retrieval:
     # реранкера (опускаются только доказанно отклонённые). 0 — не
     # дробить: одна отвергнутая часть лишает сортировки весь пул, как
     # было раньше.
+    #
+    # How many extra reranker requests are allowed to work around safety-filter
+    # rejections. The free NVIDIA endpoint answers 422 “input rejected by
+    # content safety screening” for some genuine texts from memory — it is
+    # neither the request size nor a service outage. A rejected part is split
+    # in half and resent until the rejected piece shrinks to a single
+    # document; that document stays unscored (at the very bottom in automatic
+    # assembly) and is remembered, the others are sorted as usual.
+    # Fingerprints of rejected texts live in the shared reranker-rejected.txt
+    # file in the database folder, so the Hermes gateway and all agent memory
+    # servers see them, and they survive restarts.
+    # Before every round, documents with already known texts are removed from
+    # the parts without a request — identical copies are resolved immediately.
+    # Example: a part of 50 documents with one “bad” one — about 12 extra
+    # requests; when bad texts come in clusters, several turns in a row find
+    # new ones, and over a few turns the pool gets sorted whole again. When
+    # the limit or the shared turn_budget_seconds is exhausted, not-yet
+    # resolved documents stay unscored and the whole pool this time keeps the
+    # unreranked order (only proven-rejected ones are dropped). 0 — do not
+    # split: one rejected part costs the whole pool its sorting, as before.
+    #
     # По умолчанию: 32. Старое имя: reranker_rejection_retries.
+    # Default: 32. Legacy key name: reranker_rejection_retries.
     rejection_retries: 32
 
     # Сколько запросов к реранкеру одновременно по ВСЕЙ машине. Все процессы
@@ -436,8 +862,23 @@ retrieval:
     # (действует только per-process mcp.max_parallel). Любая ошибка слотов не
     # ломает поиск: лимит просто не применяется, с одним предупреждением в
     # журнал. Изменение вступает в силу после перезапуска процесса.
-    # По умолчанию: 2. Старое имя: reranker_global_max_parallel.
-    global_max_parallel: 2
+    #
+    # How many reranker requests may run at the same time across the WHOLE
+    # machine. All WeftCtx processes (Hermes, Claude Code, Codex, CLI) hold
+    # slots — lock files in the rerank-slots directory next to the database —
+    # so no more than N requests are in flight on the reranker regardless of
+    # how many sessions are alive. A slot is held for exactly one HTTP request,
+    # and the OS removes it itself if the holding process dies unexpectedly:
+    # dead slots do not accumulate. If processes are configured differently,
+    # the machine-wide limit equals the N of the “widest” live process. 0 —
+    # the limit is off (only the per-process mcp.max_parallel applies). Any
+    # slot error does not break search: the limit is simply not applied, with
+    # one warning in the log. The change takes effect after a process
+    # restart.
+    #
+    # По умолчанию: 100. Старое имя: reranker_global_max_parallel.
+    # Default: 100. Legacy key name: reranker_global_max_parallel.
+    global_max_parallel: 100
 
     # Режим отправки частей пула документов реранкеру. Доступны два режима:
     # "slot" (дефолт) — части отправляются непрерывно: следующая часть стартует,
@@ -451,13 +892,36 @@ retrieval:
     # уходят одной волной с капом per-process mcp.max_parallel (поведение 0.8.2).
     # Неверное значение — предупреждение в журнал и дефолт "slot". Изменение
     # вступает в силу после перезапуска процесса.
+    #
+    # How parts of the document pool are sent to the reranker. Two modes:
+    # “slot” (default) — parts are sent continuously: the next part starts as
+    # soon as any global slot frees up (machine-wide cap — global_max_parallel),
+    # without waiting for a “batch” to finish; “batch” — parts are grouped into
+    # batches of global_max_parallel parts (the last batch may be smaller); a
+    # batch is sent as a whole and the next one starts only after all parts of
+    # the current one finish. Batch splitting applies to EVERY reranker
+    # request, including retry rounds after a filter rejection (422).
+    # With global_max_parallel: 0 (limit off) the mode does nothing: all parts
+    # go in one wave capped by the per-process mcp.max_parallel (the 0.8.2
+    # behaviour).
+    # An invalid value — a warning in the log and the “slot” default. The
+    # change takes effect after a process restart.
+    #
     # По умолчанию: "slot". Старое имя: reranker_dispatch_mode.
+    # Default: "slot". Legacy key name: reranker_dispatch_mode.
     dispatch_mode: "slot"
 
     # true — оценка реранкера целиком заменяет нашу (свежесть и тип фрагмента
     # при этом теряются; прежнее поведение). false — реранкер заменяет только
     # часть «насколько похоже на вопрос», остальное учитывается как обычно.
+    #
+    # true — the reranker score fully replaces ours (recency and fragment type
+    # are lost then; the previous behaviour). false — the reranker replaces
+    # only the “how similar to the question” part; the rest is accounted for
+    # as usual.
+    #
     # По умолчанию: false. Старое имя: reranker_replaces_score.
+    # Default: false. Legacy key name: reranker_replaces_score.
     replaces_score: false
 
   # --------------------------------------------------------------------------
@@ -465,64 +929,131 @@ retrieval:
   # Как из всего найденного по смыслу выбрать то, что попадёт в промпт: отсечь
   # слишком далёкое от вопроса, поднять более свежее и не показывать один и тот же
   # текст дважды.
+#
+  # Ranking of retrieved fragments: threshold, recency, duplicates
+  # (retrieval.ranking)
+  # How the semantically retrieved fragments are turned into what actually enters
+  # the prompt: cut what is too far from the question, boost fresher items and
+  # never show the same text twice.
   # --------------------------------------------------------------------------
   ranking:
 
     # true — фрагменты с одинаковым текстом (время и номера фоновых процессов не
     # в счёт) показываются один раз, самый свежий; текст, который уже есть в
     # промпте, повторно не добавляется.
+    #
+    # true — fragments with identical text (timestamps and background process
+    # numbers do not count) are shown once, the freshest one; text that is
+    # already in the prompt is not added again.
+    #
     # По умолчанию: true. Старое имя: recall_dedup_same_text.
+    # Default: true. Legacy key name: recall_dedup_same_text.
     dedup_same_text: true
 
     # Порог похожести на вопрос (0..1) для попадания в отбор. 0 — без порога.
     # Ниже порога фрагмент не участвует, но см. min_pool.
-    # По умолчанию: 0.0. Старое имя: relevance_min_similarity.
-    min_similarity: 0.0
+    #
+    # Similarity-to-question threshold (0..1) for entering the selection. 0 —
+    # no threshold. Below the threshold a fragment does not participate, but
+    # see min_pool.
+    #
+    # По умолчанию: 0.6. Старое имя: relevance_min_similarity.
+    # Default: 0.6. Legacy key name: relevance_min_similarity.
+    min_similarity: 0.6
 
     # Сколько самых похожих фрагментов оставить, даже если они ниже порога
     # min_similarity, — чтобы на короткой или редкой истории отбор не пустел.
-    # По умолчанию: 50. Старое имя: relevance_min_pool.
-    min_pool: 50
+    #
+    # How many most-similar fragments to keep even if they are below the
+    # min_similarity threshold — so the selection does not come up empty on a
+    # short or sparse history.
+    #
+    # По умолчанию: 0. Старое имя: relevance_min_pool.
+    # Default: 0. Legacy key name: relevance_min_pool.
+    min_pool: 0
 
     # Как считать свежесть. clock — по часам (падает вдвое примерно за час,
     # прежнее поведение). rank — по месту фрагмента среди отобранных,
     # упорядоченных по дате: перерыв в работе ничего не «старит».
+    #
+    # How to compute recency. clock — by wall-clock time (halves roughly every
+    # hour, the previous behaviour). rank — by the fragment's place among the
+    # selected ones ordered by date: a break in work ages nothing.
+    #
     # По умолчанию: "rank". Старое имя: recency_mode.
+    # Default: "rank". Legacy key name: recency_mode.
     recency: "rank"
 
     # Для recency: rank — доля самых свежих отобранных фрагментов, у которых
     # свежесть 100%.
+    #
+    # For recency: rank — the share of the freshest selected fragments whose
+    # recency is 100%.
+    #
     # По умолчанию: 0.05. Старое имя: recency_rank_plateau.
+    # Default: 0.05. Legacy key name: recency_rank_plateau.
     recency_plateau: 0.05
 
     # Для recency: rank — свежесть фрагмента, стоящего ровно посередине ряда
     # (например, 0.25 — четверть от самого свежего).
+    #
+    # For recency: rank — the recency of the fragment sitting exactly in the
+    # middle of the row (e.g. 0.25 — a quarter of the freshest one).
+    #
     # По умолчанию: 0.25. Старое имя: recency_rank_mid.
+    # Default: 0.25. Legacy key name: recency_rank_mid.
     recency_mid: 0.25
 
     # Для recency: rank — нижняя граница свежести у самых старых фрагментов.
+    #
+    # For recency: rank — the lower bound of recency for the oldest
+    # fragments.
+    #
     # По умолчанию: 0.05. Старое имя: recency_rank_floor.
+    # Default: 0.05. Legacy key name: recency_rank_floor.
     recency_floor: 0.05
 
     # Для recency: rank — форма кривой: exp (быстрее спадает к концу) или
     # power (дольше держит «хвост» старых фрагментов).
+    #
+    # For recency: rank — the curve shape: exp (decays faster towards the end)
+    # or power (keeps the “tail” of old fragments longer).
+    #
     # По умолчанию: "power". Старое имя: recency_rank_shape.
+    # Default: "power". Legacy key name: recency_rank_shape.
     recency_shape: "power"
 
     # Как совмещать похожесть и свежесть. sum — взвешенная сумма (прежнее
     # поведение). product — свежесть лишь умножает похожесть, поэтому свежий, но
     # далёкий от вопроса фрагмент не обгонит старый точный.
+    #
+    # How similarity and recency are combined. sum — a weighted sum (the
+    # previous behaviour). product — recency merely multiplies similarity, so
+    # a fresh but off-question fragment cannot overtake an old precise
+    # one.
+    #
     # По умолчанию: "product". Старое имя: score_combine.
+    # Default: "product". Legacy key name: score_combine.
     combine: "product"
 
     # Для combine: sum — вес свежести (0..1), остальное от этой доли уходит
     # похожести. Отрицательное — веса по режиму вопроса, как раньше.
+    #
+    # For combine: sum — the weight of recency (0..1); the rest of that share
+    # goes to similarity. Negative — per-question-mode weights, as before.
+    #
     # По умолчанию: -1.0. Старое имя: score_recency_weight.
+    # Default: -1.0. Legacy key name: score_recency_weight.
     recency_weight: -1.0
 
     # Для combine: product — какая часть оценки остаётся у самого старого
     # фрагмента (0..1): итог = похожесть × (base + (1 − base) × свежесть).
+    #
+    # For combine: product — which part of the score the oldest fragment keeps
+    # (0..1): result = similarity × (base + (1 − base) × recency).
+    #
     # По умолчанию: 0.7. Старое имя: score_product_base.
+    # Default: 0.7. Legacy key name: score_product_base.
     product_base: 0.7
 
   # --------------------------------------------------------------------------
@@ -530,6 +1061,10 @@ retrieval:
   # Плагин запоминает, какое событие из какого вытекло (например, ответ
   # инструмента на вызов). Фрагменты, связанные с последним действием, получают
   # надбавку к оценке.
+#
+  # Action-chain dependencies (retrieval.dependency)
+  # The plugin remembers which event followed which (for example, a tool result
+  # after its call). Fragments connected to the latest action get a score bonus.
   # --------------------------------------------------------------------------
   dependency:
 
@@ -537,20 +1072,39 @@ retrieval:
     # инструмента или модели искать связанные события. Связанные получают
     # надбавку к оценке, чем ближе по цепочке — тем больше. 0 — выключить
     # эту надбавку полностью.
+    #
+    # How many steps along the “event-caused-event” chain from the last tool
+    # or model answer to look for related events. Related ones get a score
+    # bonus, the closer along the chain — the bigger. 0 — disable the bonus
+    # entirely.
+    #
     # По умолчанию: 4. Старое имя: dependency_max_depth.
+    # Default: 4. Legacy key name: dependency_max_depth.
     max_depth: 4
 
     # Как быстро убывает надбавка с каждым шагом по цепочке. Надбавка равна
     # decay в степени «число шагов». Доля от 0 до 1: при 0.6 первый шаг даёт
     # 0.6, второй 0.36, третий около 0.22. Ближе к 1 — дальние связи почти
     # так же важны, как близкие. 0 — надбавка выключена.
+    #
+    # How fast the bonus decays with each step along the chain. The bonus
+    # equals decay raised to the “number of steps”. A fraction from 0 to 1: at
+    # 0.6 the first step gives 0.6, the second 0.36, the third about 0.22.
+    # Closer to 1 — distant links matter almost as much as near ones. 0 — the
+    # bonus is off.
+    #
     # По умолчанию: 0.6. Старое имя: dependency_decay.
+    # Default: 0.6. Legacy key name: dependency_decay.
     decay: 0.6
 
   # --------------------------------------------------------------------------
   # Подсказка о прошлых сессиях при старте (retrieval.cross_session_bootstrap)
   # В начале новой сессии плагин один раз ищет похожее в прошлых разговорах и
   # подсказывает модели, где это лежит.
+#
+  # Cross-session hint at startup (retrieval.cross_session_bootstrap)
+  # At the start of a new session the plugin searches past conversations once and
+  # points the model at where similar material lives.
   # --------------------------------------------------------------------------
   cross_session_bootstrap:
 
@@ -559,13 +1113,28 @@ retrieval:
     # блок [CROSS-SESSION CANDIDATES] с указателями: «вот где раньше обсуждали
     # похожее». Делается один раз за сессию. Выключено — модель таких
     # подсказок не получает (искать в прошлом она всё равно может сама).
+    #
+    # One-off probe of past sessions. At the first message of a new session the
+    # plugin searches everything past for similar material and adds a
+    # [CROSS-SESSION CANDIDATES] block to the system message with pointers:
+    # “here is where similar things were discussed before”. Done once per
+    # session. Disabled — the model gets no such hints (it can still search
+    # the past itself).
+    #
     # По умолчанию: true. Старое имя: bootstrap_probe_enabled.
+    # Default: true. Legacy key name: bootstrap_probe_enabled.
     enabled: true
 
     # Сколько лучших совпадений искать в прошлых сессиях. Совпадения из текущей
     # сессии отбрасываются, поэтому реальных подсказок может быть меньше; в блок
     # попадает не больше пяти. 0 заменяется значением по умолчанию.
+    #
+    # How many best matches to look for in past sessions. Matches from the
+    # current session are discarded, so there may be fewer real hints; no more
+    # than five land in the block. 0 is replaced by the default value.
+    #
     # По умолчанию: 3. Старое имя: bootstrap_probe_k.
+    # Default: 3. Legacy key name: bootstrap_probe_k.
     k: 3
 
 # ============================================================================
@@ -574,6 +1143,12 @@ retrieval:
 # один тематический кусок разговора. Смена темы определяется по эмбеддингам
 # (насколько новое сообщение непохоже на середину текущего сегмента) и по фразам
 # вроде «новая тема».
+#
+# Segmentation: splitting the session into topics (segmentation)
+# The plugin tracks topic changes and cuts a long session into segments; a
+# segment is one topical chunk of the conversation. Topic switches are detected
+# from embeddings (how unlike the new message is to the middle of the current
+# segment) and from phrases like “new topic”.
 # ============================================================================
 segmentation:
 
@@ -581,7 +1156,14 @@ segmentation:
   # сегментом: не работают ни фразы-переключатели («новая тема»), ни
   # обнаружение смены темы по смыслу. Поиск при этом продолжает работать, но
   # не может отличить недавнюю тему от старой.
+  #
+  # Enable splitting the session into topics. Disabled — the whole session
+  # stays one segment: neither switch phrases (“new topic”) nor semantic
+  # topic-change detection work. Search keeps working but cannot tell the
+  # recent topic from an old one.
+  #
   # По умолчанию: true. Старое имя: segmentation_enabled.
+  # Default: true. Legacy key name: segmentation_enabled.
   enabled: true
 
   # Сколько сообщений должно накопиться в сегменте, прежде чем можно
@@ -589,13 +1171,27 @@ segmentation:
   # и новый сегмент по смыслу не создаётся. Больше — осторожнее в начале
   # сессии, меньше — быстрее реагирует (но на малом числе сообщений центр
   # темы ненадёжен).
+  #
+  # How many messages must accumulate in a segment before topic changes can
+  # be measured. Until then the “drift” is treated as zero and no new segment
+  # is created semantically. More — more cautious at the start of a session,
+  # less — reacts faster (but with few messages the topic centre is
+  # unreliable).
+  #
   # По умолчанию: 3. Старое имя: segmentation_cold_start_min_events.
+  # Default: 3. Legacy key name: segmentation_cold_start_min_events.
   cold_start_min_events: 3
 
   # Порог для предупреждения в журнале: если в одном сегменте накопилось
   # столько событий или больше, плагин один раз пишет предупреждение. Признак,
   # что обнаружение смены темы не срабатывает. Ни на что другое не влияет.
+  #
+  # Threshold for a warning in the log: if one segment accumulates this many
+  # events or more, the plugin writes a warning once. A sign that topic-change
+  # detection is not firing. Affects nothing else.
+  #
   # По умолчанию: 300. Старое имя: segmentation_large_warn_events.
+  # Default: 300. Legacy key name: segmentation_large_warn_events.
   large_warn_events: 300
 
   # Порог смены темы, число от 0 до 1. Для каждого нового сообщения плагин
@@ -606,15 +1202,35 @@ segmentation:
   # режется никогда. Подходящее значение зависит от модели эмбеддингов. Если
   # длинные сессии почти не делятся на сегменты, снижайте небольшими шагами и
   # смотрите результат.
-  # По умолчанию: 0.35. Старое имя: drift_threshold.
-  drift_threshold: 0.35
+  #
+  # Topic-change threshold, a number from 0 to 1. For every new message the
+  # plugin computes the “drift” from the middle (centre) of the current
+  # segment as (1 - cosine similarity) / 2: 0 — the texts match in meaning,
+  # 1 — they are opposite. If the drift is above the threshold, a new segment
+  # starts.
+  # A lower threshold cuts segments more often; higher — less often; 1 —
+  # never cuts semantically. The right value depends on the embedding model.
+  # If long sessions hardly ever split into segments, lower it in small steps
+  # and watch the result.
+  #
+  # По умолчанию: 0.33. Старое имя: drift_threshold.
+  # Default: 0.33. Legacy key name: drift_threshold.
+  drift_threshold: 0.33
 
   # Три веса смешивания сигналов смены темы: сходство эмбеддингов, совпадение
   # сущностей, явная фраза-переключатель. Три неотрицательных числа с
   # положительной суммой. Сейчас НЕ применяется: при обычной работе решение
   # принимает только расхождение эмбеддингов (порог выше) и отдельный список
   # фраз-переключателей. Менять бессмысленно.
+  #
+  # Three weights for mixing topic-change signals: embedding similarity,
+  # entity overlap, an explicit switch phrase. Three non-negative numbers
+  # with a positive sum. Currently NOT applied: in normal operation only the
+  # embedding drift (threshold above) and the separate switch-phrase list
+  # make the decision. Changing this is pointless.
+  #
   # По умолчанию: [0.4, 0.3, 0.3]. Старое имя: drift_weights.
+  # Default: [0.4, 0.3, 0.3]. Legacy key name: drift_weights.
   weights: [0.4, 0.3, 0.3]
 
   # Сколько «центров» сегментов держать в памяти (самые давно не нужные
@@ -622,7 +1238,15 @@ segmentation:
   # около 4 КБ: 100 — это примерно 400 КБ, 1000 — примерно 4 МБ. Влияет только на
   # скорость и память, не на результат. Увеличьте, если у вас очень много
   # активных сегментов и вы часто прыгаете между ними.
+  #
+  # How many segment “centres” to keep in memory (the least recently needed
+  # ones are evicted). A segment centre is the mean of its embeddings; one
+  # takes about 4 KB: 100 is roughly 400 KB, 1000 roughly 4 MB. Affects only
+  # speed and memory, not results. Raise it if you have very many active
+  # segments and jump between them often.
+  #
   # По умолчанию: 100. Старое имя: centroid_cache_size.
+  # Default: 100. Legacy key name: centroid_cache_size.
   centroid_cache_size: 100
 
   # Центр сегмента считается по последним N сообщениям, а не по всем. Тогда
@@ -630,7 +1254,15 @@ segmentation:
   # по-прежнему находит всю тему целиком. Резкую смену темы порог всё равно
   # поймает. Меньше значение — чувствительнее к недавнему; 0 — усреднять по
   # всему сегменту.
+  #
+  # The segment centre is computed over the last N messages, not all of
+  # them. Then the centre smoothly “travels” with the topic while the segment
+  # id stays stable, and search still finds the whole topic. A sharp topic
+  # switch is still caught by the threshold. A smaller value — more sensitive
+  # to the recent; 0 — average over the whole segment.
+  #
   # По умолчанию: 200. Старое имя: centroid_window.
+  # Default: 200. Legacy key name: centroid_window.
   centroid_window: 200
 
 # ============================================================================
@@ -639,6 +1271,12 @@ segmentation:
 # описать, чем сейчас занят пользователь: цель, темы, принятые решения. Это
 # попадает в блок состояния в промпте. Запросы платные (или нагружают локальную
 # модель).
+#
+# LLM state enrichment (enrichment)
+# Every few messages the plugin asks a language model in the background to
+# briefly describe what the user is doing: goal, topics, decisions taken. This
+# lands in the state block of the prompt. The requests cost money (or load a
+# local model).
 # ============================================================================
 enrichment:
 
@@ -648,12 +1286,26 @@ enrichment:
   # идёт в фоне и ход не задерживает; при любой ошибке остаются прежние
   # значения. Включено — дополнительные запросы к модели (расход токенов).
   # Выключено — состояние содержит только то, что плагин определяет сам.
+  #
+  # Enable state enrichment through a language model. Every few messages (and
+  # on a topic change) the plugin asks the model in the background for a
+  # short description: the user's goal, key topics, decisions taken. The
+  # request runs in the background and does not delay the turn; on any error
+  # the previous values stay. Enabled — extra model requests (token spend).
+  # Disabled — the state contains only what the plugin determines itself.
+  #
   # По умолчанию: true. Старое имя: llm_enrichment_enabled.
+  # Default: true. Legacy key name: llm_enrichment_enabled.
   enabled: true
 
   # Зарезервировано. Сейчас НЕ используется: код этот ключ не читает, никакой
   # извлекатель изменений не запускается. Оставьте false.
+  #
+  # Reserved. Currently NOT used: the code does not read this key and no
+  # delta extractor runs. Leave it false.
+  #
   # По умолчанию: false. Старое имя: delta_extraction_enabled.
+  # Default: false. Legacy key name: delta_extraction_enabled.
   delta_extraction: false
 
   # Адрес OpenAI-совместимого чат-сервиса для обогащения. К адресу плагин сам
@@ -661,24 +1313,54 @@ enrichment:
   # Hermes (его вспомогательный клиент или параметры основной модели).
   # Если задаёте свой адрес, задайте и свою модель и свой ключ: при пустом
   # ключе на ваш адрес уйдёт ключ Hermes.
-  # По умолчанию: "". Старое имя: enricher_endpoint.
-  endpoint: ""
+  #
+  # Address of an OpenAI-compatible chat service for enrichment. The plugin
+  # appends /v1/chat/completions to the address itself. Empty — enrichment
+  # goes through the Hermes mechanism (its auxiliary client or the main
+  # model's parameters).
+  # If you set your own address, also set your own model and key: with an
+  # empty key the Hermes key would be sent to your address.
+  #
+  # По умолчанию: "http://127.0.0.1:4000/v1". Старое имя: enricher_endpoint.
+  # Default: "http://127.0.0.1:4000/v1". Legacy key name: enricher_endpoint.
+  endpoint: "http://127.0.0.1:4000/v1"
 
   # Имя модели для обогащения. Пусто — берётся модель Hermes. Удобно указать
   # дешёвую быструю модель: задача простая, нужен короткий JSON.
-  # По умолчанию: "". Старое имя: enricher_model.
-  model: ""
+  #
+  # Model name for enrichment. Empty — the Hermes model is used. It is
+  # convenient to point at a cheap fast model: the task is simple and needs
+  # only a short JSON.
+  #
+  # По умолчанию: "default". Старое имя: enricher_model.
+  # Default: "default". Legacy key name: enricher_model.
+  model: "default"
 
-  # СЕКРЕТ — не публиковать. Ключ доступа к сервису обогащения. Пусто — берётся
-  # ключ Hermes. Это настоящее значение по умолчанию (не заглушка).
-  # По умолчанию: пусто. Старое имя: enricher_api_key.
+  # СЕКРЕТ — не публиковать. Ключ доступа к сервису обогащения. Пусто
+  # (по умолчанию) — заголовок авторизации не отправляется; если endpoint
+  # указывает на сервис с авторизацией, ключ нужно задать здесь или в
+  # config.yaml (в публичный файл ключ не вносите).
+  #
+  # SECRET — do not publish. Access key for the enrichment service. Empty
+  # (default) — no Authorization header is sent; if the endpoint points at a
+  # service with auth, set the key here or in config.yaml (never put a real
+  # key into a published file).
+  #
+  # По умолчанию: "". Старое имя: enricher_api_key.
+  # Default: "". Legacy key name: enricher_api_key.
   api_key: ""
 
   # Как часто запускать обогащение: раз в столько сообщений пользователя.
   # Меньше — свежее описание, но больше
   # запросов. 0 не выключает: заменяется значением по умолчанию. Чтобы
   # отключить, используйте enrichment.enabled.
+  #
+  # How often to run enrichment: once every this many user messages. Fewer —
+  # a fresher description but more requests. 0 does not disable it: it is
+  # replaced by the default value. To disable, use enrichment.enabled.
+  #
   # По умолчанию: 5. Старое имя: enricher_every_n_turns.
+  # Default: 5. Legacy key name: enricher_every_n_turns.
   every_n_turns: 5
 
   # Как часто запускать обогащение: после стольких вызовов инструментов (любых
@@ -687,26 +1369,53 @@ enrichment:
   # пользователя её не видно. Счётчик сбрасывается после каждого запуска
   # обогащения. 0 — по вызовам инструментов не запускать; чтобы выключить
   # обогащение совсем, используйте enrichment.enabled.
+  #
+  # How often to run enrichment: after this many tool calls (any commands and
+  # file edits). For agents that only write memory (Claude Code, Codex) the
+  # work happens through tool calls, and user messages alone do not show it.
+  # The counter resets after every enrichment run. 0 — do not run on tool
+  # calls; to disable enrichment entirely, use enrichment.enabled.
+  #
   # По умолчанию: 50. Старое имя: enricher_every_n_tool_calls.
+  # Default: 50. Legacy key name: enricher_every_n_tool_calls.
   every_n_tool_calls: 50
 
   # Дополнительно запускать обогащение, когда началась новая тема (новый
   # сегмент), не дожидаясь очередного срока every_n_turns. Включено — описание
   # быстрее подстраивается под новую тему. Выключено — только по расписанию.
+  #
+  # Additionally run enrichment when a new topic (segment) starts, without
+  # waiting for the next every_n_turns tick. Enabled — the description adapts
+  # to the new topic faster. Disabled — schedule only.
+  #
   # По умолчанию: true. Старое имя: enricher_on_segment_boundary.
+  # Default: true. Legacy key name: enricher_on_segment_boundary.
   on_segment_boundary: true
 
   # Сколько последних реплик показывать модели при обогащении (берётся
   # примерно вдвое больше сообщений: вопрос и ответ). Каждое длинное
   # сообщение предварительно сокращается до 800 символов. Больше — точнее
   # описание, но длиннее запрос. 0 заменяется значением по умолчанию.
+  #
+  # How many recent replies to show the model during enrichment (about twice
+  # as many messages are taken: question and answer). Each long message is
+  # pre-truncated to 800 characters. More — a more accurate description but
+  # a longer request. 0 is replaced by the default value.
+  #
   # По умолчанию: 10. Старое имя: enricher_max_history_turns.
+  # Default: 10. Legacy key name: enricher_max_history_turns.
   max_history_turns: 10
 
   # Сколько секунд ждать ответ модели при обогащении. По истечении срока
   # остаётся прежнее описание, ход не задерживается. Для медленных локальных
   # моделей увеличьте. 0 заменяется значением по умолчанию.
+  #
+  # How many seconds to wait for the model's answer during enrichment. After
+  # the deadline the previous description stays and the turn is not delayed.
+  # Raise it for slow local models. 0 is replaced by the default value.
+  #
   # По умолчанию: 30. Старое имя: enricher_timeout_seconds.
+  # Default: 30. Legacy key name: enricher_timeout_seconds.
   timeout_seconds: 30
 
   # Потолок длины ответа модели при обогащении, в токенах. Если слишком
@@ -714,7 +1423,15 @@ enrichment:
   # «recovered partial JSON», цель и темы плагин ещё вытаскивает, а принятые
   # решения теряются. Увеличьте при частых таких сообщениях. 0 заменяется
   # значением по умолчанию.
+  #
+  # Ceiling on the model's answer length during enrichment, in tokens. If too
+  # small — the answer is cut off, “recovered partial JSON” messages appear
+  # in the log, the plugin still extracts the goal and topics, but decisions
+  # are lost. Raise it if such messages are frequent. 0 is replaced by the
+  # default value.
+  #
   # По умолчанию: 1500. Старое имя: enricher_max_tokens.
+  # Default: 1500. Legacy key name: enricher_max_tokens.
   max_tokens: 1500
 
 # ============================================================================
@@ -722,6 +1439,11 @@ enrichment:
 # Длинные результаты инструментов (содержимое файлов, вывод команд) засоряют
 # поиск. Для индекса плагин берёт из них начало и конец. Сам текст в базе
 # остаётся целым.
+#
+# Compression of long tool outputs (search only) (compression)
+# Long tool results (file contents, command output) pollute the search. For the
+# index the plugin keeps their beginning and end. The full text in the database
+# stays intact.
 # ============================================================================
 compression:
 
@@ -731,7 +1453,17 @@ compression:
   # и ищется; полный текст остаётся в базе, его отдаёт fetch_event. Что видит
   # модель в промпте, не меняется. Меньше порог — больше результатов
   # сокращается для поиска.
+  #
+  # Threshold for a “long” tool result, in tokens (estimate: 1 token ≈ 4
+  # characters). Everything longer is replaced for search purposes by a
+  # short representation: beginning and end. This affects only what becomes
+  # an embedding and is searched; the full text stays in the database and
+  # fetch_event returns it. What the model sees in the prompt does not
+  # change. A lower threshold means more results get shortened for
+  # search.
+  #
   # По умолчанию: 500. Старое имя: tool_output_compress_threshold_tokens.
+  # Default: 500. Legacy key name: tool_output_compress_threshold_tokens.
   tool_output_threshold_tokens: 500
 
   # Размер короткого представления длинного результата, в токенах: половина
@@ -739,13 +1471,25 @@ compression:
   # не пересказ моделью, а простая вырезка. Больше — поиск точнее, но эмбеддинг
   # тяжелее. Не ставьте 0: в этом случае вместо сокращения в индекс уйдёт
   # весь текст.
+  #
+  # Size of the short representation of a long result, in tokens: half is
+  # taken from the beginning, half from the end, with a truncation marker
+  # between them. This is not a model rewrite, just a cut-out. More — search
+  # is more precise, but the embedding is heavier. Do not set 0: in that case
+  # the full text goes into the index instead of the shortened one.
+  #
   # По умолчанию: 100. Старое имя: tool_output_summary_tokens.
+  # Default: 100. Legacy key name: tool_output_summary_tokens.
   tool_output_summary_tokens: 100
 
 # ============================================================================
 # Журналы и трассировка (observability)
 # Плагин пишет подробный журнал своей работы в файл trace.jsonl рядом с плагином
 # — по нему можно понять, что попало в промпт и почему.
+#
+# Logs and tracing (observability)
+# The plugin writes a detailed journal of its work to trace.jsonl next to the
+# plugin — it shows what entered the prompt and why.
 # ============================================================================
 observability:
 
@@ -753,26 +1497,52 @@ observability:
   # не меняется (в старой документации он описан как «синхронный сегментатор и
   # полная трассировка» — этого в коде нет). Подробность журнала задают
   # log_cache_metrics и log_final_composition.
+  #
+  # Debug mode. Currently NOT used: the code does not read this key and
+  # behaviour does not change (old documentation described it as “synchronous
+  # segmenter and full tracing” — that is not in the code). Log verbosity is
+  # set by log_cache_metrics and log_final_composition.
+  #
   # По умолчанию: false. Старое имя: debug_mode.
+  # Default: false. Legacy key name: debug_mode.
   debug_mode: false
 
   # Максимальный размер файла trace.jsonl в мегабайтах. Когда файл становится
   # больше, он архивируется (trace.jsonl.1, .2, ...) и начинается новый. Меньше —
   # экономит диск, но хранит меньше истории трассировки.
+  #
+  # Maximum size of trace.jsonl in megabytes. When the file grows bigger, it
+  # is archived (trace.jsonl.1, .2, ...) and a new one starts. Smaller saves
+  # disk but keeps less trace history.
+  #
   # По умолчанию: 10. Старое имя: trace_log_max_mb.
+  # Default: 10. Legacy key name: trace_log_max_mb.
   trace_max_mb: 10
 
   # Сколько архивных файлов трассировки хранить. Самый старый удаляется, когда
   # архивов становится больше. 0 архив не отключает: на практике остаётся один
   # файл, который перезаписывается.
+  #
+  # How many archived trace files to keep. The oldest is deleted when there
+  # are more. 0 does not disable archiving: in practice one file remains and
+  # is overwritten.
+  #
   # По умолчанию: 3. Старое имя: trace_log_max_rotations.
+  # Default: 3. Legacy key name: trace_log_max_rotations.
   trace_rotations: 3
 
   # Записывать, сколько токенов провайдер взял из своего кеша при каждом
   # вызове модели: строка в agent.log и запись kind=«usage» в trace.jsonl.
   # Кеш удешевляет и ускоряет запросы, и по этим записям видно, работает ли
   # он. Выключено — записей нет. На сборку промпта не влияет.
+  #
+  # Record how many tokens the provider served from its cache on every model
+  # call: a line in agent.log and a kind=“usage” record in trace.jsonl. The
+  # cache makes requests cheaper and faster, and these records show whether
+  # it works. Disabled — no records. Does not affect prompt assembly.
+  #
   # По умолчанию: true. Старое имя: log_cache_metrics.
+  # Default: true. Legacy key name: log_cache_metrics.
   log_cache_metrics: true
 
   # Записывать в trace.jsonl, из чего фактически состоит отправленный промпт:
@@ -780,7 +1550,15 @@ observability:
   # контрольные суммы (хеши) зон. По хешам видно, какая часть промпта
   # поменялась между вызовами и почему кеш провайдера не сработал. Выключено —
   # этих записей нет, файл трассировки растёт медленнее. На сборку не влияет.
+  #
+  # Record in trace.jsonl what the sent prompt actually consists of: sizes by
+  # zone (system part, memory, tail, current message) and checksums (hashes)
+  # of the zones. The hashes show which part of the prompt changed between
+  # calls and why the provider cache missed. Disabled — these records are
+  # absent and the trace file grows slower. Does not affect assembly.
+  #
   # По умолчанию: true. Старое имя: log_final_composition.
+  # Default: true. Legacy key name: log_final_composition.
   log_final_composition: true
 
 # ============================================================================
@@ -790,6 +1568,13 @@ observability:
 # Между пересборками начало промпта не меняется, а новые сообщения только
 # дописываются в конец — поэтому провайдер отдаёт почти весь промпт из кеша
 # (дешевле и быстрее). Включается ключом assembly.mode.
+#
+# Sawtooth context assembly (assembly)
+# The assembly mode the plugin was rebuilt for. The context grows up to the high
+# watermark H, then is rebuilt once down to the low watermark L, and grows
+# again. Between rebuilds the beginning of the prompt never changes and new
+# messages are only appended — so the provider serves almost the whole prompt
+# from its cache (cheaper and faster). Enabled by assembly.mode.
 # ============================================================================
 assembly:
 
@@ -798,92 +1583,191 @@ assembly:
   # почти не работает). «sawtooth» — пила: пересборка только при достижении
   # верхней отметки, между пересборками промпт только дописывается, кеш работает.
   # С версии 0.6 по умолчанию — «sawtooth»; «legacy» оставлен для отката.
+  #
+  # Context assembly mode. “legacy” — like versions before 0.6: on a big
+  # session the context is rebuilt from scratch on every model call (the
+  # provider cache barely works). “sawtooth” — a saw: rebuild only when the
+  # high watermark is reached, between rebuilds the prompt is only appended
+  # to, and the cache works.
+  # Since 0.6 the default is “sawtooth”; “legacy” is kept for rollback.
+  #
   # По умолчанию: "sawtooth". Старое имя: assembly_mode.
+  # Default: "sawtooth". Legacy key name: assembly_mode.
   mode: "sawtooth"
 
   # Окно модели в токенах, от которого считаются отметки пилы. 0 — взять то,
   # что сообщил агент (Hermes сообщает окно своей модели). Задавайте вручную,
   # только если агент сообщает неверное окно.
+  #
+  # The model window in tokens that the sawtooth marks are computed from. 0 —
+  # take what the agent reported (Hermes reports its model's window). Set it
+  # manually only if the agent reports the wrong window.
+  #
   # По умолчанию: 0. Старое имя: assembly_context_window_tokens.
+  # Default: 0. Legacy key name: assembly_context_window_tokens.
   context_window_tokens: 0
 
   # Верхняя отметка H в токенах: как только промпт дорос до неё, контекст
   # пересобирается. 0 — авто: окно × budget.context_window_usage_percent (окно
   # 1M → 700k). Чем выше H, тем реже пересборки и тем дороже каждый ход без
   # кеша (если кеш остыл).
+  #
+  # The high watermark H in tokens: as soon as the prompt grows to it, the
+  # context is rebuilt. 0 — automatic: window ×
+  # budget.context_window_usage_percent
+  # (1M window → 700k). The higher H, the fewer rebuilds and the more
+  # expensive each cache-less turn is (if the cache went cold).
+  #
   # По умолчанию: 0. Старое имя: assembly_high_watermark_tokens.
+  # Default: 0. Legacy key name: assembly_high_watermark_tokens.
   high_watermark_tokens: 0
 
   # Нижняя отметка L: до какого размера ужимается контекст при пересборке.
   # 0 — авто: H × assembly.low_watermark_ratio (700k → 560k). Должна быть меньше
   # H. Разница H − L — это «запас роста»: сколько ходов пройдёт до следующей
   # пересборки.
+  #
+  # The low watermark L: down to what size the context is squeezed when
+  # rebuilt.
+  # 0 — automatic: H × assembly.low_watermark_ratio (700k → 560k). Must be
+  # less than H. The difference H − L is the “growth reserve”: how many turns
+  # pass before the next rebuild.
+  #
   # По умолчанию: 0. Старое имя: assembly_low_watermark_tokens.
+  # Default: 0. Legacy key name: assembly_low_watermark_tokens.
   low_watermark_tokens: 0
 
   # Доля H для авто-значения L (от 0 до 1). Больше — после пересборки в
   # контексте остаётся больше истории, но пересборки чаще. Меньше — наоборот.
-  # По умолчанию: 0.8. Старое имя: assembly_low_watermark_ratio.
-  low_watermark_ratio: 0.8
+  #
+  # The share of H used for the automatic L (0 to 1). More — after a rebuild
+  # more history stays in the context, but rebuilds come more often. Less —
+  # the opposite.
+  #
+  # По умолчанию: 0.4. Старое имя: assembly_low_watermark_ratio.
+  # Default: 0.4. Legacy key name: assembly_low_watermark_ratio.
+  low_watermark_ratio: 0.4
 
   # Аварийный потолок промпта в токенах. Если один ход раздул промпт выше
   # этого числа (огромный вывод инструмента), обрезается только последнее
   # сообщение, а если не помогло — внеплановая пересборка. 0 — авто:
   # окно × assembly.hard_max_ratio.
+  #
+  # Emergency prompt ceiling in tokens. If one turn ballooned the prompt
+  # above this number (a huge tool output), only the last message is
+  # trimmed, and if that does not help — an unplanned rebuild. 0 — automatic:
+  # window × assembly.hard_max_ratio.
+  #
   # По умолчанию: 0. Старое имя: assembly_hard_max_tokens.
+  # Default: 0. Legacy key name: assembly_hard_max_tokens.
   hard_max_tokens: 0
 
   # Доля окна модели для авто-значения аварийного потолка (от 0 до 1). Должна
   # давать число больше H.
+  #
+  # The share of the model window for the automatic emergency ceiling (0 to
+  # 1). It must yield a number greater than H.
+  #
   # По умолчанию: 0.85. Старое имя: assembly_hard_max_ratio.
+  # Default: 0.85. Legacy key name: assembly_hard_max_ratio.
   hard_max_ratio: 0.85
 
   # Не пересобирать по верхней отметке чаще, чем раз в столько вызовов модели.
   # Защита от «пинг-понга», когда пересборка почти не уменьшает промпт. На
   # пересборки из-за простоя, резюме и изменений истории со стороны агента не
   # влияет.
+  #
+  # Do not rebuild on the high watermark more often than once every this
+  # many model calls. Protection against “ping-pong”, when a rebuild barely
+  # shrinks the prompt. Does not affect rebuilds caused by idling, resume or
+  # history changes from the agent side.
+  #
   # По умолчанию: 3. Старое имя: assembly_min_steps_between_rebuilds.
+  # Default: 3. Legacy key name: assembly_min_steps_between_rebuilds.
   min_steps_between_rebuilds: 3
 
   # Через сколько секунд простоя считать кеш провайдера остывшим. Тогда
   # пересборка «бесплатна» (кеш всё равно потерян) и делается, если есть что
   # сжимать. По умолчанию сутки — под DeepSeek, который держит кеш долго. Для
   # Anthropic (кеш 5 минут) ставьте 290. 0 — кеш никогда не считается холодным.
+  #
+  # After how many seconds of idle time the provider cache counts as cold.
+  # Then a rebuild is “free” (the cache is lost anyway) and is done if there
+  # is something to compress. The default is a day — for DeepSeek, which
+  # holds its cache long. For Anthropic (5-minute cache) set 290. 0 — the
+  # cache is never considered cold.
+  #
   # По умолчанию: 86400. Старое имя: assembly_cache_cold_after_seconds.
+  # Default: 86400. Legacy key name: assembly_cache_cold_after_seconds.
   cache_cold_after_seconds: 86400
 
   # Пересборка после простоя или резюме делается, только если промпт больше L
   # хотя бы на эту долю H. Иначе пересобирать нечего — промпт и так небольшой,
   # а новая пересборка лишь потребует заново записать кеш.
+  #
+  # A rebuild after idle or resume happens only if the prompt exceeds L by at
+  # least this share of H. Otherwise there is nothing to rebuild — the prompt
+  # is small anyway, and a new rebuild would only require re-writing the
+  # cache.
+  #
   # По умолчанию: 0.1. Старое имя: assembly_idle_min_savings_ratio.
+  # Default: 0.1. Legacy key name: assembly_idle_min_savings_ratio.
   idle_min_savings_ratio: 0.1
 
   # Что делать при возобновлении старой сессии. «cold_cache_only» — пересобрать,
   # только если кеш остыл (см. cache_cold_after_seconds) и есть что сжимать.
   # «always» — пересобирать всегда (старое поведение). «never» — никогда, просто
   # продолжать дописывать.
+  #
+  # What to do when resuming an old session. “cold_cache_only” — rebuild only
+  # if the cache went cold (see cache_cold_after_seconds) and there is
+  # something to compress. “always” — always rebuild (the old behaviour).
+  # “never” — never, just keep appending.
+  #
   # По умолчанию: "cold_cache_only". Старое имя: assembly_resume_rebuild.
+  # Default: "cold_cache_only". Legacy key name: assembly_resume_rebuild.
   resume_rebuild: "cold_cache_only"
 
   # Сколько места (доля H) при пересборке гарантированно отдаётся найденной
   # памяти — старым событиям, подобранным по смыслу к текущему разговору.
+  #
+  # How much space (share of H) is guaranteed to retrieved memory during a
+  # rebuild — old events picked by semantic similarity to the current
+  # conversation.
+  #
   # По умолчанию: 0.05. Старое имя: assembly_retrieved_min_ratio.
+  # Default: 0.05. Legacy key name: assembly_retrieved_min_ratio.
   retrieved_min_ratio: 0.05
 
   # Больше этой доли H найденная память при пересборке не занимает.
+  #
+  # Retrieved memory never takes more than this share of H during a
+  # rebuild.
+  #
   # По умолчанию: 0.25. Старое имя: assembly_retrieved_max_ratio.
+  # Default: 0.25. Legacy key name: assembly_retrieved_max_ratio.
   retrieved_max_ratio: 0.25
 
   # Подстраивать собственную оценку размера промпта по фактическим цифрам
   # провайдера (оценка плагина обычно завышена примерно на 20%). Выключено —
   # отметки срабатывают по оценке плагина, то есть раньше, чем нужно.
+  #
+  # Adjust the plugin's own prompt-size estimate to the provider's actual
+  # numbers (the plugin's estimate is usually about 20% too high). Disabled —
+  # the marks fire on the plugin's estimate, i.e. earlier than needed.
+  #
   # По умолчанию: true. Старое имя: assembly_token_calibration.
+  # Default: true. Legacy key name: assembly_token_calibration.
   token_calibration: true
 
 # ============================================================================
 # Устройство промпта в режиме пилы (layout) (layout)
 # Где лежат служебные данные, чтобы не ломать кеш: всё, что меняется от хода к
 # ходу, пишется в конец, а не в начало промпта.
+#
+# Prompt layout in sawtooth mode (layout)
+# Where bookkeeping data lives so the cache is not broken: anything that changes
+# turn to turn is written at the end, not the beginning of the prompt.
 # ============================================================================
 layout:
 
@@ -891,31 +1775,38 @@ layout:
   # в заголовке хода (в конце промпта, кеш не ломает). «rebuild_snapshot» —
   # только в блоке памяти при пересборке. «disabled» — нигде. В режиме legacy
   # счётчики, как раньше, в системном сообщении.
+  #
+  # Where to show the agent the memory counters (“N events in the session”).
+  # “header” — in the turn header (at the end of the prompt, does not break
+  # the cache). “rebuild_snapshot” — only in the memory block at rebuild
+  # time. “disabled” — nowhere. In legacy mode the counters, as before, are
+  # in the system message.
+  #
   # По умолчанию: "header". Старое имя: layout_memory_stats.
+  # Default: "header". Legacy key name: layout_memory_stats.
   memory_stats: "header"
 
   # Показывать время рядом с целями в списке целей. В режиме пилы по
   # умолчанию выключено: время меняется и ломает неизменность начала промпта.
+  #
+  # Show the time next to the goals in the goal list. In sawtooth mode it is
+  # off by default: the time changes and breaks the immutability of the
+  # prompt's beginning.
+  #
   # По умолчанию: false. Старое имя: layout_goal_trail_with_timestamps.
+  # Default: false. Legacy key name: layout_goal_trail_with_timestamps.
   goal_trail_with_timestamps: false
-
-  # Tail-state layout (SPEC-WEFTCTX-05 B). Включено (true) — live-состояние
-  # ([EXECUTION STATE] дельты) рендерится на границе пользовательского хода
-  # (append-only заголовки хода), а блок состояния в P1 явно помечается
-  # историческим снимком на момент пересборки. Выключено (false, по умолчанию) —
-  # старый layout: [EXECUTION STATE] внутри замороженного P1 (байтово
-  # идентичный golden). Per-cycle маркер формата layout обеспечивает один
-  # legitimate rebuild при toggle/restart/rollback; старые sent_keys/overrides
-  # не перезаписываются. Не зависит от режима получения (inline/shadow/prefetch).
-  # Неизвестное/отсутствующее значение — safe legacy (старый layout).
-  # По умолчанию: false. Старое имя: layout_tail_state.
-  tail_state: false
 
   # --------------------------------------------------------------------------
   # Заголовок хода (layout.turn_header)
   # Одна-две строки служебной информации перед каждым новым сообщением
   # пользователя: номер хода, тема (сегмент), счётчик событий, изменения цели.
   # Пишется один раз и дальше не меняется.
+#
+  # Turn header (layout.turn_header)
+  # One or two lines of bookkeeping information before each new user message: turn
+  # number, topic (segment), event counter, goal changes. Written once and never
+  # changed afterwards.
   # --------------------------------------------------------------------------
   turn_header:
 
@@ -923,7 +1814,14 @@ layout:
     # пилы. Выключено — служебные данные (номер хода, тема, изменения цели) в
     # промпт между пересборками не попадают; агент видит их только после
     # следующей пересборки.
+    #
+    # Add a turn header to each new user message in sawtooth mode. Disabled —
+    # bookkeeping data (turn number, topic, goal changes) does not enter the
+    # prompt between rebuilds; the agent sees it only after the next
+    # rebuild.
+    #
     # По умолчанию: true. Старое имя: layout_turn_header_enabled.
+    # Default: true. Legacy key name: layout_turn_header_enabled.
     enabled: true
 
     # Свежий поиск по памяти под каждое новое сообщение пользователя: найденное
@@ -932,33 +1830,67 @@ layout:
     # → до 35 тысяч токенов). Так агент сразу видит факты из прошлого под свой
     # вопрос и реже ходит за ними инструментами. 0 — выключено: между
     # пересборками свежий поиск только через инструменты агента.
+    #
+    # A fresh memory search under each new user message: the results are placed
+    # in that turn's header (once, then never changed — the cache is not
+    # hurt). The number is the share of H reserved for it (0.05 at a 1M window
+    # → up to 35 thousand tokens). This way the agent immediately sees facts
+    # from the past for its question and fetches them with tools less often.
+    # 0 — disabled: between rebuilds the fresh search happens only through the
+    # agent's tools.
+    #
     # По умолчанию: 0.05. Старое имя: layout_turn_recall_ratio.
+    # Default: 0.05. Legacy key name: layout_turn_recall_ratio.
     recall_ratio: 0.05
 
     # Нижняя граница места под свежий поиск в токенах — для небольших окон
     # моделей, где доля H слишком мала, чтобы уместить хотя бы несколько
     # найденных фрагментов. При окне 1M не влияет (5% от H больше). Не больше
     # половины запаса роста H − L.
+    #
+    # The lower bound of the fresh-search space in tokens — for small model
+    # windows where the share of H is too small to fit even a few retrieved
+    # fragments. At a 1M window it has no effect (5% of H is larger). No more
+    # than half of the growth reserve H − L.
+    #
     # По умолчанию: 4000. Старое имя: layout_turn_recall_min_tokens.
+    # Default: 4000. Legacy key name: layout_turn_recall_min_tokens.
     recall_min_tokens: 4000
 
     # Абсолютный потолок места под свежий поиск в токенах — включая заголовок
     # блока, пометку об отставании prefetch-пакета и разделители. Если
     # вычисленный бюджет свежего поиска больше этого значения — используется
-    # оно; если меньше — расчёт не меняется. 0 (по умолчанию) — потолок
-    # выключен, прежнее поведение. Допустимо целое неотрицательное число;
-    # отрицательное, дробное, нечисловое или bool — предупреждение и fallback
-    # к 0.
-    # По умолчанию: 0. Старое имя: layout_turn_recall_max_tokens.
-    recall_max_tokens: 0
+    # оно; если меньше — расчёт не меняется. 0 — потолок выключен. Допустимо
+    # целое неотрицательное число; отрицательное, дробное, нечисловое или
+    # bool — предупреждение и fallback к 0.
+    #
+    # Absolute ceiling on the fresh-search space in tokens — including the
+    # block header, the prefetch-lag marker and separators. If the computed
+    # fresh-search budget is larger than this value — this value is used; if
+    # smaller — the computation is unchanged. 0 — the ceiling is off. A
+    # non-negative integer is allowed; negative, fractional, non-numeric or
+    # bool — a warning and fallback to 0.
+    #
+    # По умолчанию: 20000. Старое имя: layout_turn_recall_max_tokens.
+    # Default: 20000. Legacy key name: layout_turn_recall_max_tokens.
+    recall_max_tokens: 20000
 
 # ============================================================================
 # Режимы подготовки контекста (context prepare) (context_prepare)
 # Как плагин готовит и прикрепляет найденную память к следующему ходу:
 # синхронный inline (прежнее поведение), shadow (опыт без влияния на канон),
 # prefetch (пробный attach с безопасным откатом) или off (выключить
-# необязательный поиск). Все значения по умолчанию сохраняют прежнее поведение;
-# тумблеры отката независимы друг от друга и от разметки tail-state.
+# необязательный поиск). Значения по умолчанию отражают боевую настройку
+# (mode_text = prefetch); тумблеры отката независимы друг от друга и от разметки
+# tail-state.
+#
+# Context preparation modes (context_prepare)
+# How the plugin prepares and attaches retrieved memory to the next turn:
+# synchronous inline (the legacy behaviour), shadow (an experiment that does not
+# affect the canon), prefetch (trial attach with safe rollback) or off (disable
+# the optional search). The defaults reflect the production setup (mode_text =
+# prefetch); the rollback toggles are independent of each other and of the
+# tail-state layout.
 # ============================================================================
 context_prepare:
 
@@ -968,22 +1900,28 @@ context_prepare:
   # «prefetch» — предварительная подготовка пакета и пробный attach с
   # безопасным откатом; «off» — выключить только необязательную
   # авто/фоновую выдачу памяти (обязательная история и safety, archival и
-  # ручной поиск сохраняются). Неизвестное значение — предупреждение и
-  # inline (без crash). Ключ пока не подключён к поведению сборки
-  # (wiring — задачи C6+): defaults безопасны, скрытой активации нет.
-  # Откат C-off/inline НЕ отменяет разметку tail-state (layout.tail_state
-  # независим).
-  # По умолчанию: "inline". Старое имя: context_prepare_mode_text.
-  mode_text: "inline"
-
-  # Жёсткий дедлайн операции attach в миллисекундах (включая lock/SQLite/
-  # render). Допустимы только целые значения [1, 200]: 200 — аппаратная
-  # верхняя граница начального rollout prefetch (меньше — валидно; больше —
-  # не скрытое расширение). Невалидное значение (0, отрицательное, >200,
-  # NaN, bool, не int) — предупреждение и fallback к 200; скрытого
-  # расширения нет.
-  # По умолчанию: 200. Старое имя: context_prepare_attach_deadline_ms.
-  attach_deadline_ms: 200
+  # ручной поиск сохраняются). Неизвестное значение в config.yaml —
+  # предупреждение и встроенное значение по умолчанию; на уровне политики
+  # сборки неизвестное значение → inline (без crash). Ключ подключён к
+  # поведению сборки; значение по умолчанию — «prefetch» (боевой режим).
+  # Откат на inline/shadow/off НЕ отменяет разметку tail-state
+  # (layout.tail_state независим).
+  #
+  # Memory preparation and attach mode for text messages: “inline” —
+  # synchronous search, as before (legacy); “shadow” — the same inline plus
+  # a bounded optional branch that does not affect the canon; “prefetch” —
+  # preparing the package in advance and a trial attach with safe rollback;
+  # “off” — disable only the optional automatic/background memory delivery
+  # (the mandatory history and safety, archival and manual search are kept).
+  # An unknown value in config.yaml — a warning and the built-in default; at
+  # the assembly-policy level an unknown mode string resolves to inline (no
+  # crash). The key is wired into the assembly behaviour; the default is
+  # “prefetch” (the production mode). Rolling back to inline/shadow/off does
+  # NOT undo the tail-state layout (layout.tail_state is independent).
+  #
+  # По умолчанию: "prefetch". Старое имя: context_prepare_mode_text.
+  # Default: "prefetch". Legacy key name: context_prepare_mode_text.
+  mode_text: "prefetch"
 
   # Максимальная длина содержимого tool-кандидатов (tool_call/tool_output)
   # в блоке [WEFTCTX RECALL]: 0 — не обрезать (прежнее поведение); N > 0 —
@@ -993,8 +1931,19 @@ context_prepare:
   # assistant не обрезаются; tail/seed-сообщения вне [WEFTCTX RECALL] не
   # затрагиваются. Невалидное значение (отрицательное, не-int, bool) —
   # предупреждение и fallback к 0.
-  # По умолчанию: 0. Старое имя: context_tool_output_max_chars.
-  tool_output_max_chars: 0
+  #
+  # Maximum length of tool candidates' content (tool_call/tool_output) in
+  # the [WEFTCTX RECALL] block: 0 — do not truncate (the previous
+  # behaviour); N > 0 — the content is limited to the first N characters,
+  # and when truncated a line “output truncated; request the full version by
+  # event id <event_id>” is added (that id works with fetch_event). User and
+  # assistant replies are not truncated; tail/seed messages outside
+  # [WEFTCTX RECALL] are not touched. An invalid value (negative, non-int,
+  # bool) — a warning and fallback to 0.
+  #
+  # По умолчанию: 500. Старое имя: context_tool_output_max_chars.
+  # Default: 500. Legacy key name: context_tool_output_max_chars.
+  tool_output_max_chars: 500
 
 # ============================================================================
 # Пересборка по теме (topic) (topic)
@@ -1003,17 +1952,35 @@ context_prepare:
 # сообщения текущей темы — длинный хвост старой не мешает. Если разговор
 # вернулся к теме, обсуждавшейся раньше, её прошлые ходы кладутся в блок памяти.
 # Работает в режиме пилы.
+#
+# Topic-aware rebuild (topic)
+# When rebuilding, the plugin looks at what the conversation is about now. If
+# the topic changed (from fishing to microcontrollers), only the messages of the
+# current topic are taken verbatim — the long tail of the old topic does not get
+# in the way. If the conversation returns to an earlier topic, its past turns
+# are put into the memory block. Works in sawtooth mode.
 # ============================================================================
 topic:
 
   # Учитывать тему при пересборке. Выключено — дословная история при
   # пересборке берётся подряд от последних сообщений, без учёта темы.
+  #
+  # Take the topic into account when rebuilding. Disabled — the verbatim
+  # history at rebuild is taken consecutively from the latest messages,
+  # without regard to the topic.
+  #
   # По умолчанию: true. Старое имя: topic_aware_seed.
+  # Default: true. Legacy key name: topic_aware_seed.
   aware_seed: true
 
   # По скольким последним содержательным сообщениям пользователя определять
   # текущую тему.
+  #
+  # Over how many recent meaningful user messages to determine the current
+  # topic.
+  #
   # По умолчанию: 3. Старое имя: topic_window_messages.
+  # Default: 3. Legacy key name: topic_window_messages.
   window_messages: 3
 
   # Насколько похожим по смыслу (от 0 до 1) должно быть сообщение на текущую
@@ -1023,19 +1990,42 @@ topic:
   # похожи на текущую в среднем на 0.25) ловится за несколько сообщений
   # подряд (boundary_run). При 0.4 уже режутся подзадачи одного проекта.
   # Меньше — тема «режется» реже, больше — чаще.
+  #
+  # How similar (0 to 1) a message must be to the current topic in meaning
+  # to count as “the same topic”. Tuned on real sessions: at 0.3 only ~6% of
+  # the messages of one session look “foreign”, so subtasks of one project
+  # are not cut; an explicit topic switch (other sessions are on average 0.25
+  # similar to the current one) is caught within a few messages in a row
+  # (boundary_run). At 0.4 subtasks of one project already get cut. Lower —
+  # the topic is “cut” less often, higher — more often.
+  #
   # По умолчанию: 0.3. Старое имя: topic_similarity_threshold.
+  # Default: 0.3. Legacy key name: topic_similarity_threshold.
   similarity_threshold: 0.3
 
   # Сколько содержательных сообщений подряд должны быть не по текущей теме,
   # чтобы считать это сменой темы. Защита от ложных срабатываний на
   # отдельных репликах.
+  #
+  # How many meaningful messages in a row must be off the current topic to
+  # count as a topic switch. Protection against false positives on single
+  # replies.
+  #
   # По умолчанию: 3. Старое имя: topic_boundary_run.
+  # Default: 3. Legacy key name: topic_boundary_run.
   boundary_run: 3
 
   # Сколько содержательных сообщений должно набраться в новой теме, прежде
   # чем старая тема будет убрана из дословной истории. Сразу после смены темы
   # предыдущие ходы — это контекст перехода, их не режем.
+  #
+  # How many meaningful messages must accumulate in the new topic before the
+  # old topic is removed from the verbatim history. Right after a topic
+  # switch the previous turns are the transition context; they are not
+  # cut.
+  #
   # По умолчанию: 6. Старое имя: topic_min_new_topic_messages.
+  # Default: 6. Legacy key name: topic_min_new_topic_messages.
   min_new_topic_messages: 6
 
   # Минимальная доля L, которую при пересборке всегда занимают последние
@@ -1043,24 +2033,50 @@ topic:
   # нить разговора: в агентских сессиях один ход может содержать десятки
   # вызовов инструментов, и граница темы иначе отрезала бы только что
   # сделанную работу.
+  #
+  # The minimal share of L that the latest messages always occupy verbatim
+  # at rebuild — regardless of the topic. An insurance so the agent does not
+  # lose the thread: in agent sessions one turn can contain dozens of tool
+  # calls, and the topic boundary would otherwise cut away the work just
+  # done.
+  #
   # По умолчанию: 0.3. Старое имя: topic_min_seed_ratio.
+  # Default: 0.3. Legacy key name: topic_min_seed_ratio.
   min_seed_ratio: 0.3
 
   # Сообщения пользователя короче этого числа символов («ок», «разрешаю»)
   # не используются для определения темы.
+  #
+  # User messages shorter than this many characters (“ok”, “go ahead”) are
+  # not used to determine the topic.
+  #
   # По умолчанию: 40. Старое имя: topic_min_chars.
+  # Default: 40. Legacy key name: topic_min_chars.
   min_chars: 40
 
   # Служебные сообщения, которые агент (Hermes) отправляет от имени
   # пользователя: начало текста, по которому их распознать. Они не
   # используются для определения темы.
+  #
+  # Service messages that the agent (Hermes) sends on behalf of the user:
+  # the beginning of the text by which they are recognised. They are not
+  # used to determine the topic.
+  #
   # По умолчанию: ["Review the conversation above", "[IMPORTANT:", "[SYSTEM",
   # "[Background"]. Старое имя: topic_ignore_prefixes.
+  # Default: ["Review the conversation above", "[IMPORTANT:", "[SYSTEM",
+  # "[Background"]. Legacy key name: topic_ignore_prefixes.
   ignore_prefixes: ["Review the conversation above", "[IMPORTANT:", "[SYSTEM", "[Background"]
 
   # Если разговор вернулся к теме, обсуждавшейся до отвлечения, класть её
   # прошлые ходы в блок памяти при пересборке (в пределах свободного места).
+  #
+  # If the conversation returns to a topic discussed before the detour, put
+  # its past turns into the memory block at rebuild (within the free
+  # space).
+  #
   # По умолчанию: true. Старое имя: topic_history_enabled.
+  # Default: true. Legacy key name: topic_history_enabled.
   history_enabled: true
 
   # Пересобирать ли контекст сразу при смене темы, не дожидаясь верхней
@@ -1068,18 +2084,36 @@ topic:
   # ближайшей плановой пересборке, а до неё агент получает свежий поиск под
   # каждое сообщение. «threshold» — да, если промпт не меньше switch_min_tokens
   # (экспериментально: каждая пересборка стоит одной полной записи кеша).
+  #
+  # Whether to rebuild the context immediately on a topic switch, without
+  # waiting for the high watermark. “never” (the default) — no: the topic
+  # switch is accounted for at the nearest planned rebuild, and until then
+  # the agent gets a fresh search under every message. “threshold” — yes, if
+  # the prompt is at least switch_min_tokens (experimental: every rebuild
+  # costs one full cache write).
+  #
   # По умолчанию: "never". Старое имя: topic_early_rebuild.
+  # Default: "never". Legacy key name: topic_early_rebuild.
   early_rebuild: "never"
 
   # Для early_rebuild = threshold: досрочная пересборка только если промпт
   # не меньше этого числа токенов. 0 — нижняя отметка L.
+  #
+  # For early_rebuild = threshold: an early rebuild only if the prompt is at
+  # least this many tokens. 0 — the low watermark L.
+  #
   # По умолчанию: 0. Старое имя: topic_switch_min_tokens.
+  # Default: 0. Legacy key name: topic_switch_min_tokens.
   switch_min_tokens: 0
 
 # ============================================================================
 # Подключение к агенту (adapter)
 # Как плагин подключён к агенту (хосту). Hermes — первый такой агент; другие
 # подключаются через свои адаптеры.
+#
+# Agent connection (adapter)
+# How the plugin is connected to the agent (host). Hermes is the first such
+# agent; others connect through their own adapters.
 # ============================================================================
 adapter:
 
@@ -1090,7 +2124,18 @@ adapter:
   # (режим «только память»), плагин ничего не меняет в запросах: агент
   # отправляет свою историю как обычно, а память и инструменты работают.
   # Подходит для агентов, которые не дают подменять контекст.
+  #
+  # What the agent the plugin is connected to can do. “memory” — the plugin
+  # records every turn, builds the graph and semantic search and gives the
+  # agent memory tools. “assembly” — the plugin assembles the context itself
+  # for every model request (sawtooth, topic-aware selection). For Hermes
+  # both are needed. If only memory is left (the “memory only” mode), the
+  # plugin changes nothing in the requests: the agent sends its history as
+  # usual, and memory and tools work.
+  # Fits agents that do not allow context substitution.
+  #
   # По умолчанию: ["memory", "assembly"]. Старое имя: adapter_capabilities.
+  # Default: ["memory", "assembly"]. Legacy key name: adapter_capabilities.
   capabilities: ["memory", "assembly"]
 
 # ============================================================================
@@ -1098,93 +2143,178 @@ adapter:
 # Hermes, Claude Code и Codex пишут в одну базу. Каждый разговор помечен
 # агентом, который его вёл. Здесь для каждого агента задаётся, что он может
 # читать и получает ли справку о прошлой работе.
+#
+# Agents sharing one memory (agents)
+# Hermes, Claude Code and Codex write into one database. Every conversation is
+# tagged with the agent that had it. Here each agent's read scope and session
+# brief are configured.
 # ============================================================================
 agents:
 
   # --------------------------------------------------------------------------
   # Hermes (agents.hermes)
   # Hermes собирает контекст сам, поэтому для него есть только правило чтения.
+#
+  # Hermes (agents.hermes)
+  # Hermes assembles its own context, so for it there is only a read rule.
   # --------------------------------------------------------------------------
   hermes:
 
     # Что Hermes может найти инструментами памяти. «shared» — всю базу, включая
     # разговоры Claude Code и Codex. «isolated» — только свои разговоры. Поиск
     # для сборки контекста Hermes в любом режиме идёт по его текущему разговору.
+    #
+    # What Hermes may find with the memory tools. “shared” — the whole
+    # database, including Claude Code and Codex conversations. “isolated” —
+    # only its own conversations. The search for Hermes' context assembly runs
+    # over its current conversation in any mode.
+    #
     # По умолчанию: "shared". Старое имя: agent_hermes_read.
+    # Default: "shared". Legacy key name: agent_hermes_read.
     read: "shared"
 
   # --------------------------------------------------------------------------
   # Claude Code (agents.claude_code)
   # Подключается через хуки и MCP-сервер (команда weftctx).
+#
+  # Claude Code (agents.claude_code)
+  # Connects through hooks and the MCP server (the weftctx command).
   # --------------------------------------------------------------------------
   claude_code:
 
     # Что Claude Code может найти инструментами памяти. «shared» — всю базу:
     # свои разговоры, разговоры Codex и Hermes. «isolated» — только свои.
+    #
+    # What Claude Code may find with the memory tools. “shared” — the whole
+    # database: its own conversations, Codex and Hermes conversations.
+    # “isolated” — only its own.
+    #
     # По умолчанию: "shared". Старое имя: agent_claude_code_read.
+    # Default: "shared". Legacy key name: agent_claude_code_read.
     read: "shared"
 
     # Давать ли Claude Code справку в начале сессии и сразу после сжатия
     # контекста. В справке только его собственные записи.
+    #
+    # Whether to give Claude Code a brief at the start of a session and
+    # immediately after context compaction. The brief contains only its own
+    # records.
+    #
     # По умолчанию: true. Старое имя: agent_claude_code_session_brief.
+    # Default: true. Legacy key name: agent_claude_code_session_brief.
     session_brief: true
 
   # --------------------------------------------------------------------------
   # Codex (agents.codex)
   # Подключается через хуки и MCP-сервер (команда weftctx).
+#
+  # Codex (agents.codex)
+  # Connects through hooks and the MCP server (the weftctx command).
   # --------------------------------------------------------------------------
   codex:
 
     # Что Codex может найти инструментами памяти. «shared» — всю базу: свои
     # разговоры, разговоры Claude Code и Hermes. «isolated» — только свои.
+    #
+    # What Codex may find with the memory tools. “shared” — the whole database:
+    # its own conversations, Claude Code and Hermes conversations.
+    # “isolated” — only its own.
+    #
     # По умолчанию: "shared". Старое имя: agent_codex_read.
+    # Default: "shared". Legacy key name: agent_codex_read.
     read: "shared"
 
     # Давать ли Codex справку в начале сессии и сразу после сжатия контекста.
     # В справке только его собственные записи.
+    #
+    # Whether to give Codex a brief at the start of a session and immediately
+    # after context compaction. The brief contains only its own records.
+    #
     # По умолчанию: true. Старое имя: agent_codex_session_brief.
+    # Default: true. Legacy key name: agent_codex_session_brief.
     session_brief: true
 
 # ============================================================================
 # Что записывается за Claude Code и Codex (capture)
 # Хуки этих агентов передают каждое сообщение и каждый вызов инструмента. Здесь
 # настраивается, что из этого попадает в базу.
+#
+# What is recorded for Claude Code and Codex (capture)
+# The hooks of these agents pass every message and every tool call. Here you
+# configure what of that lands in the database.
 # ============================================================================
 capture:
 
   # Сколько символов результата инструмента сохранять. Если результат длиннее
   # (например, прочитан большой файл), сохраняются начало и конец, а середина
   # вырезается с пометкой. Сами команды и правки файлов сохраняются целиком.
+  #
+  # How many characters of a tool result to store. If the result is longer
+  # (e.g. a big file was read), the beginning and the end are stored and the
+  # middle is cut out with a marker. The commands and file edits themselves
+  # are stored whole.
+  #
   # По умолчанию: 20000. Старое имя: capture_max_tool_output_chars.
+  # Default: 20000. Legacy key name: capture_max_tool_output_chars.
   max_tool_output_chars: 20000
 
   # Что записывать за субагентами. «summary» — только итог субагента (он и так
   # приходит основному агенту как результат). «full» — все шаги субагента.
+  #
+  # What to record for subagents. “summary” — only the subagent's result (it
+  # already arrives to the main agent as the result). “full” — every step of
+  # the subagent.
+  #
   # По умолчанию: "summary". Старое имя: capture_subagents.
+  # Default: "summary". Legacy key name: capture_subagents.
   subagents: "summary"
 
   # Добирать ли из файла разговора промежуточный текст агента — то, что он
   # пишет между вызовами инструментов. Хуки отдают только последний ответ хода.
   # Формат этого файла хосты могут менять; если разобрать не удалось, запись
   # просто идёт без промежуточного текста.
+  #
+  # Whether to pick up the agent's intermediate text from the conversation
+  # file — what it writes between tool calls. The hooks deliver only the
+  # turn's final answer.
+  # Hosts may change that file's format; if parsing fails, the record simply
+  # goes without the intermediate text.
+  #
   # По умолчанию: true. Старое имя: capture_transcript_text.
+  # Default: true. Legacy key name: capture_transcript_text.
   transcript_text: true
 
 # ============================================================================
 # Справка в начале сессии и после сжатия (brief)
 # Короткий текст, который получает Claude Code или Codex: на чём остановились
 # раньше, а после сжатия — цель, решения и последние действия.
+#
+# Session brief at start and after compaction (brief)
+# A short text that Claude Code or Codex receives: where the work left off
+# earlier, and after context compaction — the goal, decisions and recent
+# actions.
 # ============================================================================
 brief:
 
   # Предел длины справки в символах (6000 символов — примерно 1500–2000
   # токенов).
+  #
+  # Length limit of the brief in characters (6000 characters is roughly
+  # 1500–2000 tokens).
+  #
   # По умолчанию: 6000. Старое имя: brief_max_chars.
+  # Default: 6000. Legacy key name: brief_max_chars.
   max_chars: 6000
 
   # Сколько прошлых разговоров этого агента показывать в справке при старте
   # новой сессии. Сначала разговоры в той же папке, потом в других.
+  #
+  # How many of this agent's past conversations to show in the brief at the
+  # start of a new session. Conversations in the same folder first, then
+  # others.
+  #
   # По умолчанию: 3. Старое имя: brief_recent_sessions.
+  # Default: 3. Legacy key name: brief_recent_sessions.
   recent_sessions: 3
 
 # ============================================================================
@@ -1193,6 +2323,12 @@ brief:
 # пишет свою очередь как обычно и отправляет новые события на сервер по SSH.
 # Пока группа пустая, этот компьютер и есть сервер: ничего никуда не
 # отправляется.
+#
+# Laptop mode: memory on a server (remote)
+# One memory for two computers. The database, search and models live on a
+# server; the laptop writes its queue as usual and sends new events to the
+# server over SSH. While the group is empty, this computer is the server:
+# nothing is sent anywhere.
 # ============================================================================
 remote:
 
@@ -1204,32 +2340,70 @@ remote:
   # хода). Без сети события копятся в очереди и уходят при следующей связи,
   # ничего не теряется. Соединение одно на всю сессию (ControlMaster), поэтому
   # отправка не открывает SSH заново каждый раз.
+  #
+  # SSH address of the server where the memory lives, e.g. user@my-server.
+  # Empty — this computer is the server: the database, search and models are
+  # here, nothing needs to be sent anywhere.
+  # Set — laptop mode: there is no local database, and everything the hooks
+  # record is sent to the server with weftctx push (the hooks run it at the
+  # end of the turn). Without a network the events pile up in a queue and go
+  # out at the next connection; nothing is lost. One connection per session
+  # (ControlMaster), so a push does not open SSH again every time.
+  #
   # По умолчанию: "". Старое имя: remote_ssh.
+  # Default: "". Legacy key name: remote_ssh.
   ssh: ""
 
   # Программа weftctx на сервере: её запускает SSH для приёма событий и
   # проверки версии. Обычно это путь установки, например ~/.local/bin/weftctx.
   # Меняйте, если на сервере weftctx лежит в другом месте или запускается через
   # обёртку.
+  #
+  # The weftctx program on the server: SSH runs it to receive events and
+  # check the version. Usually this is the install path, e.g.
+  # ~/.local/bin/weftctx.
+  # Change it if weftctx lives somewhere else on the server or is started
+  # through a wrapper.
+  #
   # По умолчанию: "~/.local/bin/weftctx". Старое имя: remote_command.
+  # Default: "~/.local/bin/weftctx". Legacy key name: remote_command.
   command: "~/.local/bin/weftctx"
 
   # Имя этого компьютера в общей памяти. Оно попадает в подпись сессий и
   # результатов поиска («codex@laptop · дата · папка»), чтобы было видно, где
   # шла работа. Пусто — берётся короткое имя хоста без домена, строчными
   # буквами. Задавайте вручную, если имя хоста меняется или непонятно.
-  # По умолчанию: "". Старое имя: remote_machine.
-  machine: ""
+  #
+  # This computer's name in the shared memory. It goes into the signature of
+  # sessions and search results (“codex@laptop · date · folder”) so it is
+  # visible where the work happened. Empty — the short hostname without the
+  # domain, in lowercase, is used. Set it manually if the hostname changes or
+  # is unclear.
+  #
+  # По умолчанию: "main". Старое имя: remote_machine.
+  # Default: "main". Legacy key name: remote_machine.
+  machine: "main"
 
   # Параметры ssh для связи с сервером. По умолчанию: без вопросов пароля
   # (BatchMode=yes, нужен ключ), тайм-аут подключения 5 с, проверка живости
   # соединения раз в 15 с и одно общее соединение на всю сессию (ControlMaster),
   # чтобы каждый push не тратил время на рукопожатие. Меняйте, только если у
   # вас нестандартный ssh (например, отдельный файл настроек или порт).
+  #
+  # SSH options for talking to the server. Default: no password questions
+  # (BatchMode=yes, a key is required), 5 s connection timeout, liveness
+  # check every 15 s and one shared connection per session (ControlMaster),
+  # so each push does not spend time on the handshake. Change only if you
+  # have a non-standard ssh (e.g. a separate config file or port).
+  #
   # По умолчанию: ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o",
   # "ServerAliveInterval=15", "-o", "ControlMaster=auto", "-o",
   # "ControlPath=~/.ssh/weftctx-%r@%h:%p", "-o", "ControlPersist=10m"]. Старое
   # имя: remote_ssh_options.
+  # Default: ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o",
+  # "ServerAliveInterval=15", "-o", "ControlMaster=auto", "-o",
+  # "ControlPath=~/.ssh/weftctx-%r@%h:%p", "-o", "ControlPersist=10m"]. Legacy key
+  # name: remote_ssh_options.
   ssh_options: ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=15", "-o", "ControlMaster=auto", "-o", "ControlPath=~/.ssh/weftctx-%r@%h:%p", "-o", "ControlPersist=10m"]
 
 # ============================================================================
@@ -1237,6 +2411,11 @@ remote:
 # Агенту доступны инструменты поиска по памяти (context_search и др.). Здесь
 # настраиваются подсказки, которые плагин добавляет в системное сообщение, и
 # один лимит на блок состояния (исторически он лежит в этой группе).
+#
+# Memory tools and agent hints (tools)
+# The agent has memory search tools (context_search and others). Here the hints
+# the plugin adds to the system message are configured, plus one limit on the
+# state block (historically it lives in this group).
 # ============================================================================
 tools:
 
@@ -1246,7 +2425,16 @@ tools:
   # сущностей, сокращает цель и текущий шаг. Увеличьте, если важные
   # детали состояния обрезаются. 0 лимит не выключает, а заставляет сжимать
   # блок всегда.
+  #
+  # Hard size limit of the [EXECUTION STATE] block in tokens. If the block is
+  # bigger, the plugin compresses it lossily: drops enriched fields, keeps
+  # the three latest open questions and decisions, the five latest entities,
+  # shortens the goal and the current step. Raise it if important state
+  # details get cut. 0 does not disable the limit — it forces the block to be
+  # compressed always.
+  #
   # По умолчанию: 1000. Старое имя: state_cap_tokens.
+  # Default: 1000. Legacy key name: state_cap_tokens.
   state_cap_tokens: 1000
 
   # Добавлять в системное сообщение блок [MEMORY ACCESS]: напоминание агенту,
@@ -1254,13 +2442,29 @@ tools:
   # сессии не больше floor_turns событий, блок короткий (всё и так в окне);
   # дальше — полный, плюс строка [MEMORY STATS] с числом событий и сегментов.
   # Выключено — агенту об инструментах не напоминают (они остаются доступны).
+  #
+  # Add the [MEMORY ACCESS] block to the system message: a reminder to the
+  # agent that it has memory tools and when to look into them. While the
+  # session has no more events than floor_turns, the block is short (everything
+  # is in the window anyway); beyond that it is full, plus a [MEMORY STATS]
+  # line with the event and segment counts.
+  # Disabled — the agent is not reminded about the tools (they remain
+  # available).
+  #
   # По умолчанию: true. Старое имя: memory_access_hint_enabled.
+  # Default: true. Legacy key name: memory_access_hint_enabled.
   memory_access_hint_enabled: true
 
   # Сколько последних разных целей показывать в блоке [GOAL TRAIL] системного
   # сообщения. Он помогает агенту помнить, к чему шла работа. 0 — блок не
   # добавляется.
+  #
+  # How many recent distinct goals to show in the [GOAL TRAIL] block of the
+  # system message. It helps the agent remember what the work was about. 0 —
+  # the block is not added.
+  #
   # По умолчанию: 3. Старое имя: goal_trail_size.
+  # Default: 3. Legacy key name: goal_trail_size.
   goal_trail_size: 3
 
   # Защита от «зацикливания на памяти». Если агент делает столько вызовов
@@ -1269,7 +2473,16 @@ tools:
   # предыдущую цель и предлагает вернуться к работе или уточнить у
   # пользователя. Это напоминание, а не запрет: поиск продолжает работать.
   # 0 — выключено.
+  #
+  # Protection against “looping on memory”. If the agent makes this many
+  # memory-tool calls in a row (any other tool resets the counter), a
+  # [CHECKPOINT] block is added to the next prompt: it reminds the current
+  # and previous goal and suggests getting back to work or asking the user.
+  # It is a reminder, not a prohibition: search keeps working.
+  # 0 — disabled.
+  #
   # По умолчанию: 5. Старое имя: checkpoint_after_n_memory_calls.
+  # Default: 5. Legacy key name: checkpoint_after_n_memory_calls.
   checkpoint_after_n_memory_calls: 5
 
   # Список инструментов, которые считаются «обращением к памяти» для счётчика
@@ -1277,8 +2490,17 @@ tools:
   # (поиск, чтение события, расширение контекста, список сегментов, история
   # целей). Нужен, только если вы добавили свои инструменты памяти.
   # В переменной окружения имена перечисляются через запятую.
+  #
+  # List of tools that count as “memory access” for the checkpoint counter
+  # directly above. By default these are the plugin's five memory tools
+  # (search, event read, context expansion, segment list, goal history).
+  # Needed only if you add your own memory tools.
+  # In an environment variable the names are comma-separated.
+  #
   # По умолчанию: ["context_search", "fetch_event", "expand_context",
   # "list_segments", "get_goal_history"]. Старое имя: memory_tool_names.
+  # Default: ["context_search", "fetch_event", "expand_context", "list_segments",
+  # "get_goal_history"]. Legacy key name: memory_tool_names.
   memory_tool_names: ["context_search", "fetch_event", "expand_context", "list_segments", "get_goal_history"]
 
 # ============================================================================
@@ -1286,6 +2508,12 @@ tools:
 # Claude Code и Codex запускают отдельный процесс сервера памяти и разговаривают
 # с ним по stdio. Здесь настраивается, сколько запросов этот процесс выполняет
 # одновременно; у реранкера при этом свой машино-широкий предел
+# (retrieval.reranker.global_max_parallel).
+#
+# Memory server for Claude Code and Codex (weftctx mcp) (mcp)
+# Claude Code and Codex run a separate memory-server process and talk to it over
+# stdio. Here you configure how many requests that process handles at once; the
+# reranker has its own machine-wide limit
 # (retrieval.reranker.global_max_parallel).
 # ============================================================================
 mcp:
@@ -1304,5 +2532,24 @@ mcp:
   # слоты рядом с базой, их видят все процессы машины), для внешних сервисов его
   # задаёт LiteLLM, для своего сервера эмбеддингов — его собственная очередь.
   # Запросы сверх числа ждут в очереди и не теряются.
-  # По умолчанию: 8. Старое имя: mcp_max_parallel.
-  max_parallel: 8
+  #
+  # How many memory-tool calls one memory server (one agent session) handles
+  # at the same time. While calls run one by one, a slow search delays the
+  # others: Codex that fired three searches at once waits for their sum, not
+  # the longest one. With this key every call runs in its own thread, answers
+  # are written as they are ready and arrive with their own ids (the protocol
+  # allows reordering answers). initialize, tools/list, ping and parse errors
+  # are answered immediately, outside the queue. 1 — the previous behaviour,
+  # one at a time.
+  # The limit applies to one memory-server process, and every agent session
+  # has its own: twenty people mean twenty or more, and they do not wait for
+  # each other. This is not a shared load limit on services: for the reranker
+  # there is a machine-wide limit set by retrieval.reranker.global_max_parallel
+  # (lock files next to the database, visible to all processes on the
+  # machine), for external services LiteLLM sets it, and for your own
+  # embedding server its own queue does.
+  # Requests beyond the number wait in the queue and are not lost.
+  #
+  # По умолчанию: 10. Старое имя: mcp_max_parallel.
+  # Default: 10. Legacy key name: mcp_max_parallel.
+  max_parallel: 10

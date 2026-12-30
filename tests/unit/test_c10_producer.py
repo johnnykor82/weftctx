@@ -57,9 +57,10 @@ def _engine(db, clock=None, **overrides):
     eng.observability.trace_path = str(db) + ".trace.jsonl"
     # DETERMINISTIC embeddings: the real retrieval path (router -> indexer ->
     # cosine) runs unmodified; only the embedding FUNCTION is deterministic.
+    # **kw: the weighted-anchor path calls get_embedding(text, read_timeout=...).
     vec = [1.0] + [0.0] * (eng.indexer.embedding_dim - 1)
-    eng.indexer.get_embedding = lambda text: list(vec)
-    eng.indexer.get_embeddings_batch = lambda texts: [list(vec) for _ in texts]
+    eng.indexer.get_embedding = lambda text, **kw: list(vec)
+    eng.indexer.get_embeddings_batch = lambda texts, **kw: [list(vec) for _ in texts]
     if clock is not None:
         eng.sawtooth.clock = clock
     return eng

@@ -4,8 +4,11 @@ from weftctx.config import PluginConfig
 
 
 def _enricher(hermes_llm, aux=None):
-    return enrichment.LLMEnricher(PluginConfig({}), hermes_llm=hermes_llm,
-                                  host_llm_resolver=lambda: aux)
+    # empty enricher endpoint/model pinned explicitly: these tests are about the
+    # host-model fallback, and the 0.9.0 built-in defaults point at a local endpoint
+    return enrichment.LLMEnricher(
+        PluginConfig({"enricher_endpoint": "", "enricher_model": "", "enricher_api_key": ""}),
+        hermes_llm=hermes_llm, host_llm_resolver=lambda: aux)
 
 
 EVENTS = [{"type": "user_message", "content": "deploy the bot"},
@@ -48,7 +51,11 @@ def test_auxiliary_when_conversation_model_fails(monkeypatch):
 
 def test_engine_enricher_follows_update_model(tmp_path):
     from weftctx_plugin.weftctx.core import WeftCore
-    eng = WeftCore(db_path=str(tmp_path / "p.db"), config=PluginConfig({"reranker_enabled": False}))
+    # empty enricher endpoint/model pinned explicitly: the test is about the
+    # host-model fallback, and the 0.9.0 defaults point at a local endpoint
+    eng = WeftCore(db_path=str(tmp_path / "p.db"),
+                   config=PluginConfig({"reranker_enabled": False,
+                                        "enricher_endpoint": "", "enricher_model": ""}))
     eng.update_model("m1", 200000, base_url="http://a/v1", api_key="k1", provider="custom")
     assert eng.enricher._resolve_endpoint()["model"] == "m1"
     eng.update_model("m2", 200000, base_url="http://b/v1", api_key="k2", provider="other")

@@ -23,7 +23,15 @@ from weftctx_plugin.segmenter import SessionSegmenter
 
 def _engine(tmp_path, budget=100_000, **overrides):
     values = {"active_window_tokens": budget, "pass_through_overhead_initial": 0,
-              "llm_enrichment_enabled": False, "reranker_enabled": False}
+              "llm_enrichment_enabled": False, "reranker_enabled": False,
+              # legacy fallback/anchor baseline pinned explicitly: the 0.9.0
+              # built-in defaults are the production setup (fallbacks off, anchor on)
+              "fallback_wide_segment_enabled": True,
+              "fallback_clean_query_enabled": True,
+              "fallback_thin_pool_ratio": 0.2,
+              "fallback_still_thin_ratio": 0.5,
+              "query_anchor_user_messages": 0,
+              "query_user_weight": 0.0}
     values.update(overrides)
     cfg = PluginConfig(values)
     cfg._config.update(values)
@@ -130,7 +138,9 @@ def test_engine_passes_tail_extension_toggle_to_prompt_builder(tmp_path):
         _shutdown(eng)
 
 
-def test_fallbacks_run_by_default(tmp_path):
+def test_fallback_ladder_runs_when_enabled(tmp_path):
+    # the _engine baseline pins the fallbacks on (the 0.9.0 production defaults
+    # turn them off; the toggle tests below switch each one off explicitly)
     eng, calls = _counting_engine(tmp_path)
     try:
         _assemble(eng)
@@ -362,13 +372,16 @@ def test_reranker_pool_doc_chars_and_timeout_are_configurable(monkeypatch):
     assert all(kw["timeout"] == (3.0, 3) for kw in sent)  # (connect, read): fast fail when down
 
 
-def test_reranker_defaults_are_the_old_literals(monkeypatch):
+def test_reranker_defaults_are_production_literals(monkeypatch):
     sent = []
     monkeypatch.setattr(R.requests, "post", lambda url, **kw: sent.append(kw) or _Response())
     router = _router()
     router.rerank_search("q", [{"event_id": str(i), "content": "x" * 2500} for i in range(65)])
-    assert len(sent[0]["json"]["documents"]) == 40
-    assert len(sent[0]["json"]["documents"][0]) == 2000
+    # 0.9.0 production defaults: search_pool 300 (all 65 rows), doc_chars 8000
+    # (no truncation of a 2500-char doc), max_request_chars 8000 (the pool splits
+    # into parts of at most 8000 chars -> 3 docs per part)
+    assert len(sent[0]["json"]["documents"]) == 3
+    assert len(sent[0]["json"]["documents"][0]) == 2500
     assert sent[0]["timeout"] == (3.0, 45)  # owner decision 2026-11-14: slow rerankers must not be cut off
 
 
@@ -435,14 +448,15 @@ def test_router_module_defaults_come_from_registry():
     assert R.DEFAULT_STATE_BUDGET_RATIO == DEFAULT_CONFIG["state_budget_ratio"]
 
 
-def test_new_keys_default_to_the_replaced_literals():
+def test_new_keys_default_to_production_literals():
+    # 0.9.0: the built-in defaults are the production setup.
     expected = {
         "state_cap_tokens": 1000, "retrieved_min_partial_tokens": 200,
         "tail_extension_safety_margin_tokens": 256, "tail_extension_enabled": True,
-        "fallback_thin_pool_ratio": 0.2, "fallback_still_thin_ratio": 0.5,
-        "fallback_wide_segment_enabled": True, "fallback_clean_query_enabled": True,
+        "fallback_thin_pool_ratio": 0.0, "fallback_still_thin_ratio": 0.0,
+        "fallback_wide_segment_enabled": False, "fallback_clean_query_enabled": False,
         "segmentation_cold_start_min_events": 3, "segmentation_large_warn_events": 300,
-        "reranker_search_pool": 40, "reranker_doc_chars": 2000, "reranker_timeout_seconds": 45,
+        "reranker_search_pool": 300, "reranker_doc_chars": 8000, "reranker_timeout_seconds": 45,
         "reranker_request_limit_param": "",
     }
     assert {k: DEFAULT_CONFIG[k] for k in expected} == expected

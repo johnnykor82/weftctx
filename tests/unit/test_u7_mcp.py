@@ -41,17 +41,20 @@ def _no_real_worker(monkeypatch):
 
 
 def _config(**overrides):
+    # remote_machine pinned empty: these tests are about read rules and source
+    # labels without a machine suffix; the 0.9.0 default is the production name "main"
     values = {"adapter_capabilities": ["memory"], "llm_enrichment_enabled": False,
               "reranker_enabled": False, "pass_through_overhead_initial": 0,
-              "embedding_dim": 2, **overrides}
+              "embedding_dim": 2, "remote_machine": "", **overrides}
     return PluginConfig(values)
 
 
 def _engine_factory(db_path, cfg, created):
     def make(agent):
         core = WeftCore(db_path, cfg, agent=agent)
-        core.indexer.get_embedding = lambda text: [1.0, 0.0]
-        core.indexer.get_embeddings_batch = lambda texts: [[1.0, 0.0] for _ in texts]
+        # **kw: the weighted-anchor path calls get_embedding(text, read_timeout=...)
+        core.indexer.get_embedding = lambda text, **kw: [1.0, 0.0]
+        core.indexer.get_embeddings_batch = lambda texts, **kw: [[1.0, 0.0] for _ in texts]
         created.append(core)
         return core
 

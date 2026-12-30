@@ -44,6 +44,14 @@ def _engine(tmp_path, name="thin.db", session="sess1", budget=1000, **overrides)
         "assembly_hard_max_tokens": MARKS["hard"],
         "bootstrap_probe_enabled": False,       # keep the call counters clean
         "router_min_candidates": 0,             # isolate the token reason
+        # legacy fallback/anchor baseline pinned explicitly: the built-in
+        # defaults are the production setup (fallbacks off, anchor on) since 0.9.0
+        "fallback_wide_segment_enabled": True,
+        "fallback_clean_query_enabled": True,
+        "fallback_thin_pool_ratio": 0.2,
+        "fallback_still_thin_ratio": 0.5,
+        "query_anchor_user_messages": 0,
+        "query_user_weight": 0.0,
         **overrides,
     }
     cfg = PluginConfig(values)

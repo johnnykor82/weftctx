@@ -35,9 +35,13 @@ class Clock:
 
 
 def _engine(db, clock=None, **overrides):
+    # inline prepare mode pinned explicitly: these tests are about the tail-state
+    # layout and the synchronous per-turn recall; the 0.9.0 default is prefetch
+    # (deferred rebuild), which routes the reuse site away from _turn_recall
     values = {"assembly_mode": "sawtooth", "pass_through_overhead_initial": 0,
               "llm_enrichment_enabled": False, "reranker_enabled": False,
-              "assembly_token_calibration": False, **overrides}
+              "assembly_token_calibration": False,
+              "context_prepare_mode_text": "inline", **overrides}
     cfg = PluginConfig(values)
     cfg._config.update(values)
     eng = WeftCore(db_path=str(db), config=cfg)

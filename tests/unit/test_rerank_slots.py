@@ -446,8 +446,9 @@ def test_an_unavailable_slot_folder_fails_open(monkeypatch, tmp_path, caplog):
 # ------------------------------------------------- (h) the config pipeline
 
 
-def test_the_default_limit_is_two():
-    assert C.DEFAULT_CONFIG["reranker_global_max_parallel"] == 2
+def test_the_default_limit_is_production():
+    # 0.9.0: the built-in default is the production machine-wide limit.
+    assert C.DEFAULT_CONFIG["reranker_global_max_parallel"] == 100
     assert C.KEY_PATHS["reranker_global_max_parallel"] == "retrieval.reranker.global_max_parallel"
 
 

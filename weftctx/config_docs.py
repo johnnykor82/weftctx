@@ -1,9 +1,13 @@
-"""Русская документация к каждому ключу config.yaml.
+"""Документация к каждому ключу config.yaml: русская и английская.
 
 Файл — только данные (без импортов из плагина), чтобы его мог читать
 scripts/gen_config_example.py и тесты. Из этих текстов генерируется
 config.yaml.example; править example руками не нужно — меняйте тексты здесь
 и запускайте `python scripts/gen_config_example.py`.
+
+DESCRIPTIONS / GROUP_TITLES — русские тексты; DESCRIPTIONS_EN /
+GROUP_TITLES_EN — английские (те же ключи, перевод по смыслу). Генератор
+печатает оба языка под каждым ключом.
 
 Значение по умолчанию и старое (плоское) имя ключа генератор дописывает сам
 из config.DEFAULT_CONFIG / config.KEY_PATHS, поэтому в описаниях числа
@@ -116,9 +120,9 @@ GROUP_TITLES = {
         "Как плагин готовит и прикрепляет найденную память к следующему "
         "ходу: синхронный inline (прежнее поведение), shadow (опыт без "
         "влияния на канон), prefetch (пробный attach с безопасным откатом) "
-        "или off (выключить необязательный поиск). Все значения по умолчанию "
-        "сохраняют прежнее поведение; тумблеры отката независимы друг от "
-        "друга и от разметки tail-state.",
+        "или off (выключить необязательный поиск). Значения по умолчанию "
+        "отражают боевую настройку (mode_text = prefetch); тумблеры отката "
+        "независимы друг от друга и от разметки tail-state.",
     ),
     "topic": (
         "Пересборка по теме (topic)",
@@ -367,15 +371,15 @@ w * (эмбеддинг якоря из ваших сообщений) + (1 - w)
 (http://127.0.0.1:8000) — плагин сам допишет /v1/embeddings; адрес с /v1
 на конце или с /embeddings на конце тоже понимается. Ожидание ответа —
 60 секунд (не настраивается). Если сервер подряд ошибается 3 раза, плагин
-на 5 минут перестаёт его дёргать: новые события сохраняются без
+на 60 секунд перестаёт его дёргать: новые события сохраняются без
 эмбеддингов, а поиск опирается на слова и свежесть.""",
 
     "retrieval.embedding.api_key": """\
 СЕКРЕТ — не публиковать. Ключ доступа к серверу эмбеддингов, передаётся
-как «Bearer»-токен. У локального сервера обычно хватает встроенной
-заглушки. В этом файле стоит пустая строка только для примера: настоящее
-значение по умолчанию зашито в плагин. Не оставляйте пустую строку в
-своём config.yaml, если не меняете ключ — она заменит встроенное значение.""",
+как «Bearer»-токен. По умолчанию пусто: сервер получает пустой Bearer-
+заголовок, и локальному серверу без авторизации этого хватает. Укажите
+ключ, если сервер его проверяет; в публичный config.yaml ключ не
+вносите.""",
 
     "retrieval.embedding.dim": """\
 Размерность вектора — сколько чисел в одном эмбеддинге. Должна точно
@@ -418,10 +422,10 @@ endpoint, он возвращает оценки, и порядок пересо
 
     "retrieval.reranker.api_key": """\
 СЕКРЕТ — не публиковать. Ключ доступа к реранк-серверу (Bearer-токен).
-В этом файле стоит пустая строка только для примера: настоящее значение
-по умолчанию зашито в плагин. Не оставляйте пустую строку в своём
-config.yaml, если не меняете ключ — она заменит встроенное значение.
-Пустой ключ означает «заголовок авторизации не отправлять».""",
+По умолчанию пусто: сервер получает пустой Bearer-заголовок, и локальному
+серверу без авторизации (например, LiteLLM без ключей) этого хватает.
+Укажите ключ, если сервер его проверяет; в публичный config.yaml ключ не
+вносите.""",
 
     "retrieval.reranker.top_k": """\
 Сколько лучших кандидатов оставить после реранка при автоматической сборке
@@ -682,8 +686,10 @@ Hermes (его вспомогательный клиент или парамет
 дешёвую быструю модель: задача простая, нужен короткий JSON.""",
 
     "enrichment.api_key": """\
-СЕКРЕТ — не публиковать. Ключ доступа к сервису обогащения. Пусто — берётся
-ключ Hermes. Это настоящее значение по умолчанию (не заглушка).""",
+СЕКРЕТ — не публиковать. Ключ доступа к сервису обогащения. Пусто
+(по умолчанию) — заголовок авторизации не отправляется; если endpoint
+указывает на сервис с авторизацией, ключ нужно задать здесь или в
+config.yaml (в публичный файл ключ не вносите).""",
 
     "enrichment.every_n_turns": """\
 Как часто запускать обогащение: раз в столько сообщений пользователя.
@@ -965,10 +971,9 @@ Anthropic (кеш 5 минут) ставьте 290. 0 — кеш никогда 
 Абсолютный потолок места под свежий поиск в токенах — включая заголовок
 блока, пометку об отставании prefetch-пакета и разделители. Если
 вычисленный бюджет свежего поиска больше этого значения — используется
-оно; если меньше — расчёт не меняется. 0 (по умолчанию) — потолок
-выключен, прежнее поведение. Допустимо целое неотрицательное число;
-отрицательное, дробное, нечисловое или bool — предупреждение и fallback
-к 0.""",
+оно; если меньше — расчёт не меняется. 0 — потолок выключен. Допустимо
+целое неотрицательное число; отрицательное, дробное, нечисловое или
+bool — предупреждение и fallback к 0.""",
     "layout.memory_stats": """\
 Где показывать агенту счётчики памяти («в сессии N событий»). «header» —
 в заголовке хода (в конце промпта, кеш не ломает). «rebuild_snapshot» —
@@ -994,11 +999,12 @@ inline плюс ограниченная необязательная ветка
 «prefetch» — предварительная подготовка пакета и пробный attach с
 безопасным откатом; «off» — выключить только необязательную
 авто/фоновую выдачу памяти (обязательная история и safety, archival и
-ручной поиск сохраняются). Неизвестное значение — предупреждение и
-inline (без crash). Ключ пока не подключён к поведению сборки
-(wiring — задачи C6+): defaults безопасны, скрытой активации нет.
-Откат C-off/inline НЕ отменяет разметку tail-state (layout.tail_state
-независим).""",
+ручной поиск сохраняются). Неизвестное значение в config.yaml —
+предупреждение и встроенное значение по умолчанию; на уровне политики
+сборки неизвестное значение → inline (без crash). Ключ подключён к
+поведению сборки; значение по умолчанию — «prefetch» (боевой режим).
+Откат на inline/shadow/off НЕ отменяет разметку tail-state
+(layout.tail_state независим).""",
     "context_prepare.attach_deadline_ms": """\
 Жёсткий дедлайн операции attach в миллисекундах (включая lock/SQLite/
 render). Допустимы только целые значения [1, 200]: 200 — аппаратная
@@ -1062,4 +1068,1179 @@ assistant не обрезаются; tail/seed-сообщения вне [WEFTCT
     "topic.switch_min_tokens": """\
 Для early_rebuild = threshold: досрочная пересборка только если промпт
 не меньше этого числа токенов. 0 — нижняя отметка L.""",
+}
+
+# English documentation, parallel to GROUP_TITLES / DESCRIPTIONS above.
+# Same keys; translations by meaning, written for a first-time reader.
+GROUP_TITLES_EN = {
+    "budget": (
+        "Context budget",
+        "How many tokens the plugin lets the assembled prompt take and how it "
+        "splits that space between blocks. A token is roughly 3-4 characters "
+        "of text; providers charge money and count limits in tokens.",
+    ),
+    "protected_tail": (
+        "Protected tail",
+        "The tail is the newest messages of the conversation. The plugin puts "
+        "them into the prompt as-is, without replacing them with memory "
+        "search, so the model does not lose the thread of the conversation.",
+    ),
+    "tokenizer": (
+        "Token counting",
+        "How the plugin estimates text length in tokens so the prompt fits "
+        "the budget.",
+    ),
+    "retrieval": (
+        "Memory retrieval",
+        "The plugin stores the whole history in a database and, when "
+        "assembling the prompt, searches it for fragments similar to the "
+        "current question. This group configures the search itself and its "
+        "fallback passes.",
+    ),
+    "retrieval.embedding": (
+        "Embeddings — semantic fingerprints of text",
+        "An embedding is a set of numbers by which a program compares texts "
+        "by meaning. They are computed by a separate server; here you say "
+        "where that server lives and which model computes the vectors.",
+    ),
+    "retrieval.reranker": (
+        "Reranker",
+        "The reranker is a second, more precise ranking pass over the "
+        "retrieved fragments: a separate model re-scores how well each "
+        "fragment matches the question and reorders them. If the reranker "
+        "is unavailable, the plugin silently keeps the previous order.",
+    ),
+    "retrieval.ranking": (
+        "Ranking of retrieved fragments: threshold, recency, duplicates",
+        "How the semantically retrieved fragments are turned into what "
+        "actually enters the prompt: cut what is too far from the question, "
+        "boost fresher items and never show the same text twice.",
+    ),
+    "retrieval.dependency": (
+        "Action-chain dependencies",
+        "The plugin remembers which event followed which (for example, a "
+        "tool result after its call). Fragments connected to the latest "
+        "action get a score bonus.",
+    ),
+    "retrieval.cross_session_bootstrap": (
+        "Cross-session hint at startup",
+        "At the start of a new session the plugin searches past "
+        "conversations once and points the model at where similar material "
+        "lives.",
+    ),
+    "segmentation": (
+        "Segmentation: splitting the session into topics",
+        "The plugin tracks topic changes and cuts a long session into "
+        "segments; a segment is one topical chunk of the conversation. "
+        "Topic switches are detected from embeddings (how unlike the new "
+        "message is to the middle of the current segment) and from phrases "
+        "like “new topic”.",
+    ),
+    "enrichment": (
+        "LLM state enrichment",
+        "Every few messages the plugin asks a language model in the "
+        "background to briefly describe what the user is doing: goal, "
+        "topics, decisions taken. This lands in the state block of the "
+        "prompt. The requests cost money (or load a local model).",
+    ),
+    "compression": (
+        "Compression of long tool outputs (search only)",
+        "Long tool results (file contents, command output) pollute the "
+        "search. For the index the plugin keeps their beginning and end. "
+        "The full text in the database stays intact.",
+    ),
+    "observability": (
+        "Logs and tracing",
+        "The plugin writes a detailed journal of its work to trace.jsonl "
+        "next to the plugin — it shows what entered the prompt and why.",
+    ),
+    "assembly": (
+        "Sawtooth context assembly",
+        "The assembly mode the plugin was rebuilt for. The context grows up "
+        "to the high watermark H, then is rebuilt once down to the low "
+        "watermark L, and grows again. Between rebuilds the beginning of "
+        "the prompt never changes and new messages are only appended — so "
+        "the provider serves almost the whole prompt from its cache "
+        "(cheaper and faster). Enabled by assembly.mode.",
+    ),
+    "layout": (
+        "Prompt layout in sawtooth mode",
+        "Where bookkeeping data lives so the cache is not broken: anything "
+        "that changes turn to turn is written at the end, not the "
+        "beginning of the prompt.",
+    ),
+    "layout.turn_header": (
+        "Turn header",
+        "One or two lines of bookkeeping information before each new user "
+        "message: turn number, topic (segment), event counter, goal "
+        "changes. Written once and never changed afterwards.",
+    ),
+    "context_prepare": (
+        "Context preparation modes",
+        "How the plugin prepares and attaches retrieved memory to the next "
+        "turn: synchronous inline (the legacy behaviour), shadow (an "
+        "experiment that does not affect the canon), prefetch (trial attach "
+        "with safe rollback) or off (disable the optional search). The "
+        "defaults reflect the production setup (mode_text = prefetch); the "
+        "rollback toggles are independent of each other and of the "
+        "tail-state layout.",
+    ),
+    "topic": (
+        "Topic-aware rebuild",
+        "When rebuilding, the plugin looks at what the conversation is "
+        "about now. If the topic changed (from fishing to microcontrollers), "
+        "only the messages of the current topic are taken verbatim — the "
+        "long tail of the old topic does not get in the way. If the "
+        "conversation returns to an earlier topic, its past turns are put "
+        "into the memory block. Works in sawtooth mode.",
+    ),
+    "adapter": (
+        "Agent connection",
+        "How the plugin is connected to the agent (host). Hermes is the "
+        "first such agent; others connect through their own adapters.",
+    ),
+    "agents": (
+        "Agents sharing one memory",
+        "Hermes, Claude Code and Codex write into one database. Every "
+        "conversation is tagged with the agent that had it. Here each "
+        "agent's read scope and session brief are configured.",
+    ),
+    "agents.hermes": (
+        "Hermes",
+        "Hermes assembles its own context, so for it there is only a read "
+        "rule.",
+    ),
+    "agents.claude_code": (
+        "Claude Code",
+        "Connects through hooks and the MCP server (the weftctx command).",
+    ),
+    "agents.codex": (
+        "Codex",
+        "Connects through hooks and the MCP server (the weftctx command).",
+    ),
+    "capture": (
+        "What is recorded for Claude Code and Codex",
+        "The hooks of these agents pass every message and every tool call. "
+        "Here you configure what of that lands in the database.",
+    ),
+    "brief": (
+        "Session brief at start and after compaction",
+        "A short text that Claude Code or Codex receives: where the work "
+        "left off earlier, and after context compaction — the goal, "
+        "decisions and recent actions.",
+    ),
+    "remote": (
+        "Laptop mode: memory on a server",
+        "One memory for two computers. The database, search and models "
+        "live on a server; the laptop writes its queue as usual and sends "
+        "new events to the server over SSH. While the group is empty, this "
+        "computer is the server: nothing is sent anywhere.",
+    ),
+    "tools": (
+        "Memory tools and agent hints",
+        "The agent has memory search tools (context_search and others). "
+        "Here the hints the plugin adds to the system message are "
+        "configured, plus one limit on the state block (historically it "
+        "lives in this group).",
+    ),
+    "mcp": (
+        "Memory server for Claude Code and Codex (weftctx mcp)",
+        "Claude Code and Codex run a separate memory-server process and "
+        "talk to it over stdio. Here you configure how many requests that "
+        "process handles at once; the reranker has its own machine-wide "
+        "limit (retrieval.reranker.global_max_parallel).",
+    ),
+}
+
+DESCRIPTIONS_EN = {
+    # ------------------------------------------------------------------ budget
+    "budget.absolute_tokens": """\
+Total prompt budget in tokens: how much history, retrieved memory and the
+state block take together. A positive number (e.g. 60000) wins; the
+percentage below is then ignored.
+0 means “not set”: the budget is then computed as a percentage of the
+model's context window.
+While the whole conversation (plus overhead) fits the budget, the plugin
+changes nothing and passes the history through as-is. Lower the number to
+get shorter, cheaper prompts even with a model that has a huge window.""",
+
+    "budget.context_window_usage_percent": """\
+Which fraction of the model's context window to use when absolute_tokens = 0.
+A fraction from 0 to 1: 0.7 means 70%. The remainder is headroom for the
+model's answer and tool results. The plugin learns the window from Hermes;
+until it is known it assumes 128000. A smaller value makes assembly kick
+in earlier and prompts shorter.
+Do not set 0: the budget would become zero.""",
+
+    "budget.pass_through_overhead_initial": """\
+Initial estimate of the request's “invisible” weight in tokens: Hermes'
+system prompt, tool descriptions, wrapper markup. The plugin only sees the
+conversation text and adds this number when deciding whether the request
+fits the budget.
+After the first model response the estimate is replaced by the real one,
+if the real one is larger (it only grows). Raise it if the very first
+request does not fit the model's window. 0 — do not reserve anything up
+front.""",
+
+    "budget.state_ratio": """\
+Share of the budget for the [EXECUTION STATE] block (goal, current step,
+open questions). A fraction from 0 to 1, relative to the current assembly
+mode.
+In that mode the number is computed but not hard-applied: the block's real
+ceiling is set by tools.state_cap_tokens. The three shares (state,
+retrieved, tail) must not sum to more than 1; the remainder is headroom
+for the current message and tokenizer imprecision.""",
+
+    "budget.retrieved_ratio": """\
+Share of the budget for the [RETRIEVED CONTEXT] block — older fragments
+found by semantic search. A fraction from 0 to 1, relative to the current
+assembly mode.
+More means the model gets more “memories”, but less room is left for the
+guaranteed tail. The fallback-search thresholds (thin_pool_ratio,
+still_thin_ratio) are computed from this share.
+0 — nothing retrieved from memory is added to the prompt; the clean-query
+pass and the size thresholds (thin_pool_ratio, still_thin_ratio) stop
+working too.""",
+
+    "budget.retrieved_min_partial_tokens": """\
+What to do when the next retrieved fragment does not fit whole into the
+remaining [RETRIEVED CONTEXT] space. If at least this many tokens are
+left, the fragment is cut at the end and inserted, after which adding
+stops. If fewer are left, we stop immediately.
+A smaller number packs the block tighter but produces more truncated
+fragments; a larger one is tidier but leaves part of the space unused.""",
+
+    # ---------------------------------------------------------- protected_tail
+    "protected_tail.floor_turns": """\
+The minimum number of newest messages the plugin always puts into the
+prompt unchanged. Messages are counted, not question-answer pairs; a tool
+call and its result count as one unit.
+This number is used elsewhere too: that many recent events are the
+reference point for search; until the session has more than that many
+events the agent gets a short memory hint; the cross-session probe runs
+only at the start of a session, while there are no more events than this.
+A smaller number leaves more room for retrieved memory.
+0 — no guaranteed part (the fresh part is still added by extend_to_fill
+if it is enabled).""",
+
+    "protected_tail.ratio": """\
+Share of the budget for the protected tail. A fraction from 0 to 1,
+relative to the current assembly mode. If the floor_turns messages take
+more than this share, the oldest of them are dropped (but never below two
+messages). This is not a hard upper bound: with extend_to_fill enabled
+the tail can grow afterwards into free space. The three shares (state,
+retrieved, tail) must not sum to more than 1.""",
+
+    "protected_tail.extend_to_fill": """\
+Extend the tail with older messages while the budget has free space. It
+works like this: state, retrieved memory and the minimal tail are placed
+first; if space remains, messages from the past are appended to the tail
+in whole chunks (newest to oldest) as long as they fit.
+Enabled — the window is used almost completely and the model sees more
+recent history. Disabled — the prompt may be noticeably shorter than the
+budget.
+Turn it off if short, cheap prompts matter more.""",
+
+    "protected_tail.extension_safety_margin_tokens": """\
+A token reserve that tail extension (extend_to_fill) does not use. It is
+needed because token counting is approximate: without a reserve the
+smallest counting error would overflow the budget and cause needless
+trimming. Raise it if the log often shows “Budget collision”. 0 — fill
+right up to the limit.""",
+
+    # --------------------------------------------------------------- tokenizer
+    "tokenizer.counter": """\
+Choice of token-counting method. Currently NOT used: the code does not
+read this key and always counts via tiktoken. Changing it is pointless.""",
+
+    "tokenizer.model": """\
+The tiktoken encoding name used to measure text length (e.g.
+cl100k_base). Counting is approximate: models outside the OpenAI family
+tokenize differently. If the encoding is missing or tiktoken fails to
+start, the plugin logs a warning and estimates length as characters
+divided by 4.""",
+
+    # --------------------------------------------------------------- retrieval
+    "retrieval.router_top_k": """\
+Cap on the number of candidates semantic search returns before scoring
+and the budget cut. 0 — no cap: everything similar enough is taken, and
+the budget trims the excess anyway. A positive number (e.g. 100 or 200)
+speeds up assembly on huge sessions but may cut useful material.
+Do not confuse this with the context_search tool results: the tool has
+its own count.""",
+
+    "retrieval.min_candidates": """\
+Threshold for widening the search. If the current segment yielded fewer
+than this many candidates, the search is repeated across the whole
+session and the results are unioned. The same threshold applies after
+removing tail duplicates (there the widening is additionally governed by
+enable_wide_fallback).
+0 — disable this rule.""",
+
+    "retrieval.enable_wide_fallback": """\
+Fallback “whole session” pass after deduplication. Fragments already in
+the tail are removed from the results; if too few remain (fewer than
+min_candidates items or shorter than thin_pool_ratio of the budget), the
+search is repeated across all segments of the session. Disabled — this
+pass does not exist, and right after resuming a session very little may
+be retrieved.""",
+
+    "retrieval.enable_clean_query_fallback": """\
+Fallback “clean query” pass. The memory query is usually glued from the
+goal, the current step and your message; if the goal is stale, the search
+drifts to the old topic. If retrieval is still thin (less than
+still_thin_ratio of the budget), the plugin searches the whole session
+using only your messages (the query_anchor_user_messages anchor; with 0 —
+only the latest one) and applies the same filters as the main search.
+Disabled — this pass does not exist.""",
+
+    "retrieval.thin_pool_ratio": """\
+When to run the whole-session fallback pass (enable_wide_fallback). A
+fraction from 0 to 1 of the retrieved block's budget: if the retrieved
+fragments take less than this share of the budget, the pass runs. A
+larger value makes the fallback trigger more often. 0 — the size rule
+never triggers (only the min_candidates count rule remains).""",
+
+    "retrieval.still_thin_ratio": """\
+When to run the clean-query pass (enable_clean_query_fallback). A
+fraction from 0 to 1 of the retrieved block's budget: if after the first
+fallback pass the fragments still take less than this share, a search by
+your latest message runs. A larger value makes it trigger more often.
+0 — the pass never runs.""",
+
+    "retrieval.query_anchor_user_messages": """\
+How many of your latest messages go into the memory query (the anchor).
+The current message is taken whole; previous ones are taken in
+chronological order and truncated to 500 characters so a long old message
+does not drown the query. N=0 is the previous behaviour: the query is
+built only from the goal, the current step and your message. A working
+value is 2–3.""",
+
+    "retrieval.query_user_weight": """\
+Weight of your part of the query in the weighted embeddings: final vector
+= w * (embedding of the anchor from your messages) + (1 - w) *
+(embedding of the goal and current step). Range 0 to 1. w=0 is the
+previous behaviour: one embedding of one glued string. w=1 — only your
+messages, the state does not matter. A working value is 0.7 (70% anchor,
+30% state). Applies only together with query_anchor_user_messages > 0.""",
+
+    # --------------------------------------------------- retrieval.embedding
+    "retrieval.embedding.enabled": """\
+Whether to compute embeddings. “false” — no embedding server is needed and
+memory search runs on words only. Fits when you have no embedding server
+of your own.""",
+
+    "retrieval.embedding.provider": """\
+Embedding provider type. Currently NOT used: the code does not read this
+key and always sends an OpenAI-format request (POST to /v1/embeddings).
+The values “ollama” or “openai_compatible” change nothing. You can point
+at another server via endpoint and model if it understands that request
+format.""",
+
+    "retrieval.embedding.model": """\
+The embedding model name the plugin sends to the server. It is also
+remembered with every stored vector. If you switch to a different model,
+old vectors stop matching: search degrades until you recompute them (see
+reindex_on_model_change). Change only deliberately.""",
+
+    "retrieval.embedding.endpoint": """\
+Address of the embedding server. A bare address (http://127.0.0.1:8000)
+works — the plugin appends /v1/embeddings itself; an address ending in
+/v1 or /embeddings is understood too. The response wait is 60 seconds
+(not configurable). If the server fails 3 times in a row, the plugin
+stops calling it for 60 seconds: new events are stored without embeddings
+and search falls back to words and recency.""",
+
+    "retrieval.embedding.api_key": """\
+SECRET — do not publish. Access key for the embedding server, sent as a
+“Bearer” token. Empty by default: the server receives an empty Bearer
+header, which is enough for a local server without auth. Set a key if
+your server checks it; never put a real key into a published
+config.yaml.""",
+
+    "retrieval.embedding.dim": """\
+Vector dimensionality — how many numbers one embedding holds. It must
+exactly match what the model returns; vectors of another length are
+discarded by the plugin. Must be greater than zero. Change only together
+with a model switch and vector recomputation.""",
+
+    "retrieval.embedding.batch_size": """\
+How many texts the plugin sends to the embedding server in one request
+while indexing new messages in the background. More — fewer requests but
+heavier each; lower it if the server crashes or complains about big
+batches.
+0 is replaced by the default value.""",
+
+    "retrieval.embedding.reindex_on_model_change": """\
+What to do at startup if the database holds vectors from a different
+embedding model than the one currently configured. Disabled — only a
+warning in the log, and search over old records degrades. Enabled — old
+vectors are deleted and every event is recomputed with the new model:
+this is slow and loads the embedding server. Set it back to false after
+the recompute.""",
+
+    # --------------------------------------------------- retrieval.reranker
+    "retrieval.reranker.enabled": """\
+Enable the reranker. Enabled — retrieved candidates are sent to the
+endpoint, it returns scores, and the order is re-ranked (for both the
+automatic prompt assembly and the context_search tool).
+Disabled — the semantic order stays (for the tool — the merged order of
+semantic and word search). Any reranker error does not break anything:
+the order simply stays as it was. An empty endpoint also disables the
+reranker.""",
+
+    "retrieval.reranker.endpoint": """\
+Full address of the rerank server (e.g. http://127.0.0.1:4000/v1/rerank).
+The server receives {model, query, documents} and returns scores: the
+Cohere/BGE format ({results: [{index, relevance_score}]}) and the Jina
+format ({scores: [...]}) are understood. If a placeholder is set but no
+server exists, every request burns time waiting — disable the reranker or
+fix the address.""",
+
+    "retrieval.reranker.model": """\
+The reranker model name the plugin sends in the model field. In LiteLLM
+this is usually an alias. An empty value is replaced with “rerank”.""",
+
+    "retrieval.reranker.api_key": """\
+SECRET — do not publish. Access key for the rerank server (Bearer
+token). Empty by default: the server receives an empty Bearer header,
+which is enough for a local server without auth (e.g. LiteLLM without
+keys). Set a key if your server checks it; never put a real key into a
+published config.yaml.""",
+
+    "retrieval.reranker.top_k": """\
+How many best candidates to keep after reranking during automatic prompt
+assembly; the rest are dropped on our side, in the plugin. 0 — keep
+all. This number is sent to the server only if request_limit_param is
+set; by default nothing is passed to the server. For the context_search
+tool the plugin drops nothing by this number (the tool call sets the
+result count); to the server it is sent the same way as in automatic
+assembly.""",
+
+    "retrieval.reranker.request_limit_param": """\
+How to pass the limit (top_k above) to the rerank server itself.
+Allowed: “” (pass nothing), “top_n” or “top_k”; any other value is
+ignored with a warning. Empty by default because some servers (NVIDIA
+NIM) reject the top_k parameter entirely. The name is sent only when
+top_k is greater than 0, with the value of top_k.""",
+
+    "retrieval.reranker.search_pool": """\
+How many candidates the context_search tool hands to the reranker. The
+best ones by the merged order are taken; the rest follow them in the
+previous order. More — wider coverage, but a slower and heavier request.
+Not applied to automatic prompt assembly: there all retrieved candidates
+go to the rerank.""",
+
+    "retrieval.reranker.doc_chars": """\
+How many leading characters of each fragment are sent to the reranker
+(characters, not tokens). More — more accurate scoring of long fragments
+but a heavier request. Less — faster. The reranker never sees the rest
+of the text.""",
+
+    "retrieval.reranker.timeout_seconds": """\
+How many seconds to wait for the reranker's answer. After the deadline
+the plugin keeps the previous order and carries on. More — a better
+chance to get an answer from a slow server, but every failed assembly
+takes longer. While the reranker thinks, the model request waits.""",
+
+    "retrieval.reranker.turn_budget_seconds": """\
+How many seconds in total the reranker may be waited for during one model
+request. One request may run the search several times (rebuild, fresh
+search, fallback passes), and without a shared limit the waits add up.
+When the budget is exhausted, the remaining passes run without the
+reranker. 0 — no shared limit.""",
+
+    "retrieval.reranker.max_docs": """\
+How many best candidates to send to the reranker during prompt assembly.
+0 — all of them (on long sessions that is hundreds of fragments, and the
+reranker answers slowly).
+A positive number — only the best by the primary score; the rest follow
+them.""",
+
+    "retrieval.reranker.max_request_chars": """\
+How many document characters in total may be sent to the reranker in one
+request. Counted after the doc_chars cut: the sum over the pool's
+documents. A longer pool is split into parts of at most this size; the
+parts go in parallel (no more than min(mcp.max_parallel,
+global_max_parallel) at a time) and the scores are reassembled by index —
+the order is the same as one big request would give. 0 — always a single
+request, as before.
+The free NVIDIA endpoint rejects requests longer than ~120,000 characters
+and answers 422 with the misleading text “input rejected by content
+safety screening”; a limit below that number sends such work in parts.""",
+
+    "retrieval.reranker.rejection_retries": """\
+How many extra reranker requests are allowed to work around safety-filter
+rejections. The free NVIDIA endpoint answers 422 “input rejected by
+content safety screening” for some genuine texts from memory — it is
+neither the request size nor a service outage. A rejected part is split
+in half and resent until the rejected piece shrinks to a single
+document; that document stays unscored (at the very bottom in automatic
+assembly) and is remembered, the others are sorted as usual.
+Fingerprints of rejected texts live in the shared reranker-rejected.txt
+file in the database folder, so the Hermes gateway and all agent memory
+servers see them, and they survive restarts.
+Before every round, documents with already known texts are removed from
+the parts without a request — identical copies are resolved immediately.
+Example: a part of 50 documents with one “bad” one — about 12 extra
+requests; when bad texts come in clusters, several turns in a row find
+new ones, and over a few turns the pool gets sorted whole again. When
+the limit or the shared turn_budget_seconds is exhausted, not-yet
+resolved documents stay unscored and the whole pool this time keeps the
+unreranked order (only proven-rejected ones are dropped). 0 — do not
+split: one rejected part costs the whole pool its sorting, as before.""",
+
+    "retrieval.reranker.global_max_parallel": """\
+How many reranker requests may run at the same time across the WHOLE
+machine. All WeftCtx processes (Hermes, Claude Code, Codex, CLI) hold
+slots — lock files in the rerank-slots directory next to the database —
+so no more than N requests are in flight on the reranker regardless of
+how many sessions are alive. A slot is held for exactly one HTTP request,
+and the OS removes it itself if the holding process dies unexpectedly:
+dead slots do not accumulate. If processes are configured differently,
+the machine-wide limit equals the N of the “widest” live process. 0 —
+the limit is off (only the per-process mcp.max_parallel applies). Any
+slot error does not break search: the limit is simply not applied, with
+one warning in the log. The change takes effect after a process
+restart.""",
+
+    "retrieval.reranker.dispatch_mode": """\
+How parts of the document pool are sent to the reranker. Two modes:
+“slot” (default) — parts are sent continuously: the next part starts as
+soon as any global slot frees up (machine-wide cap — global_max_parallel),
+without waiting for a “batch” to finish; “batch” — parts are grouped into
+batches of global_max_parallel parts (the last batch may be smaller); a
+batch is sent as a whole and the next one starts only after all parts of
+the current one finish. Batch splitting applies to EVERY reranker
+request, including retry rounds after a filter rejection (422).
+With global_max_parallel: 0 (limit off) the mode does nothing: all parts
+go in one wave capped by the per-process mcp.max_parallel (the 0.8.2
+behaviour).
+An invalid value — a warning in the log and the “slot” default. The
+change takes effect after a process restart.""",
+
+    "retrieval.reranker.replaces_score": """\
+true — the reranker score fully replaces ours (recency and fragment type
+are lost then; the previous behaviour). false — the reranker replaces
+only the “how similar to the question” part; the rest is accounted for
+as usual.""",
+
+    # ------------------------------------------------------ retrieval.ranking
+    "retrieval.ranking.dedup_same_text": """\
+true — fragments with identical text (timestamps and background process
+numbers do not count) are shown once, the freshest one; text that is
+already in the prompt is not added again.""",
+
+    "retrieval.ranking.min_similarity": """\
+Similarity-to-question threshold (0..1) for entering the selection. 0 —
+no threshold. Below the threshold a fragment does not participate, but
+see min_pool.""",
+
+    "retrieval.ranking.min_pool": """\
+How many most-similar fragments to keep even if they are below the
+min_similarity threshold — so the selection does not come up empty on a
+short or sparse history.""",
+
+    "retrieval.ranking.recency": """\
+How to compute recency. clock — by wall-clock time (halves roughly every
+hour, the previous behaviour). rank — by the fragment's place among the
+selected ones ordered by date: a break in work ages nothing.""",
+
+    "retrieval.ranking.recency_plateau": """\
+For recency: rank — the share of the freshest selected fragments whose
+recency is 100%.""",
+
+    "retrieval.ranking.recency_mid": """\
+For recency: rank — the recency of the fragment sitting exactly in the
+middle of the row (e.g. 0.25 — a quarter of the freshest one).""",
+
+    "retrieval.ranking.recency_floor": """\
+For recency: rank — the lower bound of recency for the oldest
+fragments.""",
+
+    "retrieval.ranking.recency_shape": """\
+For recency: rank — the curve shape: exp (decays faster towards the end)
+or power (keeps the “tail” of old fragments longer).""",
+
+    "retrieval.ranking.combine": """\
+How similarity and recency are combined. sum — a weighted sum (the
+previous behaviour). product — recency merely multiplies similarity, so
+a fresh but off-question fragment cannot overtake an old precise
+one.""",
+
+    "retrieval.ranking.recency_weight": """\
+For combine: sum — the weight of recency (0..1); the rest of that share
+goes to similarity. Negative — per-question-mode weights, as before.""",
+
+    "retrieval.ranking.product_base": """\
+For combine: product — which part of the score the oldest fragment keeps
+(0..1): result = similarity × (base + (1 − base) × recency).""",
+
+    # -------------------------------------------------- retrieval.dependency
+    "retrieval.dependency.max_depth": """\
+How many steps along the “event-caused-event” chain from the last tool
+or model answer to look for related events. Related ones get a score
+bonus, the closer along the chain — the bigger. 0 — disable the bonus
+entirely.""",
+
+    "retrieval.dependency.decay": """\
+How fast the bonus decays with each step along the chain. The bonus
+equals decay raised to the “number of steps”. A fraction from 0 to 1: at
+0.6 the first step gives 0.6, the second 0.36, the third about 0.22.
+Closer to 1 — distant links matter almost as much as near ones. 0 — the
+bonus is off.""",
+
+    # -------------------------------------- retrieval.cross_session_bootstrap
+    "retrieval.cross_session_bootstrap.enabled": """\
+One-off probe of past sessions. At the first message of a new session the
+plugin searches everything past for similar material and adds a
+[CROSS-SESSION CANDIDATES] block to the system message with pointers:
+“here is where similar things were discussed before”. Done once per
+session. Disabled — the model gets no such hints (it can still search
+the past itself).""",
+
+    "retrieval.cross_session_bootstrap.k": """\
+How many best matches to look for in past sessions. Matches from the
+current session are discarded, so there may be fewer real hints; no more
+than five land in the block. 0 is replaced by the default value.""",
+
+    # ------------------------------------------------------------ segmentation
+    "segmentation.enabled": """\
+Enable splitting the session into topics. Disabled — the whole session
+stays one segment: neither switch phrases (“new topic”) nor semantic
+topic-change detection work. Search keeps working but cannot tell the
+recent topic from an old one.""",
+
+    "segmentation.cold_start_min_events": """\
+How many messages must accumulate in a segment before topic changes can
+be measured. Until then the “drift” is treated as zero and no new segment
+is created semantically. More — more cautious at the start of a session,
+less — reacts faster (but with few messages the topic centre is
+unreliable).""",
+
+    "segmentation.large_warn_events": """\
+Threshold for a warning in the log: if one segment accumulates this many
+events or more, the plugin writes a warning once. A sign that topic-change
+detection is not firing. Affects nothing else.""",
+
+    "segmentation.drift_threshold": """\
+Topic-change threshold, a number from 0 to 1. For every new message the
+plugin computes the “drift” from the middle (centre) of the current
+segment as (1 - cosine similarity) / 2: 0 — the texts match in meaning,
+1 — they are opposite. If the drift is above the threshold, a new segment
+starts.
+A lower threshold cuts segments more often; higher — less often; 1 —
+never cuts semantically. The right value depends on the embedding model.
+If long sessions hardly ever split into segments, lower it in small steps
+and watch the result.""",
+
+    "segmentation.weights": """\
+Three weights for mixing topic-change signals: embedding similarity,
+entity overlap, an explicit switch phrase. Three non-negative numbers
+with a positive sum. Currently NOT applied: in normal operation only the
+embedding drift (threshold above) and the separate switch-phrase list
+make the decision. Changing this is pointless.""",
+
+    "segmentation.centroid_cache_size": """\
+How many segment “centres” to keep in memory (the least recently needed
+ones are evicted). A segment centre is the mean of its embeddings; one
+takes about 4 KB: 100 is roughly 400 KB, 1000 roughly 4 MB. Affects only
+speed and memory, not results. Raise it if you have very many active
+segments and jump between them often.""",
+
+    "segmentation.centroid_window": """\
+The segment centre is computed over the last N messages, not all of
+them. Then the centre smoothly “travels” with the topic while the segment
+id stays stable, and search still finds the whole topic. A sharp topic
+switch is still caught by the threshold. A smaller value — more sensitive
+to the recent; 0 — average over the whole segment.""",
+
+    # -------------------------------------------------------------- enrichment
+    "enrichment.enabled": """\
+Enable state enrichment through a language model. Every few messages (and
+on a topic change) the plugin asks the model in the background for a
+short description: the user's goal, key topics, decisions taken. The
+request runs in the background and does not delay the turn; on any error
+the previous values stay. Enabled — extra model requests (token spend).
+Disabled — the state contains only what the plugin determines itself.""",
+
+    "enrichment.delta_extraction": """\
+Reserved. Currently NOT used: the code does not read this key and no
+delta extractor runs. Leave it false.""",
+
+    "enrichment.endpoint": """\
+Address of an OpenAI-compatible chat service for enrichment. The plugin
+appends /v1/chat/completions to the address itself. Empty — enrichment
+goes through the Hermes mechanism (its auxiliary client or the main
+model's parameters).
+If you set your own address, also set your own model and key: with an
+empty key the Hermes key would be sent to your address.""",
+
+    "enrichment.model": """\
+Model name for enrichment. Empty — the Hermes model is used. It is
+convenient to point at a cheap fast model: the task is simple and needs
+only a short JSON.""",
+
+    "enrichment.api_key": """\
+SECRET — do not publish. Access key for the enrichment service. Empty
+(default) — no Authorization header is sent; if the endpoint points at a
+service with auth, set the key here or in config.yaml (never put a real
+key into a published file).""",
+
+    "enrichment.every_n_turns": """\
+How often to run enrichment: once every this many user messages. Fewer —
+a fresher description but more requests. 0 does not disable it: it is
+replaced by the default value. To disable, use enrichment.enabled.""",
+
+    "enrichment.every_n_tool_calls": """\
+How often to run enrichment: after this many tool calls (any commands and
+file edits). For agents that only write memory (Claude Code, Codex) the
+work happens through tool calls, and user messages alone do not show it.
+The counter resets after every enrichment run. 0 — do not run on tool
+calls; to disable enrichment entirely, use enrichment.enabled.""",
+
+    "enrichment.on_segment_boundary": """\
+Additionally run enrichment when a new topic (segment) starts, without
+waiting for the next every_n_turns tick. Enabled — the description adapts
+to the new topic faster. Disabled — schedule only.""",
+
+    "enrichment.max_history_turns": """\
+How many recent replies to show the model during enrichment (about twice
+as many messages are taken: question and answer). Each long message is
+pre-truncated to 800 characters. More — a more accurate description but
+a longer request. 0 is replaced by the default value.""",
+
+    "enrichment.timeout_seconds": """\
+How many seconds to wait for the model's answer during enrichment. After
+the deadline the previous description stays and the turn is not delayed.
+Raise it for slow local models. 0 is replaced by the default value.""",
+
+    "enrichment.max_tokens": """\
+Ceiling on the model's answer length during enrichment, in tokens. If too
+small — the answer is cut off, “recovered partial JSON” messages appear
+in the log, the plugin still extracts the goal and topics, but decisions
+are lost. Raise it if such messages are frequent. 0 is replaced by the
+default value.""",
+
+    # ------------------------------------------------------------- compression
+    "compression.tool_output_threshold_tokens": """\
+Threshold for a “long” tool result, in tokens (estimate: 1 token ≈ 4
+characters). Everything longer is replaced for search purposes by a
+short representation: beginning and end. This affects only what becomes
+an embedding and is searched; the full text stays in the database and
+fetch_event returns it. What the model sees in the prompt does not
+change. A lower threshold means more results get shortened for
+search.""",
+
+    "compression.tool_output_summary_tokens": """\
+Size of the short representation of a long result, in tokens: half is
+taken from the beginning, half from the end, with a truncation marker
+between them. This is not a model rewrite, just a cut-out. More — search
+is more precise, but the embedding is heavier. Do not set 0: in that case
+the full text goes into the index instead of the shortened one.""",
+
+    # ----------------------------------------------------------- observability
+    "observability.debug_mode": """\
+Debug mode. Currently NOT used: the code does not read this key and
+behaviour does not change (old documentation described it as “synchronous
+segmenter and full tracing” — that is not in the code). Log verbosity is
+set by log_cache_metrics and log_final_composition.""",
+
+    "observability.trace_max_mb": """\
+Maximum size of trace.jsonl in megabytes. When the file grows bigger, it
+is archived (trace.jsonl.1, .2, ...) and a new one starts. Smaller saves
+disk but keeps less trace history.""",
+
+    "observability.trace_rotations": """\
+How many archived trace files to keep. The oldest is deleted when there
+are more. 0 does not disable archiving: in practice one file remains and
+is overwritten.""",
+
+    "observability.log_cache_metrics": """\
+Record how many tokens the provider served from its cache on every model
+call: a line in agent.log and a kind=“usage” record in trace.jsonl. The
+cache makes requests cheaper and faster, and these records show whether
+it works. Disabled — no records. Does not affect prompt assembly.""",
+
+    "observability.log_final_composition": """\
+Record in trace.jsonl what the sent prompt actually consists of: sizes by
+zone (system part, memory, tail, current message) and checksums (hashes)
+of the zones. The hashes show which part of the prompt changed between
+calls and why the provider cache missed. Disabled — these records are
+absent and the trace file grows slower. Does not affect assembly.""",
+
+    # ------------------------------------------------------------------- tools
+    "tools.state_cap_tokens": """\
+Hard size limit of the [EXECUTION STATE] block in tokens. If the block is
+bigger, the plugin compresses it lossily: drops enriched fields, keeps
+the three latest open questions and decisions, the five latest entities,
+shortens the goal and the current step. Raise it if important state
+details get cut. 0 does not disable the limit — it forces the block to be
+compressed always.""",
+
+    "tools.memory_access_hint_enabled": """\
+Add the [MEMORY ACCESS] block to the system message: a reminder to the
+agent that it has memory tools and when to look into them. While the
+session has no more events than floor_turns, the block is short (everything
+is in the window anyway); beyond that it is full, plus a [MEMORY STATS]
+line with the event and segment counts.
+Disabled — the agent is not reminded about the tools (they remain
+available).""",
+
+    "tools.goal_trail_size": """\
+How many recent distinct goals to show in the [GOAL TRAIL] block of the
+system message. It helps the agent remember what the work was about. 0 —
+the block is not added.""",
+
+    "tools.checkpoint_after_n_memory_calls": """\
+Protection against “looping on memory”. If the agent makes this many
+memory-tool calls in a row (any other tool resets the counter), a
+[CHECKPOINT] block is added to the next prompt: it reminds the current
+and previous goal and suggests getting back to work or asking the user.
+It is a reminder, not a prohibition: search keeps working.
+0 — disabled.""",
+
+    "tools.memory_tool_names": """\
+List of tools that count as “memory access” for the checkpoint counter
+directly above. By default these are the plugin's five memory tools
+(search, event read, context expansion, segment list, goal history).
+Needed only if you add your own memory tools.
+In an environment variable the names are comma-separated.""",
+
+    "mcp.max_parallel": """\
+How many memory-tool calls one memory server (one agent session) handles
+at the same time. While calls run one by one, a slow search delays the
+others: Codex that fired three searches at once waits for their sum, not
+the longest one. With this key every call runs in its own thread, answers
+are written as they are ready and arrive with their own ids (the protocol
+allows reordering answers). initialize, tools/list, ping and parse errors
+are answered immediately, outside the queue. 1 — the previous behaviour,
+one at a time.
+The limit applies to one memory-server process, and every agent session
+has its own: twenty people mean twenty or more, and they do not wait for
+each other. This is not a shared load limit on services: for the reranker
+there is a machine-wide limit set by retrieval.reranker.global_max_parallel
+(lock files next to the database, visible to all processes on the
+machine), for external services LiteLLM sets it, and for your own
+embedding server its own queue does.
+Requests beyond the number wait in the queue and are not lost.""",
+
+    "adapter.capabilities": """\
+What the agent the plugin is connected to can do. “memory” — the plugin
+records every turn, builds the graph and semantic search and gives the
+agent memory tools. “assembly” — the plugin assembles the context itself
+for every model request (sawtooth, topic-aware selection). For Hermes
+both are needed. If only memory is left (the “memory only” mode), the
+plugin changes nothing in the requests: the agent sends its history as
+usual, and memory and tools work.
+Fits agents that do not allow context substitution.""",
+
+    "agents.hermes.read": """\
+What Hermes may find with the memory tools. “shared” — the whole
+database, including Claude Code and Codex conversations. “isolated” —
+only its own conversations. The search for Hermes' context assembly runs
+over its current conversation in any mode.""",
+
+    "agents.claude_code.read": """\
+What Claude Code may find with the memory tools. “shared” — the whole
+database: its own conversations, Codex and Hermes conversations.
+“isolated” — only its own.""",
+
+    "agents.claude_code.session_brief": """\
+Whether to give Claude Code a brief at the start of a session and
+immediately after context compaction. The brief contains only its own
+records.""",
+
+    "agents.codex.read": """\
+What Codex may find with the memory tools. “shared” — the whole database:
+its own conversations, Claude Code and Hermes conversations.
+“isolated” — only its own.""",
+
+    "agents.codex.session_brief": """\
+Whether to give Codex a brief at the start of a session and immediately
+after context compaction. The brief contains only its own records.""",
+
+    "capture.max_tool_output_chars": """\
+How many characters of a tool result to store. If the result is longer
+(e.g. a big file was read), the beginning and the end are stored and the
+middle is cut out with a marker. The commands and file edits themselves
+are stored whole.""",
+
+    "capture.subagents": """\
+What to record for subagents. “summary” — only the subagent's result (it
+already arrives to the main agent as the result). “full” — every step of
+the subagent.""",
+
+    "capture.transcript_text": """\
+Whether to pick up the agent's intermediate text from the conversation
+file — what it writes between tool calls. The hooks deliver only the
+turn's final answer.
+Hosts may change that file's format; if parsing fails, the record simply
+goes without the intermediate text.""",
+
+    "brief.max_chars": """\
+Length limit of the brief in characters (6000 characters is roughly
+1500–2000 tokens).""",
+
+    "brief.recent_sessions": """\
+How many of this agent's past conversations to show in the brief at the
+start of a new session. Conversations in the same folder first, then
+others.""",
+
+    "remote.ssh": """\
+SSH address of the server where the memory lives, e.g. user@my-server.
+Empty — this computer is the server: the database, search and models are
+here, nothing needs to be sent anywhere.
+Set — laptop mode: there is no local database, and everything the hooks
+record is sent to the server with weftctx push (the hooks run it at the
+end of the turn). Without a network the events pile up in a queue and go
+out at the next connection; nothing is lost. One connection per session
+(ControlMaster), so a push does not open SSH again every time.""",
+
+    "remote.command": """\
+The weftctx program on the server: SSH runs it to receive events and
+check the version. Usually this is the install path, e.g.
+~/.local/bin/weftctx.
+Change it if weftctx lives somewhere else on the server or is started
+through a wrapper.""",
+
+    "remote.machine": """\
+This computer's name in the shared memory. It goes into the signature of
+sessions and search results (“codex@laptop · date · folder”) so it is
+visible where the work happened. Empty — the short hostname without the
+domain, in lowercase, is used. Set it manually if the hostname changes or
+is unclear.""",
+
+    "remote.ssh_options": """\
+SSH options for talking to the server. Default: no password questions
+(BatchMode=yes, a key is required), 5 s connection timeout, liveness
+check every 15 s and one shared connection per session (ControlMaster),
+so each push does not spend time on the handshake. Change only if you
+have a non-standard ssh (e.g. a separate config file or port).""",
+
+    "assembly.mode": """\
+Context assembly mode. “legacy” — like versions before 0.6: on a big
+session the context is rebuilt from scratch on every model call (the
+provider cache barely works). “sawtooth” — a saw: rebuild only when the
+high watermark is reached, between rebuilds the prompt is only appended
+to, and the cache works.
+Since 0.6 the default is “sawtooth”; “legacy” is kept for rollback.""",
+
+    "assembly.context_window_tokens": """\
+The model window in tokens that the sawtooth marks are computed from. 0 —
+take what the agent reported (Hermes reports its model's window). Set it
+manually only if the agent reports the wrong window.""",
+
+    "assembly.high_watermark_tokens": """\
+The high watermark H in tokens: as soon as the prompt grows to it, the
+context is rebuilt. 0 — automatic: window × budget.context_window_usage_percent
+(1M window → 700k). The higher H, the fewer rebuilds and the more
+expensive each cache-less turn is (if the cache went cold).""",
+
+    "assembly.low_watermark_tokens": """\
+The low watermark L: down to what size the context is squeezed when
+rebuilt.
+0 — automatic: H × assembly.low_watermark_ratio (700k → 560k). Must be
+less than H. The difference H − L is the “growth reserve”: how many turns
+pass before the next rebuild.""",
+
+    "assembly.low_watermark_ratio": """\
+The share of H used for the automatic L (0 to 1). More — after a rebuild
+more history stays in the context, but rebuilds come more often. Less —
+the opposite.""",
+
+    "assembly.hard_max_tokens": """\
+Emergency prompt ceiling in tokens. If one turn ballooned the prompt
+above this number (a huge tool output), only the last message is
+trimmed, and if that does not help — an unplanned rebuild. 0 — automatic:
+window × assembly.hard_max_ratio.""",
+
+    "assembly.hard_max_ratio": """\
+The share of the model window for the automatic emergency ceiling (0 to
+1). It must yield a number greater than H.""",
+
+    "assembly.min_steps_between_rebuilds": """\
+Do not rebuild on the high watermark more often than once every this
+many model calls. Protection against “ping-pong”, when a rebuild barely
+shrinks the prompt. Does not affect rebuilds caused by idling, resume or
+history changes from the agent side.""",
+
+    "assembly.cache_cold_after_seconds": """\
+After how many seconds of idle time the provider cache counts as cold.
+Then a rebuild is “free” (the cache is lost anyway) and is done if there
+is something to compress. The default is a day — for DeepSeek, which
+holds its cache long. For Anthropic (5-minute cache) set 290. 0 — the
+cache is never considered cold.""",
+
+    "assembly.idle_min_savings_ratio": """\
+A rebuild after idle or resume happens only if the prompt exceeds L by at
+least this share of H. Otherwise there is nothing to rebuild — the prompt
+is small anyway, and a new rebuild would only require re-writing the
+cache.""",
+
+    "assembly.resume_rebuild": """\
+What to do when resuming an old session. “cold_cache_only” — rebuild only
+if the cache went cold (see cache_cold_after_seconds) and there is
+something to compress. “always” — always rebuild (the old behaviour).
+“never” — never, just keep appending.""",
+
+    "assembly.retrieved_min_ratio": """\
+How much space (share of H) is guaranteed to retrieved memory during a
+rebuild — old events picked by semantic similarity to the current
+conversation.""",
+
+    "assembly.retrieved_max_ratio": """\
+Retrieved memory never takes more than this share of H during a
+rebuild.""",
+
+    "assembly.token_calibration": """\
+Adjust the plugin's own prompt-size estimate to the provider's actual
+numbers (the plugin's estimate is usually about 20% too high). Disabled —
+the marks fire on the plugin's estimate, i.e. earlier than needed.""",
+
+    "layout.turn_header.enabled": """\
+Add a turn header to each new user message in sawtooth mode. Disabled —
+bookkeeping data (turn number, topic, goal changes) does not enter the
+prompt between rebuilds; the agent sees it only after the next
+rebuild.""",
+
+    "layout.turn_header.recall_ratio": """\
+A fresh memory search under each new user message: the results are placed
+in that turn's header (once, then never changed — the cache is not
+hurt). The number is the share of H reserved for it (0.05 at a 1M window
+→ up to 35 thousand tokens). This way the agent immediately sees facts
+from the past for its question and fetches them with tools less often.
+0 — disabled: between rebuilds the fresh search happens only through the
+agent's tools.""",
+
+    "layout.turn_header.recall_min_tokens": """\
+The lower bound of the fresh-search space in tokens — for small model
+windows where the share of H is too small to fit even a few retrieved
+fragments. At a 1M window it has no effect (5% of H is larger). No more
+than half of the growth reserve H − L.""",
+
+    "layout.turn_header.recall_max_tokens": """\
+Absolute ceiling on the fresh-search space in tokens — including the
+block header, the prefetch-lag marker and separators. If the computed
+fresh-search budget is larger than this value — this value is used; if
+smaller — the computation is unchanged. 0 — the ceiling is off. A
+non-negative integer is allowed; negative, fractional, non-numeric or
+bool — a warning and fallback to 0.""",
+
+    "layout.memory_stats": """\
+Where to show the agent the memory counters (“N events in the session”).
+“header” — in the turn header (at the end of the prompt, does not break
+the cache). “rebuild_snapshot” — only in the memory block at rebuild
+time. “disabled” — nowhere. In legacy mode the counters, as before, are
+in the system message.""",
+
+    "layout.goal_trail_with_timestamps": """\
+Show the time next to the goals in the goal list. In sawtooth mode it is
+off by default: the time changes and breaks the immutability of the
+prompt's beginning.""",
+
+    "layout.tail_state": """\
+Tail-state layout (SPEC-WEFTCTX-05 B). Enabled (true) — the live state
+([EXECUTION STATE] deltas) is rendered at the user-turn boundary
+(append-only turn headers), and the state block in P1 is explicitly
+marked as a historical snapshot taken at rebuild time. Disabled (false,
+the default) — the old layout: [EXECUTION STATE] inside the frozen P1
+(byte-identical golden). A per-cycle layout format marker ensures one
+legitimate rebuild on toggle/restart/rollback; old sent_keys/overrides
+are not overwritten. Independent of the delivery mode
+(inline/shadow/prefetch).
+An unknown/missing value — safe legacy (the old layout).""",
+
+    "context_prepare.mode_text": """\
+Memory preparation and attach mode for text messages: “inline” —
+synchronous search, as before (legacy); “shadow” — the same inline plus
+a bounded optional branch that does not affect the canon; “prefetch” —
+preparing the package in advance and a trial attach with safe rollback;
+“off” — disable only the optional automatic/background memory delivery
+(the mandatory history and safety, archival and manual search are kept).
+An unknown value in config.yaml — a warning and the built-in default; at
+the assembly-policy level an unknown mode string resolves to inline (no
+crash). The key is wired into the assembly behaviour; the default is
+“prefetch” (the production mode). Rolling back to inline/shadow/off does
+NOT undo the tail-state layout (layout.tail_state is independent).""",
+
+    "context_prepare.attach_deadline_ms": """\
+Hard deadline of the attach operation in milliseconds (including
+lock/SQLite/render). Only integers [1, 200] are accepted: 200 is the
+hardware upper bound of the initial prefetch rollout (less — valid;
+more — not a hidden expansion). An invalid value (0, negative, >200, NaN,
+bool, non-int) — a warning and fallback to 200; there is no hidden
+expansion.""",
+
+    "context_prepare.tool_output_max_chars": """\
+Maximum length of tool candidates' content (tool_call/tool_output) in
+the [WEFTCTX RECALL] block: 0 — do not truncate (the previous
+behaviour); N > 0 — the content is limited to the first N characters,
+and when truncated a line “output truncated; request the full version by
+event id <event_id>” is added (that id works with fetch_event). User and
+assistant replies are not truncated; tail/seed messages outside
+[WEFTCTX RECALL] are not touched. An invalid value (negative, non-int,
+bool) — a warning and fallback to 0.""",
+
+    "topic.aware_seed": """\
+Take the topic into account when rebuilding. Disabled — the verbatim
+history at rebuild is taken consecutively from the latest messages,
+without regard to the topic.""",
+
+    "topic.window_messages": """\
+Over how many recent meaningful user messages to determine the current
+topic.""",
+
+    "topic.similarity_threshold": """\
+How similar (0 to 1) a message must be to the current topic in meaning
+to count as “the same topic”. Tuned on real sessions: at 0.3 only ~6% of
+the messages of one session look “foreign”, so subtasks of one project
+are not cut; an explicit topic switch (other sessions are on average 0.25
+similar to the current one) is caught within a few messages in a row
+(boundary_run). At 0.4 subtasks of one project already get cut. Lower —
+the topic is “cut” less often, higher — more often.""",
+
+    "topic.boundary_run": """\
+How many meaningful messages in a row must be off the current topic to
+count as a topic switch. Protection against false positives on single
+replies.""",
+
+    "topic.min_new_topic_messages": """\
+How many meaningful messages must accumulate in the new topic before the
+old topic is removed from the verbatim history. Right after a topic
+switch the previous turns are the transition context; they are not
+cut.""",
+
+    "topic.min_seed_ratio": """\
+The minimal share of L that the latest messages always occupy verbatim
+at rebuild — regardless of the topic. An insurance so the agent does not
+lose the thread: in agent sessions one turn can contain dozens of tool
+calls, and the topic boundary would otherwise cut away the work just
+done.""",
+
+    "topic.min_chars": """\
+User messages shorter than this many characters (“ok”, “go ahead”) are
+not used to determine the topic.""",
+
+    "topic.ignore_prefixes": """\
+Service messages that the agent (Hermes) sends on behalf of the user:
+the beginning of the text by which they are recognised. They are not
+used to determine the topic.""",
+
+    "topic.history_enabled": """\
+If the conversation returns to a topic discussed before the detour, put
+its past turns into the memory block at rebuild (within the free
+space).""",
+
+    "topic.early_rebuild": """\
+Whether to rebuild the context immediately on a topic switch, without
+waiting for the high watermark. “never” (the default) — no: the topic
+switch is accounted for at the nearest planned rebuild, and until then
+the agent gets a fresh search under every message. “threshold” — yes, if
+the prompt is at least switch_min_tokens (experimental: every rebuild
+costs one full cache write).""",
+
+    "topic.switch_min_tokens": """\
+For early_rebuild = threshold: an early rebuild only if the prompt is at
+least this many tokens. 0 — the low watermark L.""",
 }
