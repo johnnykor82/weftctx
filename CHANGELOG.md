@@ -1,26 +1,75 @@
 # Changelog
 
-## Unreleased — WEFTCTX-10
+## 0.9.0 — 2026-12-30
 
-Fresh-recall dedup across the whole current sawtooth cycle and an absolute cap on the fresh recall block. Stage branch `stage-05/prepare-attach` only — no release, no tag.
+First public release on GitHub. It contains the whole prepare→attach memory-pipeline
+stage (selectable assembly modes, tail-state layout, identity-key stabilization),
+the unified prefetch/recall pipeline, fresh-recall dedup with an absolute cap, and
+the weighted query anchor. The built-in defaults now match the production setup:
+the memory query is anchored on the latest user messages (`retrieval.query_anchor_user_messages`,
+`retrieval.query_user_weight`), context preparation defaults to `prefetch`
+(`context_prepare.mode_text`), retrieval runs with the production similarity threshold
+(`retrieval.ranking.min_similarity`) and tool-output cap (`context_prepare.tool_output_max_chars`);
+see the full reference in `config.yaml.example` (Russian and English) and the
+“Initial setup” section of the README.
 
-### Added
+### Weighted query anchor and clean-query pipeline
 
-- `layout_turn_recall_max_tokens` (default `0`; YAML `layout.turn_header.recall_max_tokens`): absolute cap M for fresh recall (`[WEFTCTX RECALL]`), including the block header, `PREFETCH_STALENESS_NOTE` and separators; `0` disables the cap and keeps the previous byte-identical behaviour. Applied to both inline and prefetch; prepared packets built with a larger budget are trimmed at render; P0/P1, `[RETRIEVED CONTEXT]`, protected tail and manual search are unaffected.
+#### Added
+
+- Weighted query anchor (`retrieval.query_anchor_user_messages`, `retrieval.query_user_weight`):
+  the memory query is built from an anchor of the latest N user messages (current message
+  whole, earlier ones truncated to 500 chars) and the execution state, combined as a
+  weighted embedding `w · unit(embed(anchor)) + (1 − w) · unit(embed(state))`;
+  `0` / `0.0` keeps the previous single-string behaviour.
+- Clean-query fallback pass: when retrieval stays thin after the wide pass, the plugin
+  searches again using only the user's messages (same filters as the main search).
+
+#### Fixed
+
+- The anchor identity is pinned through the producer lifecycle (anchor snapshot,
+  admitted-occurrence pin, strict trusted-producer field), so pinning never produces
+  false `host_drift` or rebuilds.
+- Prefetch recall hardening: visible candidates are prefetched before the budget fill,
+  selection is finalized at publish, candidates are retained as metadata and selected
+  from the store at publish, cached publish runs off-lock, the fresh pool counts
+  toward prefetch fallback triggers, and the ledger-hint identity survives cycle
+  swaps mid-read.
+
+### Built-in defaults aligned with the production setup
+
+#### Changed
+
+- 25 built-in defaults now equal the values the production installation runs with
+  (query anchor on, `prefetch` prepare mode, similarity threshold 0.6, tool-output
+  cap 500 chars, recall cap 20000, reranker pool/doc/request limits, `mcp.max_parallel`
+  10, and others); the full list is in `config.yaml.example`, which is now generated
+  with Russian and English descriptions. Internal keys `context_prepare.attach_deadline_ms`
+  and `layout.tail_state` are no longer documented in the example.
+- API keys are no longer embedded as real values in the code: the built-in
+  `retrieval.embedding.api_key` and `retrieval.reranker.api_key` defaults are empty;
+  set your key in your local `config.yaml`.
+
+### WEFTCTX-10 — fresh-recall dedup and absolute recall cap
+
+Fresh-recall dedup across the whole current sawtooth cycle and an absolute cap on the fresh recall block.
+
+#### Added
+
+- `layout_turn_recall_max_tokens` (YAML `layout.turn_header.recall_max_tokens`; default `20000` in this release): absolute cap M for fresh recall (`[WEFTCTX RECALL]`), including the block header, `PREFETCH_STALENESS_NOTE` and separators; `0` disables the cap and keeps the previous byte-identical behaviour. Applied to both inline and prefetch; prepared packets built with a larger budget are trimmed at render; P0/P1, `[RETRIEVED CONTEXT]`, protected tail and manual search are unaffected.
 - Cycle-scoped context ledger (`cycle_context_events` table in `plugin.db`, scoped by profile/host/session/cycle): event ids and SHA-256 hashes of `role + first 500 chars` prefix keys; seeded on a completed full rebuild and appended only on actual injection.
 
-### Fixed
+#### Fixed
 
 - Fresh recall no longer re-adds events that are already visible in the current cycle context (snapshot, seed, ordinary messages, earlier recall injections) after they leave the protected tail; the filter runs in the shared recall pipeline for inline and prefetch, with re-checks at publish and render; cycles without a ledger stay conservative (nothing suppressed).
 
-## Unreleased — WEFTCTX-09
+### WEFTCTX-09 — identity-key stabilization (digest v3, UID stability)
 
 Eliminate false `host_drift` rebuilds on the native request path: UID stability
 for the confirmed cycle prefix, model-facing digest v3, and the native/legacy
-compression epoch boundary. Stage branch `stage-05/prepare-attach` only — no
-release, no tag.
+compression epoch boundary.
 
-### Added
+#### Added
 
 - Identity-key scheme `HERMES_NATIVE_MODEL = 3` (`weftctx/sawtooth.py`):
   digest v3 is the canonical model-visible allowlist projection — `role`,
@@ -34,7 +83,7 @@ release, no tag.
   merge/absorbed stamps, `finish_reason`, unknown fields) are excluded.
   Existing scheme-2 cycles migrate once via `key_scheme_migration` (2→3).
 
-### Fixed
+#### Fixed
 
 - Confirmed-prefix UID stability: a message already in the active cycle prefix
   keeps its `message_uid` and key when a new duplicate-text message with another
@@ -46,15 +95,15 @@ release, no tag.
   `key_scheme_migration`, no LEGACY snapshot/epoch flip; compaction stays a
   legitimate one-time rebuild boundary under the native scheme.
 
-## Unreleased — WEFTCTX-08
+### WEFTCTX-08 — unified assembly operations across modes
 
 Unified context-assembly operations across modes: prefetch runs the same
 inline recall operation, `[RETRIEVED CONTEXT]` is rebuilt through one full
 retrieval pipeline everywhere, and the prefetch watermark rebuild is deferred
 to the next turn. Durable boundary (admission → COMMITTED → generation CAS)
-unchanged. Stage branch `stage-05/prepare-attach` only — no release, no tag.
+unchanged.
 
-### Added
+#### Added
 
 - Prefetch `[WEFTCTX RECALL]` is now the same inline operation over the
   current user message: the background build runs at capture
@@ -75,7 +124,7 @@ unchanged. Stage branch `stage-05/prepare-attach` only — no release, no tag.
   is synchronous.
 - Topic-aware seed and `[TOPIC HISTORY]` in prefetch work as in inline.
 
-### Removed
+#### Removed
 
 - Combined query `_combined_job_query` and the `_recent_user_queries` window.
 - `_C10_PREPARE_REF_LIMIT = 8` (≤8 refs) and the packet as a bounded sample:
@@ -85,15 +134,14 @@ unchanged. Stage branch `stage-05/prepare-attach` only — no release, no tag.
 - The `packet_applied` branch and staleness handling in P1; prefetch rebuild
   no longer consumes packet refs for `[RETRIEVED CONTEXT]`.
 
-## Unreleased — WEFTCTX-07
+### WEFTCTX-07 — speculative prefetch prepare
 
 Speculative prefetch prepare: the heavy gather/build for the next turn's
 prefetch packet now runs in the background at turn admission (inside
 `select_context`, while the LLM generates the reply) and the durable publish
-stays after COMMITTED. Stage branch `stage-05/prepare-attach` only — no
-release, no tag.
+stays after COMMITTED.
 
-### Changed
+#### Changed
 
 - `weftctx/core.py`: `_run_prepare_job` is split into gather/build
   (`_gather_and_build_query`: combined query + retrieval + `prepare(...)`) and
@@ -110,15 +158,15 @@ release, no tag.
   generation CAS, committed-head requirement for `mark_prepared`.
   Non-PREFETCH policies and legacy hosts behave as before.
 
-## Unreleased — WEFTCTX-06
+### WEFTCTX-06 — prepare→attach consolidation
 
 Consolidation of the stage 05 prepare→attach pipeline: context assembly identity
 fix, per-chat voice-mode memory policy, and configurable RECALL tool-output
-truncation. Stage branch `stage-05/prepare-attach` only — no release, no tag.
+truncation.
 
-### Added
+#### Added
 
-- `context_tool_output_max_chars` (default `0`; YAML `context_prepare.tool_output_max_chars`):
+- `context_tool_output_max_chars` (YAML `context_prepare.tool_output_max_chars`; default `500` in this release):
   caps `tool_call`/`tool_output` candidate content in the `[WEFTCTX RECALL]` block at `N`
   characters and appends the line
   `ответ обрезан; полную версию запроси по идентификатору события <event_id>`
@@ -128,7 +176,7 @@ truncation. Stage branch `stage-05/prepare-attach` only — no release, no tag.
   `PREFETCH` regardless of `context_prepare_mode_text`; in every other case (`False` or
   absent, any source mode) the mode follows `context_prepare_mode_text`.
 
-### Fixed
+#### Fixed
 
 - Message identity in sawtooth assembly: `message_uid` is no longer bound by list length or
   position (`bind_message_uid` matches by a stable message signature); unchanged messages keep
@@ -152,7 +200,7 @@ truncation. Stage branch `stage-05/prepare-attach` only — no release, no tag.
   idempotent: the already-admitted ordinal is reused instead of being re-admitted
   (`uid_reused_different_ordinal`), so prefetch commit/prepare is not lost mid-turn.
 
-### Removed
+#### Removed
 
 - Heavy speculative coordinator (`weftctx/coordinator.py`, keys `context_prepare_cap`,
   `context_prepare_heavy_speculative`) and the C9b partial RRF rung (`_partial_rrf`,
@@ -161,17 +209,19 @@ truncation. Stage branch `stage-05/prepare-attach` only — no release, no tag.
   `context_prepare_mnemosyne_skip_voice`; the fast voice mode is driven solely by the
   host-provided `chat_voice_mode`.
 
-## 0.9.0 — 2026-12-26
+### Prepare→attach memory-pipeline stage (2026-12-26)
 
-First release of the prepare→attach memory-pipeline stage: a full
+The stage this release builds on: a full
 prepare→try_attach memory pipeline with selectable modes, tail-state context
 layout, and identity-key stabilization against transport-only identifiers.
-All new behavior is off by default — defaults reproduce the previous 0.8.3
+At the stage cutoff (tag `v0.9.0`, 2026-12-26) all new behavior was off by
+default — defaults reproduced the previous 0.8.3
 behavior (inline retrieval), confirmed by a byte-identical golden baseline.
-The release is additive: new modules, three new SQLite tables, and optional
-API parameters; there are no destructive migrations.
+This release is additive on top of it: new modules, three new SQLite tables, and optional
+API parameters; there are no destructive migrations. The built-in defaults were
+later aligned with the production setup (see “Built-in defaults” above).
 
-### Added
+#### Added
 
 - Typed prepare→try_attach contract (`weftctx/prepare_attach.py`): a memory
   packet is prepared against the previously committed admission record and can
@@ -259,7 +309,7 @@ API parameters; there are no destructive migrations.
   generator, identity-key projection and scoping) plus a golden baseline
   fixture; existing tests are unchanged.
 
-### Changed
+#### Changed
 
 - `context_prepare.mode_text` semantics: `inline` (default) — synchronous
   retrieval, byte-identical to 0.8.3; `shadow` — currently routed identically
@@ -276,7 +326,7 @@ API parameters; there are no destructive migrations.
 - Heavy work stays disabled in production until the coordinator is bound to a
   registered root and host identity.
 
-### Fixed
+#### Fixed
 
 - False `host_drift` rebuilds caused by transport-only identifiers: a replay
   differing only in `platform_message_id` / `message_id` no longer changes the
@@ -292,7 +342,7 @@ API parameters; there are no destructive migrations.
   deadline recheck after every render chunk, token-count-based hard cap) —
   fixes to new code, not 0.8.3 bugs.
 
-### Compatibility
+#### Compatibility
 
 - Three new SQLite tables (`admission_records`, `admission_meta`,
   `admission_generations`) are created with `CREATE TABLE IF NOT EXISTS`;
@@ -309,7 +359,7 @@ API parameters; there are no destructive migrations.
 - Defaults are byte-identical to 0.8.3, confirmed by golden tests against a
   baseline fixture under `tests/fixtures/`.
 
-### Testing
+#### Testing
 
 - `pytest tests/unit -q` — 1864 passed.
 - `pytest tests -q --ignore=tests/unit` (integration/conformance/diagnostic/
@@ -321,7 +371,7 @@ API parameters; there are no destructive migrations.
 - Local install smoke: install from the source tree; installed module hashes
   match the source tree; import and CLI help succeed.
 
-### Known limitations
+#### Known limitations
 
 - Live p95 attach measurements are not part of this release; the speculative
   heavy path (`context_prepare.heavy_speculative`) stays off until a separate
@@ -344,7 +394,6 @@ API parameters; there are no destructive migrations.
   activate in production.
 - Prefetch is not enabled by default: existing installs stay on inline until
   explicitly configured.
-
 ## 0.8.3 — 2026-12-22
 
 ### Режимы отправки частей реранкеру (`dispatch_mode`)
