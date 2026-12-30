@@ -76,7 +76,7 @@ Fix record: .planning/bugs/prefetch-recall-visibility-prefilter/fix.md
 | targeted (16 файлов, как в fix1) | 0 | 250 passed — `artifacts/targeted.log` |
 | `env -u PYTHONPATH .venv-build/bin/python -m pytest tests/unit -q` (baseline до правок: **2034 passed**, `artifacts/baseline_full.log`) | 0 | **2041 passed** = 2034 − 14 (старый файл) + 21 (новый) — `artifacts/full.log` |
 
-Логи: `/Users/jkserv/AgentWorkspace/artifacts/orchestrator/2026-12-29-weftctx-prefetch-visibility-fix2/artifacts/`
+Логи: `artifacts/orchestrator/2026-12-29-weftctx-prefetch-visibility-fix2/artifacts/`
 (baseline_full.log, targeted.log, full.log).
 
 Изменённые существующие тест-файлы — только адаптация к новому интерфейсу
