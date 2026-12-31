@@ -260,7 +260,7 @@ context:
 
 **Why both steps.** `context.engine: weftctx` is what makes Hermes use WeftCtx as its context engine (memory tools, sawtooth prompt assembly). The plugin entry is what makes the general plugin manager load the plugin and register the `weftctx.search-policy` system-prompt section — the context-engine loader passes a context without that hook, so without the plugin entry the search policy never reaches the prompt. Enable only one and you get half the product: either no engine, or no policy in the prompt.
 
-Then `hermes gateway restart` and look for `WeftCtx context engine loaded` in `~/.hermes/logs/agent.log`. The Hermes plugin keeps its `config.yaml` and `db/plugin.db` in `~/.weftctx`, outside the plugin folder (an install that already has its data in the plugin folder keeps using it). Copy only the keys you change from [config.yaml.example](config.yaml.example); the cache-first mode is the default:
+Then `hermes gateway restart` and look for `WeftCtx context engine loaded` in `~/.hermes/logs/agent.log`. The Hermes plugin keeps its `config.yaml` and `db/plugin.db` in `~/.weftctx`, outside the plugin folder (an install that already has its data in the plugin folder keeps using it, whether or not `~/.weftctx` exists). Copy only the keys you change from [config.yaml.example](config.yaml.example); the cache-first mode is the default:
 
 ```yaml
 assembly:
@@ -278,7 +278,7 @@ Hermes profiles (`default` plus `profiles/<name>` inside one `~/.hermes` home) e
 |---|---|
 | Two profiles with identical fresh copies of the plugin | works — the data lives in `~/.weftctx`, the copies stay identical and fold |
 | Different plugin versions in the two profiles | a clear refusal; the plugin stays disabled (no mixing of environments) |
-| Legacy install that keeps its data in the plugin folder (`config.yaml`/`db/`) and has no `~/.weftctx` | keeps working on the old path; nothing is moved (move it by hand if you want) |
+| Legacy install that keeps its data in the plugin folder (`config.yaml`/`db/`/`trace.jsonl`) | always keeps working on the old path, whether or not `~/.weftctx` exists; nothing is moved (move it by hand if you want) |
 
 Set `WEFTCTX_HOME` to keep the data anywhere else. Two independent `HERMES_HOME` homes do not conflict — the real scenario is profiles inside one home (`default` plus `profiles/<name>`).
 
