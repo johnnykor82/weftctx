@@ -2,6 +2,21 @@
 
 ## 0.9.1 — unreleased
 
+### Execution state policy
+
+#### Changed
+
+- The execution state now distinguishes the source of its goal: `explicit` (the owner's plan
+  goal via `set_plan`) or `derived` (inferred from user messages / enrichment). An explicit
+  goal replaces any older goal and survives a topic change; a derived goal is reset when the
+  topic changes (a new segment), so the goal no longer freezes on an old topic — the next
+  user message re-derives it for the new topic. Enrichment decisions carry their source too
+  and are dropped together with the derived part; the explicit plan, turn identity/counters
+  and open tool pairs are preserved.
+- A late enrichment result submitted for an older segment is now dropped instead of being
+  merged into the current state (the guard checks the segment, not only the session).
+- Segmentation remains drift-only; no `segmentation_max_events` limit is introduced.
+
 ### Agent-facing prompt language (`prompts.language`)
 
 #### Added
