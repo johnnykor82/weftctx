@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.9.2 — 2026-12-31
+
+### Plugin data home outside the plugin tree (#6)
+
+#### Changed
+
+- The plugin's default data home is now `~/.weftctx` (the same directory the CLI already used) instead of the plugin checkout: `config.yaml`, `db/`, `trace.jsonl` are no longer written inside the plugin tree. Fresh plugin copies in different Hermes profiles stay identical, so Hermes folds them into one member (upstream `NousResearch/hermes-agent@b172af8`) and two profiles can be enabled at once without `uv lock` failing with "Two workspace members are both named weftctx" (closes #6).
+- Backward compatibility: an existing install that keeps its data (`config.yaml`, `db/` or `trace.jsonl`) in the plugin directory keeps using it, regardless of whether `~/.weftctx` already exists. `WEFTCTX_HOME` overrides the data home everywhere.
+- Docs: `README.md` / `README.ru.md` — "Multiple Hermes profiles" section updated for the new data home and the legacy note.
+
 ## 0.9.1 — 2026-12-31
 
 ### Execution state policy
