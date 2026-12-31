@@ -55,7 +55,7 @@ DEFAULT_CONFIG = {
     # RU: Сегментация сессии — детектит смену темы и режет сессию на сегменты.
     "segmentation_enabled": True,
     "segmentation_cold_start_min_events": 3,  # Пока в сегменте меньше стольких эмбеддингов, дрейф = 0
-    "segmentation_large_warn_events": 300,    # Предупреждение в лог, если сегмент вырос больше (признак сломанного дрейфа)
+    "segmentation_large_warn_events": 300,    # Диагностика в лог, если сегмент вырос больше; долгий сегмент может быть нормой или признаком, что дрейф не срабатывает
     "drift_threshold": 0.33,                 # Порог дрейфа эмбеддинга для границы сегмента
     "drift_weights": [0.4, 0.3, 0.3],        # Веса сигналов: similarity / entity / explicit-switch
     # Centroid cache: how many segment centroids to keep in memory (LRU).

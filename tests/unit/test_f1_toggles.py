@@ -412,12 +412,15 @@ def test_segmentation_cold_start_min_events_is_configurable(segmenter_factory):
 
 
 def test_segmentation_large_warn_events_is_configurable(segmenter_factory, caplog):
-    with caplog.at_level(logging.WARNING):
+    # SPEC-WEFTCTX-11 (issue #9a): below the threshold — no note; at the
+    # threshold with a computed centroid — one INFO diagnostic per segment.
+    with caplog.at_level(logging.INFO):
         segmenter_factory().get_centroid("seg_A_1")
-    assert "events; centroid_window" not in caplog.text
-    with caplog.at_level(logging.WARNING):
+    assert "large-segment threshold" not in caplog.text
+    with caplog.at_level(logging.INFO):
         segmenter_factory(segmentation_large_warn_events=2).get_centroid("seg_A_1")
-    assert "events; centroid_window" in caplog.text
+    assert "large-segment threshold" in caplog.text
+    assert "centroid computed, drift measured" in caplog.text
 
 
 def test_segmenter_reads_configured_drift_values():

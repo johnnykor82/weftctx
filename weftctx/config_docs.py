@@ -626,9 +626,12 @@ decay в степени «число шагов». Доля от 0 до 1: пр�
 темы ненадёжен).""",
 
     "segmentation.large_warn_events": """\
-Порог для предупреждения в журнале: если в одном сегменте накопилось
-столько событий или больше, плагин один раз пишет предупреждение. Признак,
-что обнаружение смены темы не срабатывает. Ни на что другое не влияет.""",
+Порог диагностики в журнале: если в одном сегменте накопилось столько
+событий или больше, плагин один раз пишет запись о большом сегменте — с
+размером сегмента, окном центроида и числом пригодных векторов. Долгий
+сегмент может быть нормой (тема медленно развивается) или признаком, что
+обнаружение смены темы не срабатывает; запись в журнале помогает
+различить эти случаи. Ни на что другое не влияет.""",
 
     "segmentation.drift_threshold": """\
 Порог смены темы, число от 0 до 1. Для каждого нового сообщения плагин
@@ -1719,9 +1722,12 @@ less — reacts faster (but with few messages the topic centre is
 unreliable).""",
 
     "segmentation.large_warn_events": """\
-Threshold for a warning in the log: if one segment accumulates this many
-events or more, the plugin writes a warning once. A sign that topic-change
-detection is not firing. Affects nothing else.""",
+Threshold for a log diagnostic: if one segment accumulates this many events
+or more, the plugin writes one note about the large segment — with the
+segment size, the centroid window and the number of usable vectors. A long
+segment may be normal (the topic evolves slowly) or a sign that
+topic-change detection is not firing; the note helps tell these cases
+apart. Affects nothing else.""",
 
     "segmentation.drift_threshold": """\
 Topic-change threshold, a number from 0 to 1. For every new message the

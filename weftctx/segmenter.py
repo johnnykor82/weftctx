@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 DRIFT_THRESHOLD = DEFAULT_CONFIG["drift_threshold"]
 DEFAULT_WEIGHTS = DEFAULT_CONFIG["drift_weights"]   # embedding / entity / explicit
 COLD_START_MIN_EVENTS = DEFAULT_CONFIG["segmentation_cold_start_min_events"]  # drift = 0 until segment has at least this many embeddings.
-SEGMENT_LARGE_WARN = DEFAULT_CONFIG["segmentation_large_warn_events"]  # Log a warning past this many events — sign of broken drift detection.
+SEGMENT_LARGE_WARN = DEFAULT_CONFIG["segmentation_large_warn_events"]  # Log a self-diagnosing note past this many events; a long segment may be normal or a sign drift is not firing.
 DEFAULT_CENTROID_CACHE = DEFAULT_CONFIG["centroid_cache_size"]
 DEFAULT_CENTROID_WINDOW = DEFAULT_CONFIG["centroid_window"]  # 0 = no window, average all segment events
 
@@ -146,10 +146,18 @@ class SessionSegmenter:
     # Centroid + drift
     # ------------------------------------------------------------------
 
-    def _load_segment_embeddings(self, segment_id: str, window: int = 0) -> List[List[float]]:
+    def _load_segment_embeddings(self, segment_id: str, window: int = 0):
+        """Load the segment embeddings for the centroid.
+
+        Returns ``(vectors, skipped, error)``: the vectors usable for the
+        centroid, how many rows were skipped (empty/malformed blob or
+        incompatible dimension) and the load-failure text or None. The counters
+        come from the same pass that loads the vectors — no extra scan.
+        """
         if not self.session_id:
-            return []
+            return [], 0, None
         conn = self.store._get_connection()
+        skipped = 0
         try:
             sql = ("SELECT i.embedding FROM embedding_index i JOIN events e ON i.event_id=e.id "
                    "WHERE e.session_id=? AND e.segment_id=? AND i.embedding_model_id=? "
@@ -163,18 +171,20 @@ class SessionSegmenter:
             for row in conn.execute(sql, params):
                 blob = row[0]
                 if not blob or len(blob) % 4:
+                    skipped += 1
                     continue
                 dim = len(blob) // 4
                 if expected_dim is None:
                     expected_dim = dim
                 if dim != expected_dim:
                     logger.warning("Ignoring centroid vector with incompatible dimension: %s", dim)
+                    skipped += 1
                     continue
                 embeddings.append(list(struct.unpack(f"{dim}f", blob)))
-            return embeddings
+            return embeddings, skipped, None
         except Exception as exc:
             logger.warning("Failed to load scoped segment embeddings: %s", exc)
-            return []
+            return [], skipped, str(exc)
         finally:
             conn.close()
 
@@ -207,13 +217,12 @@ class SessionSegmenter:
         cached = cache.get(key, fingerprint)
         if cached is not None:
             return cached
+        embeddings, skipped, load_error = self._load_segment_embeddings(segment_id, window=window)
+        n = len(embeddings)
         total = self._segment_event_count(segment_id)
         if total >= int(self._cfg("segmentation_large_warn_events")) and key not in self._warned_segments:
-            logger.warning("Segment %s/%s has %s events; centroid_window=%s",
-                           self.session_id, segment_id, total, window)
             self._warned_segments.add(key)
-        embeddings = self._load_segment_embeddings(segment_id, window=window)
-        n = len(embeddings)
+            self._log_large_segment(segment_id, total, window, n, skipped, load_error)
         if n < int(self._cfg("segmentation_cold_start_min_events")):
             return None
 
@@ -225,6 +234,36 @@ class SessionSegmenter:
         centroid = [v / n for v in centroid]
         cache.put(key, centroid, fingerprint)
         return centroid
+
+    def _log_large_segment(self, segment_id: str, total: int, window: int,
+                           n: int, skipped: int, load_error: Optional[str]) -> None:
+        """One self-diagnosing note per large segment (issue #9a).
+
+        The facts come from the centroid operation that is already running —
+        no re-embedding, no full BLOB scan. A centroid computed from enough
+        vectors means drift IS measured and the long segment may simply be
+        normal (INFO); missing data or a load error is a WARNING with the
+        concrete reason. "Drift measured" and "drift not measured" are never
+        the same message.
+        """
+        threshold = int(self._cfg("segmentation_large_warn_events"))
+        cold_min = int(self._cfg("segmentation_cold_start_min_events"))
+        facts = (f"Segment {self.session_id}/{segment_id}: {total} events "
+                 f"(large-segment threshold {threshold}); centroid_window={window}; "
+                 f"usable vectors in this window: {n}")
+        if n >= cold_min:
+            logger.info("%s — centroid computed, drift measured; a long segment "
+                        "may be normal (slow topic evolution) or drift is not firing",
+                        facts)
+        elif load_error:
+            logger.warning("%s — drift not measured: embedding load failed (%s)",
+                           facts, load_error)
+        elif n == 0 and skipped:
+            logger.warning("%s (%s vectors skipped: incompatible dimensions or "
+                           "empty blobs) — drift not measured", facts, skipped)
+        else:
+            logger.warning("%s (cold_start_min=%s) — drift not measured: cold start, "
+                           "embeddings not available yet", facts, cold_min)
 
     def calculate_embedding_drift(self, message: str, segment_id: str) -> float:
         """Cosine distance between the message embedding and the segment centroid.

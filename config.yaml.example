@@ -1182,13 +1182,19 @@ segmentation:
   # Default: 3. Legacy key name: segmentation_cold_start_min_events.
   cold_start_min_events: 3
 
-  # Порог для предупреждения в журнале: если в одном сегменте накопилось
-  # столько событий или больше, плагин один раз пишет предупреждение. Признак,
-  # что обнаружение смены темы не срабатывает. Ни на что другое не влияет.
+  # Порог диагностики в журнале: если в одном сегменте накопилось столько
+  # событий или больше, плагин один раз пишет запись о большом сегменте — с
+  # размером сегмента, окном центроида и числом пригодных векторов. Долгий
+  # сегмент может быть нормой (тема медленно развивается) или признаком, что
+  # обнаружение смены темы не срабатывает; запись в журнале помогает
+  # различить эти случаи. Ни на что другое не влияет.
   #
-  # Threshold for a warning in the log: if one segment accumulates this many
-  # events or more, the plugin writes a warning once. A sign that topic-change
-  # detection is not firing. Affects nothing else.
+  # Threshold for a log diagnostic: if one segment accumulates this many events
+  # or more, the plugin writes one note about the large segment — with the
+  # segment size, the centroid window and the number of usable vectors. A long
+  # segment may be normal (the topic evolves slowly) or a sign that
+  # topic-change detection is not firing; the note helps tell these cases
+  # apart. Affects nothing else.
   #
   # По умолчанию: 300. Старое имя: segmentation_large_warn_events.
   # Default: 300. Legacy key name: segmentation_large_warn_events.
