@@ -561,10 +561,37 @@ def agent_settings(config: Any, agent: str) -> Dict[str, Any]:
     }
 
 
-# Data/config home: where config.yaml, db/ and trace.jsonl live. For the Hermes
-# plugin this is the installed plugin directory (parent of this package), so
-# existing installs keep their database and trace. Other hosts set WEFTCTX_HOME.
-PLUGIN_DIR = os.environ.get("WEFTCTX_HOME") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# Data/config home: where config.yaml, db/ and trace.jsonl live. The default is
+# ~/.weftctx, outside the plugin tree, so identical plugin copies in two Hermes
+# profiles fold into one and share a single memory (SPEC-WEFTCTX-12). A legacy
+# install that keeps its data in the plugin directory keeps using it as long as
+# ~/.weftctx does not exist. Other hosts set WEFTCTX_HOME.
+def resolve_data_home(plugin_dir: Optional[str] = None,
+                      default_home: Optional[str] = None,
+                      environ: Optional[Dict[str, str]] = None) -> str:
+    """Pick the data home (SPEC-WEFTCTX-12 REQ-12-01).
+
+    1. ``WEFTCTX_HOME`` set (non-empty) wins;
+    2. else a legacy plugin directory that holds data (``config.yaml``, ``db/``
+       or ``trace.jsonl``) and has no ``~/.weftctx`` keeps being used;
+    3. else ``~/.weftctx``.
+    """
+    env = os.environ if environ is None else environ
+    home = env.get("WEFTCTX_HOME")
+    if home:
+        return home
+    if plugin_dir is None:
+        plugin_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if default_home is None:
+        default_home = os.path.expanduser("~/.weftctx")
+    legacy = any(os.path.exists(os.path.join(plugin_dir, name))
+                 for name in ("config.yaml", "db", "trace.jsonl"))
+    if legacy and not os.path.exists(default_home):
+        return plugin_dir
+    return default_home
+
+
+PLUGIN_DIR = resolve_data_home()
 _log = logging.getLogger(__name__)
 
 
