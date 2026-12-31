@@ -81,7 +81,7 @@ trace_log_max_rotations: 3
 
 # Stage B — memory navigation
 memory_access_hint_enabled: true
-goal_trail_size: 3
+goal_trail_size: 10
 checkpoint_after_n_memory_calls: 5
 memory_tool_names:
   - context_search

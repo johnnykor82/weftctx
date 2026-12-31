@@ -251,7 +251,7 @@ DEFAULT_CONFIG = {
     # Memory navigation hints (Stage 8: agent-side memory tools).
     # RU: Подсказки агенту о наличии БД и графа. См. plan sunny-forging-haven.
     "memory_access_hint_enabled": True,      # инжектить [MEMORY ACCESS] в system msg
-    "goal_trail_size": 3,                    # сколько последних уникальных целей в [GOAL TRAIL]
+    "goal_trail_size": 10,                   # сколько последних уникальных целей в [GOAL TRAIL]
     "checkpoint_after_n_memory_calls": 5,    # 0 = выкл; иначе подмешивать [CHECKPOINT]
     # MCP-сервер памяти (weftctx mcp). RU: сколько вызовов инструментов памяти
     #   одна сессия агента выполняет одновременно. У каждой сессии свой процесс

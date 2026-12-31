@@ -29,6 +29,17 @@
   CLI/doctor/setup/install output and the Russian classification keywords. The English
   translations are based on PR #10 by @wahidsaleemi.
 
+### Memory navigation and assembly parity
+
+#### Changed
+
+- `goal_trail_size` default raised from 3 to 10: `[GOAL TRAIL]` now shows up to 10 recent
+  unique goals, so the trail stays traceable across longer multi-topic sessions.
+- The tail-only fallback hint (`[WEFTCTX FALLBACK]`) in a PREFETCH rebuild is no longer
+  charged into the memory estimate, making the `[TOPIC HISTORY]` seed budget identical
+  between INLINE and PREFETCH (AC-08-05 byte parity); the rendered hint position is
+  unchanged.
+
 ## 0.9.0 — 2026-12-30
 
 First public release on GitHub. It contains the whole prepare→attach memory-pipeline

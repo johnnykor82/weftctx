@@ -2469,9 +2469,9 @@ tools:
   # system message. It helps the agent remember what the work was about. 0 —
   # the block is not added.
   #
-  # По умолчанию: 3. Старое имя: goal_trail_size.
-  # Default: 3. Legacy key name: goal_trail_size.
-  goal_trail_size: 3
+  # По умолчанию: 10. Старое имя: goal_trail_size.
+  # Default: 10. Legacy key name: goal_trail_size.
+  goal_trail_size: 10
 
   # Защита от «зацикливания на памяти». Если агент делает столько вызовов
   # инструментов памяти подряд (любой другой инструмент обнуляет счётчик), в
