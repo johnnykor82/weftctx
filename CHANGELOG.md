@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.9.1 — unreleased
+
+### Agent-facing prompt language (`prompts.language`)
+
+#### Added
+
+- `prompt_language` (YAML `prompts.language`, default `en`): the language of the plugin's
+  agent-facing texts — the search-policy section, session briefs (SessionStart/resume/compact),
+  the `[MEMORY ACCESS]`/`[CHECKPOINT]` hints, MCP `initialize` instructions, the offline/relay
+  messages and the service notes inside the prompt. `ru` restores the Russian strings v0.9.0
+  shipped; a missing or unknown value falls back to `en` with a warning. Not translated: the
+  CLI/doctor/setup/install output and the Russian classification keywords. The English
+  translations are based on PR #10 by @wahidsaleemi.
+
 ## 0.9.0 — 2026-12-30
 
 First public release on GitHub. It contains the whole prepare→attach memory-pipeline
