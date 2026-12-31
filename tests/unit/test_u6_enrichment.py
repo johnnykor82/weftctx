@@ -107,7 +107,7 @@ def test_five_user_messages_enrich_once_and_merge_on_the_way_out(tmp_path):
     assert len(stub.calls) == 1
     state = worker.store.load_state(KEY)
     assert state["enrichment"]["intent_label"] == "stub-intent"
-    assert state["decision_stack"] == [{"decision": "use the stub"}]
+    assert state["decision_stack"] == [{"decision": "use the stub", "source": "derived"}]
 
 
 def test_four_user_messages_are_not_enough(tmp_path):

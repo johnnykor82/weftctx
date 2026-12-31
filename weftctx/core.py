@@ -311,6 +311,12 @@ class WeftCore:
             "session_id": None,
             "segment_id": None,
             "goal": "",
+            # REQ-11-11: source of the goal — "explicit" (owner plan/goal via
+            # set_plan) or "derived" (heuristic from user messages /
+            # enrichment). None when no goal is set. Explicit survives a topic
+            # change; derived is reset there (REQ-11-12). Underscore-prefixed:
+            # internal bookkeeping, filtered from rendered [EXECUTION STATE].
+            "_goal_source": None,
             "current_step": "",
             "open_loops": [],
             "last_tool": None,
@@ -350,6 +356,9 @@ class WeftCore:
         self._enrichment_future: Optional[Any] = None
         self._enrichment_pending_turn: int = -1
         self._enrichment_pending_session_id: Optional[str] = None
+        # REQ-11-14: segment the pending enrichment was submitted for — a
+        # result from an older segment is dropped instead of merged.
+        self._enrichment_pending_segment_id: Optional[str] = None
         logger.info(f"{type(self).__name__} initialized. DB: {db_path}")
 
         # One-shot phantom-session cleanup (A0): drop legacy `sessions` rows
@@ -786,6 +795,7 @@ class WeftCore:
             self._enrichment_future = self._enrichment_executor.submit(_bg_enrich)
             self._enrichment_pending_turn = turn
             self._enrichment_pending_session_id = self.session_id
+            self._enrichment_pending_segment_id = self.current_segment_id
         except Exception as e:
             # Executor shut down — fall back to inline so we don't silently
             # drop the trigger window. Same semantics as the embed executor
@@ -797,7 +807,8 @@ class WeftCore:
             except Exception as ex:
                 logger.warning(f"Enricher: inline enrich() raised: {ex}")
                 return
-            self._apply_enrichment_result(result, turn, self.session_id)
+            self._apply_enrichment_result(result, turn, self.session_id,
+                                          self.current_segment_id)
 
     def _collect_finished_enrichment(self) -> None:
         """If the previously submitted enrichment future has finished, merge
@@ -812,25 +823,36 @@ class WeftCore:
         self._enrichment_future = None
         pending_turn = self._enrichment_pending_turn
         pending_sid = self._enrichment_pending_session_id
+        pending_seg = self._enrichment_pending_segment_id
         self._enrichment_pending_turn = -1
         self._enrichment_pending_session_id = None
+        self._enrichment_pending_segment_id = None
         try:
             result = fut.result()
         except Exception as e:
             logger.warning(f"Enricher: bg future raised on result(): {e}")
             return
-        self._apply_enrichment_result(result, pending_turn, pending_sid)
+        self._apply_enrichment_result(result, pending_turn, pending_sid, pending_seg)
 
-    def _apply_enrichment_result(self, result, turn: int, submit_sid: Optional[str]) -> None:
+    def _apply_enrichment_result(self, result, turn: int, submit_sid: Optional[str],
+                                 submit_segment_id: Optional[str] = None) -> None:
         """Merge an EnrichmentResult into _current_state and persist.
         Drops results whose session_id no longer matches the active binding
-        (covers /new or drift between submit and completion)."""
+        (covers /new or drift between submit and completion) and, since
+        REQ-11-14, results submitted for an older segment: a late enrichment
+        must not overwrite the fresh decisions of the current topic."""
         if result is None:
             return
         if submit_sid and submit_sid != self.session_id:
             logger.info(
                 f"Enricher: dropping result from stale session "
                 f"{submit_sid!r} (current={self.session_id!r})"
+            )
+            return
+        if submit_segment_id and submit_segment_id != self.current_segment_id:
+            logger.info(
+                f"Enricher: dropping result from stale segment "
+                f"{submit_segment_id!r} (current={self.current_segment_id!r})"
             )
             return
         enrichment_block = self._current_state.get("enrichment") or {}
@@ -841,8 +863,12 @@ class WeftCore:
         if result.decisions:
             stack = self._current_state.get("decision_stack") or []
             for d in result.decisions:
-                if d not in stack:
-                    stack.append(d)
+                entry = dict(d)
+                # REQ-11-11: enrichment decisions are derived; the source tag
+                # lets a topic change drop them while explicit ones survive.
+                entry["source"] = "derived"
+                if entry not in stack:
+                    stack.append(entry)
             self._current_state["decision_stack"] = stack[-5:]
             enrichment_block["decision_summary"] = result.decisions[-1].get("decision")
         self._current_state["enrichment"] = enrichment_block
@@ -874,6 +900,7 @@ class WeftCore:
         self._enrichment_future = None
         self._enrichment_pending_turn = -1
         self._enrichment_pending_session_id = None
+        self._enrichment_pending_segment_id = None
         logger.info(f"Enricher: dropped pending future ({reason})")
 
     def _calculate_budget(self) -> int:
@@ -1819,7 +1846,11 @@ class WeftCore:
             self._current_state["plan"] = plan
             plan_goal = plan_module.goal(plan)
             if plan_goal:
+                # REQ-11-11/13: a plan goal is explicit — it replaces any
+                # older goal (including another explicit one) and survives a
+                # topic change, unlike derived goals.
                 self._current_state["goal"] = plan_goal
+                self._current_state["_goal_source"] = "explicit"
             if self.session_id:
                 self.store.commit_state(self.session_id, self._current_state)
             logger.info(f"set_plan: goal={self._current_state.get('goal')!r}")
@@ -2303,6 +2334,10 @@ class WeftCore:
                         )
                         if self.current_segment_id != prev_seg:
                             segment_changed_this_turn = True
+                            # REQ-11-12: topic changed — drop the derived
+                            # part of the state before this message's event
+                            # is ingested, so the new topic re-derives it.
+                            self._reset_derived_state()
 
                     events_data = parser.parse_message_to_event(msg, self.session_id, self.current_segment_id)
                     for sub_idx, ev in enumerate(events_data):
@@ -3069,6 +3104,34 @@ class WeftCore:
                 self.graph.add_edge(source, event_id, "decision", self.session_id)
             self._last_tool_outputs.clear()
 
+    def _reset_derived_state(self) -> None:
+        """REQ-11-12: the topic changed (new segment) — reset the derived
+        part of the execution state so it cannot freeze on the old topic:
+        a derived goal, enrichment decisions (and their summary), derived
+        entries of the decision stack, active_entities and topic_tags.
+
+        Preserved: the explicit goal/plan (set_plan), session/turn identity,
+        turn counters and open tool pairs (they live outside this state and
+        are session-scoped, so a segment cut never touches them)."""
+        state = self._current_state
+        if state.get("_goal_source") != "explicit":
+            state["goal"] = ""
+            state["_goal_source"] = None
+        stack = state.get("decision_stack") or []
+        state["decision_stack"] = [
+            entry for entry in stack
+            if isinstance(entry, dict) and entry.get("source") == "explicit"
+        ]
+        state["active_entities"] = []
+        enrichment_block = state.get("enrichment") or {}
+        enrichment_block["topic_tags"] = []
+        enrichment_block["decision_summary"] = None
+        state["enrichment"] = enrichment_block
+        logger.info(
+            f"Execution state: derived part reset on topic change "
+            f"(segment={state.get('segment_id')!r})"
+        )
+
     def _update_state_from_event(self, ev: Dict, event_id: str):
         """Deterministic state update from event (Component 3)."""
         if ev["type"] == "user_message":
@@ -3084,9 +3147,15 @@ class WeftCore:
                 self._current_state["turn_count"] = (
                     int(self._current_state.get("turn_count") or 0) + 1
                 )
-                # Set goal from first user message (up to 500 chars)
+                # REQ-11-13: the goal is source-aware. An explicit goal
+                # (set_plan) is never overwritten by a derived signal. A
+                # derived signal (user message) fills the goal while it is
+                # empty — including right after a topic-change reset
+                # (REQ-11-12), which is what un-freezes the goal on a new
+                # topic instead of keeping the old one forever.
                 if not self._current_state.get("goal"):
                     self._current_state["goal"] = content[:500]
+                    self._current_state["_goal_source"] = "derived"
                 # Always update current_step with latest user intent
                 self._current_state["current_step"] = content[:300]
         elif ev["type"] == "tool_call":
@@ -3298,7 +3367,7 @@ class WeftCore:
         self._binding_origin_idx = -1
         self._current_state = {
             "schema_version": 1, "session_id": session_id, "segment_id": self.current_segment_id,
-            "goal": "", "current_step": "", "open_loops": [], "last_tool": None,
+            "goal": "", "_goal_source": None, "current_step": "", "open_loops": [], "last_tool": None,
             "last_tool_output_summary": None, "decision_stack": [], "active_entities": [],
             "turn_count": 0,
             "enrichment": {"decision_summary": None, "intent_label": None, "topic_tags": []}
@@ -3556,6 +3625,7 @@ class WeftCore:
             "session_id": session_id,
             "segment_id": segment_id,
             "goal": "",
+            "_goal_source": None,
             "current_step": "",
             "open_loops": [],
             "last_tool": None,
@@ -3616,7 +3686,8 @@ class WeftCore:
 
             state = {
                 "schema_version": 1, "session_id": session_id, "segment_id": "seg_1",
-                "goal": "", "current_step": "", "open_loops": [], "last_tool": None,
+                "goal": "", "_goal_source": None, "current_step": "", "open_loops": [],
+                "last_tool": None,
                 "last_tool_output_summary": None, "decision_stack": [], "active_entities": [],
                 "turn_count": 0,
                 "enrichment": {"decision_summary": None, "intent_label": None, "topic_tags": []}
@@ -3640,7 +3711,8 @@ class WeftCore:
             logger.error(f"Failed to rebuild state from events for session {session_id}: {e}")
             return {
                 "schema_version": 1, "session_id": session_id, "segment_id": "seg_1",
-                "goal": "", "current_step": "", "open_loops": [], "last_tool": None,
+                "goal": "", "_goal_source": None, "current_step": "", "open_loops": [],
+                "last_tool": None,
                 "last_tool_output_summary": None, "decision_stack": [], "active_entities": [],
                 "turn_count": 0,
                 "enrichment": {"decision_summary": None, "intent_label": None, "topic_tags": []}
