@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.9.1 — unreleased
+## 0.9.1 — 2026-12-31
 
 ### Execution state policy
 
@@ -39,6 +39,33 @@
   charged into the memory estimate, making the `[TOPIC HISTORY]` seed budget identical
   between INLINE and PREFETCH (AC-08-05 byte parity); the rendered hint position is
   unchanged.
+
+### Issue follow-ups (#7, #9a, #6)
+
+#### Fixed
+
+- `Database initialized …` is no longer printed to stdout on database initialization
+  (fresh base and reopen alike, `weftctx/store.py`, issue #7): stdout stays the protocol
+  channel of the CLI tools; the `redirect_stdout` workaround in `transfer.receive` and its
+  local imports are removed.
+
+#### Changed
+
+- The large-segment note of `segmentation.large_warn_events` is self-diagnosing and logged
+  once per segment: segment size, centroid window, the usable vectors of THIS window, and
+  whether drift was computed or not — INFO when a centroid is computed (a long segment may
+  simply be normal), WARNING with the concrete reason when data is missing or the embedding
+  load fails. The config wording (`config.py`, config_docs RU+EN, regenerated
+  `config.yaml.example`) uses a neutral formulation; segment IDs, classification and the
+  default segmentation behaviour are unchanged (issue #9a).
+
+#### Docs
+
+- README (EN/RU): a “Multiple Hermes profiles” section with the compatibility table
+  verified in a sandbox on 30.12.2026 — identical fresh plugin copies fold into one
+  workspace member (upstream `b172af8`); a differing `config.yaml` or a private `db/`
+  folder trips the upstream `uv lock` digest; a symlinked shared config works
+  (issue #6, stays open).
 
 ## 0.9.0 — 2026-12-30
 
