@@ -11,6 +11,8 @@ import json
 import os
 import pathlib
 import sqlite3
+import subprocess
+import sys
 import types
 
 import pytest
@@ -304,6 +306,36 @@ def test_a_fully_sent_old_queue_file_is_removed(homes, monkeypatch):
 
     assert not path.exists()
     assert json.loads((laptop / "inbox" / "dummy" / ".sent.json").read_text()) == {}
+
+
+# ------------------------------- CLI receive in a child process (SPEC-WEFTCTX-11)
+
+
+def test_cli_receive_in_a_child_process_answers_protocol_only(homes):
+    """REQ-11-04b (issue #7): the real CLI in a child process on a valid fake
+    chunk — stdout holds only the protocol answer (parsed without filtering),
+    errors stay visible on stderr, the chunk is stored on the server."""
+    laptop, server = homes
+    path = _queue(laptop, ["hello"])
+    body = path.read_bytes()
+    header = json.dumps({"agent": "dummy", "file": f"{SESSION}.jsonl",
+                         "offset": 0, "bytes": len(body)}) + "\n"
+    env = dict(os.environ, WEFTCTX_HOME=str(server), WEFTCTX_EMBEDDING_ENABLED="false")
+    proc = subprocess.run(
+        [sys.executable, "-m", "weftctx.cli", "receive", "--machine", MACHINE],
+        input=header.encode("utf-8") + body, capture_output=True, env=env,
+        cwd=str(ROOT), timeout=120)
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
+    # stdout is the protocol channel: every line parses as the answer, no extras.
+    answers = [json.loads(line)
+               for line in proc.stdout.decode("utf-8").splitlines() if line.strip()]
+    assert answers == [{"file": f"{SESSION}.jsonl", "ok": True, "have": len(body)}]
+    # The chunk was stored: queue file with the machine stamp, one line per event.
+    envelopes = _server_envelopes(server)
+    assert [item["event"] for item in envelopes] == ["session_start", "user_message"]
+    assert [item["payload"]["text"] for item in envelopes
+            if item["event"] == "user_message"] == ["hello"]
+    assert all(item["machine"] == MACHINE for item in envelopes)
 
 
 # ------------------------------------------------- worker records the machine

@@ -408,3 +408,13 @@ def test_ac33b_missing_ids_drop_out_without_error(tmp_path):
     store.add_event("s", "seg_s_1", "user_message", "user", "gamma", event_id="ev2")
     got = store.fetch_events_by_ids(["ev0", "ev1", "ev2", "ev3"])
     assert set(got) == {"ev0", "ev2"}          # revoked/deleted ids are simply absent
+
+# --- SPEC-WEFTCTX-11 REQ-11-01/04a (issue #7): database init is silent on stdout --------
+
+def test_db_init_prints_nothing_on_stdout(tmp_path, capsys):
+    """A fresh base and a reopen of the existing one both stay silent: the
+    store must not write to stdout (the protocol channel of CLI tools)."""
+    path = str(tmp_path / "silent.db")
+    ContextStore(path, embedding_dim=8)      # fresh database
+    ContextStore(path, embedding_dim=8)      # reopen of the existing one
+    assert capsys.readouterr().out == ""

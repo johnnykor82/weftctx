@@ -344,7 +344,6 @@ class ContextStore:
         if conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 0:
             conn.execute("PRAGMA journal_mode=WAL")
         conn.close()
-        print(f"Database initialized at {self.db_path}")
 
     # --- Sawtooth assembly state (0.6) ---
 

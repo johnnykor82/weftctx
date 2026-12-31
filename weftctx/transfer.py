@@ -365,14 +365,8 @@ def receive(home_dir: str, machine: str, stream, out: TextIO,
             dim = int(remote.setting(config, "embedding_dim", 1024) or 1024)
         except (TypeError, ValueError):
             dim = 1024
-    # ContextStore prints "Database initialized at …" on a fresh base; stdout
-    # here is the protocol channel, so that one line must not get into it.
-    import contextlib
-    import io
-
     os.makedirs(os.path.join(home_dir, "db"), exist_ok=True)
-    with contextlib.redirect_stdout(io.StringIO()):
-        store = ContextStore(os.path.join(home_dir, "db", "plugin.db"), embedding_dim=dim)
+    store = ContextStore(os.path.join(home_dir, "db", "plugin.db"), embedding_dim=dim)
 
     touched = set()
     try:
