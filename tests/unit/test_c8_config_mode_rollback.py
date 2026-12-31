@@ -49,7 +49,10 @@ from test_c7_apply import (
 )
 from weftctx_plugin.weftctx.prepare_attach import AttachStatus, prepare
 
-from weftctx.sawtooth import SAWTOOTH_HINT, LayoutFormat
+from weftctx import strings
+from weftctx.sawtooth import LayoutFormat
+
+SAWTOOTH_HINT = strings.t("sawtooth.hint", "en")
 
 SID = "saw"
 WINDOW = 20_000
@@ -293,7 +296,10 @@ def test_c8_golden_explicit_inline_b_on_matches_baseline(tmp_path):
     assert data["baseline_commit"].startswith("1be1b97"), data["baseline_commit"]
     result = run_golden_scenario(
         tmp_path / "inline_b_on", tail_state=True,
-        extra_values={"context_prepare_mode_text": "inline"})
+        # The baseline fixture was captured in the RU era; SPEC-WEFTCTX-11
+        # made `en` the default prompt language, so the byte-identity
+        # comparison pins the language the baseline has.
+        extra_values={"context_prepare_mode_text": "inline", "prompt_language": "ru"})
     _assert_capture_same(data["runs"]["tail_on"], result, "golden explicit inline B-on")
 
 

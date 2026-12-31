@@ -27,9 +27,10 @@ from test_dedup_context_cycle import (
 from weftctx_plugin.weftctx.prepare_attach import (
     PreparedPacket, SourceSnapshot, SourceMode,
 )
-from weftctx_plugin.weftctx.sawtooth import (
-    PREFETCH_STALENESS_NOTE, RECALL_HEADER,
-)
+from weftctx_plugin.weftctx import strings
+
+PREFETCH_STALENESS_NOTE = strings.t("sawtooth.prefetch_staleness_note", "en")
+RECALL_HEADER = strings.t("sawtooth.recall_header", "en")
 
 _ID_RE = re.compile(r"\[(?:user_message|assistant_message|tool_call|tool_output) id=([A-Za-z0-9_]+)\]")
 
@@ -404,7 +405,7 @@ def test_tool_cap_applied_in_publish_selection(cleanup, tmp_path):
     lines, _events = _finalize(eng, _build(eng, "q", cands))
     by_id = dict(lines)
     assert "T" * 501 not in by_id["ev_tool"]
-    assert "ответ обрезан" in by_id["ev_tool"] and "ev_tool" in by_id["ev_tool"]
+    assert "content truncated" in by_id["ev_tool"] and "ev_tool" in by_id["ev_tool"]
     assert "U" * 700 in by_id["ev_user"]
 
 
@@ -664,7 +665,7 @@ def test_huge_tool_output_capped_and_tail_not_blocked(cleanup, tmp_path):
     lines, _events = _finalize(eng, pool)
     by_id = dict(lines)
     assert by_id["ev_huge"].startswith("[tool_output id=ev_huge] " + "T" * 500)
-    assert "ответ обрезан" in by_id["ev_huge"] and "ev_huge" in by_id["ev_huge"]
+    assert "content truncated" in by_id["ev_huge"] and "ev_huge" in by_id["ev_huge"]
     assert "T" * 501 not in by_id["ev_huge"]
     # the tail is NOT blocked by the huge candidate
     assert "TAIL-ONE" in by_id["ev_tail1"]
@@ -950,7 +951,7 @@ def test_snapshot_pins_selector_inputs(cleanup, tmp_path):
     lines, _events, _stop = eng.sawtooth._recall_finalize(pool, snapshot=snap)
     by_id = dict(lines)
     # the PINNED cap 500 applied, not the live 0
-    assert "ответ обрезан" in by_id["ev_tool"]
+    assert "content truncated" in by_id["ev_tool"]
     assert "T" * 501 not in by_id["ev_tool"]
 
 

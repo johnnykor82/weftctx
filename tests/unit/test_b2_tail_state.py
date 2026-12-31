@@ -102,7 +102,7 @@ def test_p1_state_historical_under_tail_state(tmp_path):
     chat = []
     sent = _calls(h, clock, 0, 60, chat)
     first = [s for s in sent if s and s[0] != h.system][0]
-    assert "исторический снимок на rebuild" in _body([first])
+    assert "historical snapshot at rebuild" in _body([first])
     _shutdown(h)
 
 
@@ -115,7 +115,7 @@ def test_p1_state_plain_under_old_layout_golden(tmp_path):
     sent = _calls(h, clock, 0, 60, chat)
     first = [s for s in sent if s and s[0] != h.system][0]
     body = _body([first])
-    assert "[EXECUTION STATE]" in body and "исторический снимок" not in body
+    assert "[EXECUTION STATE]" in body and "historical snapshot" not in body
     _shutdown(h)
 
 

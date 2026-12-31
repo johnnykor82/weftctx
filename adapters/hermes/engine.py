@@ -11,7 +11,8 @@ from typing import Any, Dict, List, Optional
 from agent.context_engine import ContextEngine
 
 from ...weftctx.core import WeftCore
-from ...weftctx.policy import SEARCH_POLICY_MAX_CHARS, SEARCH_POLICY_TEXT
+from ...weftctx import policy
+from ...weftctx.policy import SEARCH_POLICY_MAX_CHARS
 
 # Hermes knows a user context engine by its plugin directory name (context.engine
 # in ~/.hermes/config.yaml). Report whichever directory this copy was installed in.
@@ -150,7 +151,15 @@ def search_policy_section_content(session_info=None) -> str:
     engine = _configured_context_engine()
     if engine is not None and engine not in _OWN_ENGINE_NAMES:
         return ""
-    return SEARCH_POLICY_TEXT
+    # The language is resolved here, once per session (SPEC-WEFTCTX-11 §5.5);
+    # an unreadable config fails open to the default language, like the engine
+    # gate above.
+    try:
+        from ...weftctx import config as config_module
+        cfg = config_module.PluginConfig()
+    except Exception:
+        cfg = None
+    return policy.search_policy_text(cfg)
 
 
 def register(ctx) -> None:

@@ -16,11 +16,11 @@ import pytest
 from weftctx_plugin.config import DEFAULT_CONFIG, PluginConfig
 from weftctx_plugin.weftctx.core import WeftCore
 from weftctx_plugin.weftctx.router import RetrievalCandidate
-from weftctx_plugin.weftctx.sawtooth import PREFETCH_STALENESS_NOTE
+from weftctx_plugin.weftctx import strings
 
-NOTE_TPL = "ответ обрезан; полную версию запроси по идентификатору события {}"
-RECALL_HEADER = ("[WEFTCTX RECALL] Найдено в памяти по этому сообщению "
-                 "(это память, не слова пользователя):")
+NOTE_TPL = "content truncated; request the full version by event id {}"
+PREFETCH_STALENESS_NOTE = strings.t("sawtooth.prefetch_staleness_note", "en")
+RECALL_HEADER = strings.t("sawtooth.recall_header", "en")
 
 
 def _engine(tmp_path, **overrides):
@@ -89,7 +89,7 @@ def test_zero_recall_output_unchanged(cleanup, tmp_path):
         f"[{c.type} id={c.event_id}] {c.content}"
         for c in sorted(cands, key=lambda c: (-c.score, c.event_id)))
     assert out == expected
-    assert "ответ обрезан" not in out
+    assert "content truncated" not in out
 
 
 def test_default_cap_truncates_like_explicit_500(cleanup, tmp_path):
@@ -102,7 +102,7 @@ def test_default_cap_truncates_like_explicit_500(cleanup, tmp_path):
     legacy = _turn_recall(cleanup, tmp_path / "z", cands,
                           context_tool_output_max_chars=0)
     assert default == explicit
-    assert "T" * 1200 in legacy and "ответ обрезан" not in legacy
+    assert "T" * 1200 in legacy and "content truncated" not in legacy
 
 
 # --- 2. N > 0: only tool candidates are capped -----------------------------------------
@@ -115,7 +115,7 @@ def test_n500_truncates_tool_only(cleanup, tmp_path):
     assert "[tool_output id=ev_t] " + "T" * 500 + "\n" + NOTE_TPL.format("ev_t") in out
     assert "T" * 501 not in out                       # nothing beyond the cap
     assert "U" * 1200 in out and "A" * 1200 in out   # user/assistant stay full
-    assert out.count("ответ обрезан") == 1
+    assert out.count("content truncated") == 1
 
 
 def test_tool_call_and_tool_output_both_capped(cleanup, tmp_path):
@@ -125,7 +125,7 @@ def test_tool_call_and_tool_output_both_capped(cleanup, tmp_path):
     # several tool candidates in ONE recall block -- each truncated separately
     assert "[tool_call id=ev_c] " + "C" * 500 + "\n" + NOTE_TPL.format("ev_c") in out
     assert "[tool_output id=ev_o] " + "O" * 500 + "\n" + NOTE_TPL.format("ev_o") in out
-    assert out.count("ответ обрезан") == 2
+    assert out.count("content truncated") == 2
 
 
 # --- 3. the boundary around N ----------------------------------------------------------
@@ -134,7 +134,7 @@ def test_tool_call_and_tool_output_both_capped(cleanup, tmp_path):
 def test_boundary_around_limit(cleanup, tmp_path, length, has_note):
     out = _turn_recall(cleanup, tmp_path, [_cand("tool_output", "ev_t", "T" * length)],
                        context_tool_output_max_chars=500)
-    assert ("ответ обрезан" in out) is has_note
+    assert ("content truncated" in out) is has_note
     if has_note:
         assert "[tool_output id=ev_t] " + "T" * 500 + "\n" + NOTE_TPL.format("ev_t") in out
     else:
@@ -188,7 +188,7 @@ def test_attached_recall_lines_carry_the_build_time_tool_cap(cleanup, tmp_path):
     out = eng.sawtooth._render_attached_recall(_packet(lines), ["ev1", "ev2"], "")
     assert f"[tool_output id=ev2] {capped}" in out
     assert "U" * 700 in out                      # user stays full
-    assert out.count("ответ обрезан") == 1
+    assert out.count("content truncated") == 1
     assert out.startswith(PREFETCH_STALENESS_NOTE)
 
 
@@ -222,7 +222,7 @@ def test_retrieved_context_block_tool_capped(cleanup, tmp_path):
     assert "[tool_output id=ev_t] " + "T" * 500 + "\n" + NOTE_TPL.format("ev_t") \
         in msg["content"]
     assert "T" * 501 not in msg["content"]
-    assert msg["content"].count("ответ обрезан") == 1
+    assert msg["content"].count("content truncated") == 1
 
 
 def test_retrieved_context_block_zero_byte_identical(cleanup, tmp_path):
@@ -238,7 +238,7 @@ def test_retrieved_context_block_zero_byte_identical(cleanup, tmp_path):
                 + "\n".join(f"[{c.type} id={c.event_id}] {c.content}"
                             for c in sorted(cands, key=lambda c: (-c.score, c.event_id))))
     assert msg["content"] == expected
-    assert "ответ обрезан" not in msg["content"]
+    assert "content truncated" not in msg["content"]
 
 
 def test_existing_oversized_cap_unchanged(cleanup, tmp_path):
@@ -249,7 +249,7 @@ def test_existing_oversized_cap_unchanged(cleanup, tmp_path):
     assert saw0._shrunk(msg, 200) == sawN._shrunk(msg, 200)
     shrunk = sawN._shrunk(msg, 200)
     assert shrunk is not None
-    assert "[WEFTCTX: сообщение обрезано до ~600 символов из 5000" in shrunk["content"]
+    assert "[WEFTCTX: message truncated to ~600 characters of 5000" in shrunk["content"]
 
 
 # --- 6. config validation: safe fallback 0, project style (warning + default) ------------

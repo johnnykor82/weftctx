@@ -18,7 +18,7 @@ import threading
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
-from . import hosts
+from . import hosts, strings
 
 _UNSAFE = re.compile(r"[^A-Za-z0-9._-]")
 _ENVELOPE_LIMIT = 200_000
@@ -26,10 +26,10 @@ _ENVELOPE_LIMIT = 200_000
 # SessionStart; the host gets its text only when it arrives in time.
 BRIEF_TIMEOUT = 5.0
 # The brief of a laptop comes over SSH, and the host waits for this hook: one
-# round trip with a hard limit, then the short offline line instead (§20).
+# round trip with a hard limit, then the short offline line instead (§20). The
+# line is rendered in the configured prompt language (SPEC-WEFTCTX-11 §5.5) by
+# _offline_brief() below.
 REMOTE_BRIEF_TIMEOUT = 4.0
-OFFLINE_BRIEF = ("Память WeftCtx на сервере сейчас недоступна; события этой сессии "
-                 "сохраняются и уйдут на сервер позже.")
 # Laptop mode is one setting read straight from config.yaml: the hook must not
 # import yaml or the config module just to learn whether this machine keeps the
 # memory itself. Cached per process (a hook process handles one event anyway).
@@ -236,6 +236,51 @@ def _brief_config(home_dir: str) -> Any:
         return config.DEFAULT_CONFIG
 
 
+def _prompt_lang(home_dir: str) -> str:
+    """The prompt language of this config.yaml, read by a tiny line scan.
+
+    The hook path stays stdlib-only (no yaml, no config module — the same
+    rule as ``remote_settings``), so the value is scanned, not parsed: the
+    ``prompts.language`` group (block or flow style) and the flat legacy name
+    are understood. Missing, unreadable or unknown → the default ``en``.
+    Environment overrides are not seen here — the hook reads config.yaml
+    directly, exactly like ``laptop_mode`` does.
+    """
+    try:
+        with open(os.path.join(home_dir, "config.yaml"), "r", encoding="utf-8") as handle:
+            text = handle.read()
+    except OSError:
+        return strings.DEFAULT_LANG
+    value = ""
+    in_prompts = False
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].rstrip()
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if not raw[:1].isspace():
+            in_prompts = False
+            if stripped.startswith("prompts:"):
+                tail = stripped[len("prompts:"):].strip()
+                if tail.startswith("{"):
+                    match = re.search(r"language\s*:\s*([^,}]+)", tail)
+                    if match:
+                        value = match.group(1).strip().strip("\"'")
+                else:
+                    in_prompts = True
+            elif stripped.startswith("prompt_language:"):
+                value = stripped[len("prompt_language:"):].strip().strip("\"'")
+            continue
+        if in_prompts and stripped.startswith("language:"):
+            value = stripped[len("language:"):].strip().strip("\"'")
+    return value if value in strings.LANGUAGES else strings.DEFAULT_LANG
+
+
+def _offline_brief(home_dir: str) -> str:
+    """The offline line in the configured prompt language (default ``en``)."""
+    return strings.t("inbox.offline_brief", _prompt_lang(home_dir))
+
+
 def _brief_text(host: Any, agent: str, event: str, payload: Dict[str, Any],
                 home_dir: str) -> Optional[str]:
     """The brief this event asks for, or None; may raise (the caller logs it)."""
@@ -324,7 +369,7 @@ def _print_remote_brief(host: Any, agent: str, event: str, payload: Dict[str, An
     if not answered:
         # The server never answered: one short line instead of the brief. A
         # server that answered with nothing is a real "no previous sessions".
-        answer = str(output(event, OFFLINE_BRIEF))
+        answer = str(output(event, _offline_brief(home_dir)))
     try:
         if answer:
             sys.stdout.write(answer + "\n")

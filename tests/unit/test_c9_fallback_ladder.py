@@ -59,7 +59,9 @@ from weftctx_plugin.weftctx.prepare_attach import (
     SourceSnapshot,
     prepare,
 )
-from weftctx_plugin.weftctx.sawtooth import TAIL_ONLY_FALLBACK_HINT as HINT
+from weftctx_plugin.weftctx import strings
+
+HINT = strings.t("sawtooth.tail_only_fallback_hint", "en")
 
 PROF_HINT_FREE = ("[WEFTCTX RECALL]", "[RETRIEVED CONTEXT]")
 

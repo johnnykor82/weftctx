@@ -125,7 +125,7 @@ def test_layout_default_off_golden_old_layout(tmp_path):
     assert row is not None and row["snapshot"]["layout_format"] == int(LayoutFormat.OLD)
     # OLD layout: P1 state label is the plain pre-B form (no historical marker)
     body = _all_content([s for s in sent if s and s[0] != h.system][0:1] or sent)
-    assert "исторический снимок" not in body
+    assert "historical snapshot" not in body
     _shutdown(h)
 
 
@@ -138,7 +138,7 @@ def test_layout_on_marks_p1_state_historical(tmp_path):
     row = h.engine.store.load_latest_assembly_cycle(h.engine.session_id)
     assert row is not None and row["snapshot"]["layout_format"] == int(LayoutFormat.TAIL_STATE_V1)
     body = _all_content(sent)
-    assert "исторический снимок на rebuild" in body  # P1 state explicitly historical
+    assert "historical snapshot at rebuild" in body  # P1 state explicitly historical
     _shutdown(h)
 
 

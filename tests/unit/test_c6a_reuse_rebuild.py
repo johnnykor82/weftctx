@@ -21,9 +21,10 @@ from weftctx_plugin.weftctx.prepare_attach import (
     PreparedPacket, SourceMode, SourceSnapshot, TurnContext, prepare,
 )
 from weftctx_plugin.weftctx.prompt_builder import PromptBudgetExceeded
-from weftctx_plugin.weftctx.sawtooth import (
-    TAIL_ONLY_FALLBACK_HINT, IdentityFormat, message_key,
-)
+from weftctx_plugin.weftctx import strings
+from weftctx_plugin.weftctx.sawtooth import IdentityFormat, message_key
+
+TAIL_ONLY_FALLBACK_HINT = strings.t("sawtooth.tail_only_fallback_hint", "en")
 
 WINDOW = 20_000
 # watermarks tuned to this harness: the FIRST (800-word) call rebuilds (estimate

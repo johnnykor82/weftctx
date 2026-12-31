@@ -11,63 +11,6 @@ from functools import wraps
 from collections import deque
 from typing import Dict, List, Any, NamedTuple, Optional, Tuple
 
-MEMORY_ACCESS_HINT_SHORT = """[MEMORY ACCESS]
-Memory tools доступны: list_segments, context_search(query, segment='all', \
-session='all'), expand_context, fetch_event(id), get_goal_history, \
-get_execution_state, recall_recent(turns). Зови их, когда нужен контекст \
-из прошлого, которого нет в активном окне. Широкий поиск по всем сессиям \
-и агентам (segment='all', session='all', agent='all') обязателен до ответа \
-«не нашёл/не знаю»; если пусто — переформулируй запрос 2–3 раза."""
-
-MEMORY_ACCESS_HINT = """[MEMORY ACCESS]
-Эта сессия — длинная. Большая часть прошлых шагов осталась в базе и в
-активном окне их нет. У тебя есть инструменты, чтобы достать любое
-прошлое событие. Используй их в следующих случаях.
-
-ОБЯЗАТЕЛЬНО сходи в память ПРЕЖДЕ ЧЕМ:
-  1. Переспрашивать пользователя «мы это обсуждали?», «как ты говорил
-     назвать X?», «какой путь к Y?» — сначала проверь, не было ли уже
-     ответа в сессии.
-  2. Запускать поиск/чтение/команду, которая может повторить уже
-     сделанную работу: «найти все упоминания X», «прочитать файл Y»,
-     «проверить, есть ли Z». Если что-то из этого делалось ранее в сессии —
-     результат уже в памяти, не повторяй.
-  3. Делать вывод о коде/архитектуре, который требует знания решений,
-     принятых раньше в этой же сессии («мы вроде договаривались...»,
-     «по-моему, мы выбирали подход A»). Сверься с памятью, не с догадкой.
-  4. Начинать новую задачу, у которой может быть продолжение в прошлом
-     сегменте (пользователь говорит «давай вернёмся к X», «продолжим то,
-     что начали с Y», «доделай Z»).
-  5. Объявлять что-то «новым» или «свежим», если по контексту это могло
-     уже всплывать (имя файла, переменная, термин из домена пользователя).
-  6. Отвечать «не нашёл», «не знаю» или «мы это не обсуждали» — прежде
-     выполни широкий поиск по всем сессиям всех агентов:
-     context_search(query, k=10, segment='all', session='all', agent='all');
-     если пусто — переформулируй запрос 2–3 раза.
-
-ИНСТРУМЕНТЫ:
-  • list_segments() — оглавление сессии: какие темы были и в каких сегментах.
-    Дёшево, начинай с него если не знаешь, куда копать.
-  • context_search(query, segment='all', session='current') — семантический
-    поиск по всей сессии.
-  • expand_context(seed_event_id, mode='segment') — костяк выбранного
-    сегмента (ключевые user-сообщения, решения, последние tool-выводы).
-  • fetch_event(event_id) — полный текст конкретного события (если retrieved
-    или search-сниппет обрезан).
-  • get_goal_history(20) — последние 20 целей сессии. Зови, если
-    [GOAL TRAIL] выше не отвечает на вопрос «что я делал 20 ходов назад».
-  • get_execution_state() — текущие goal / open_loops / active_entities.
-
-ПОРЯДОК ПОИСКА (рекомендуемый):
-  1. Сначала глянь [EXECUTION STATE] и [GOAL TRAIL] выше — часто ответа уже хватает.
-  2. Если нет — list_segments() для карты, потом context_search или
-     expand_context в нужный сегмент.
-  3. fetch_event только когда нужен полный оригинал.
-
-ЕСЛИ ПЕТЛЯ. Не делай больше 3–4 memory-вызовов подряд без полезного
-действия. Если 3 поиска не дали ответа — остановись и сформулируй
-пользователю, что именно ищешь, вместо ещё одного слепого поиска."""
-
 from . import parser
 from . import index
 from . import router
@@ -76,6 +19,7 @@ from . import observability
 from . import composition
 from . import sawtooth
 from . import admission
+from . import strings
 from . import prepare_attach
 from . import config as config_module
 from . import store
@@ -2679,6 +2623,7 @@ class WeftCore:
             checkpoint_block=self._consume_pending_checkpoint(),
             cross_session_candidates=cross_session_payload,
             system_prompt_override=system_prompt_override,
+            lang=strings.prompt_lang(self.config),
         )
         final_messages = self.prompt_builder.build(**build_kwargs)
 
@@ -3539,18 +3484,14 @@ class WeftCore:
             prior = history[-2].get("goal") or ""
         elif history:
             prior = history[0].get("goal") or ""
+        lang = strings.prompt_lang(self.config)
         lines = [
-            f"[CHECKPOINT] Ты сделал {consecutive} memory-вызовов подряд "
-            f"и пока не вернулся к работе.",
-            f"Текущая цель: \"{cur_goal}\"",
+            strings.t("core.checkpoint_header", lang, consecutive=consecutive),
+            strings.t("core.checkpoint_current_goal", lang, goal=cur_goal),
         ]
         if prior and prior != cur_goal:
-            lines.append(f"Предыдущая цель: \"{prior}\"")
-        lines.append(
-            "Если ты всё ещё работаешь над текущей целью — продолжай. "
-            "Если потерял нить — вызови get_goal_history(20) или ответь "
-            "пользователю, что нужно уточнение."
-        )
+            lines.append(strings.t("core.checkpoint_previous_goal", lang, prior=prior))
+        lines.append(strings.t("core.checkpoint_advice", lang))
         return "\n".join(lines)
 
     def _consume_pending_checkpoint(self) -> Optional[str]:
@@ -3582,32 +3523,30 @@ class WeftCore:
         """
         if not self.config.get("memory_access_hint_enabled"):
             return None
+        lang = strings.prompt_lang(self.config)
         threshold = int(self.config.get("protected_tail_turns") or 0)
         if not self.session_id:
             # No session bound yet — short form is safest (full hint name-drops
             # tools that may not have run any indexing).
-            return MEMORY_ACCESS_HINT_SHORT
+            return strings.t("core.memory_access_hint_short", lang)
         try:
             stats = self.store.get_session_stats(self.session_id)
         except Exception as e:
             logger.warning(f"_build_memory_access_hint: stats fetch failed: {e}")
-            return MEMORY_ACCESS_HINT
+            return strings.t("core.memory_access_hint", lang)
         total_events = stats.get("total_events", 0) if stats else 0
         if total_events <= threshold:
-            return MEMORY_ACCESS_HINT_SHORT
-        stats_block = (
-            f"\n\n[MEMORY STATS] В сессии {total_events} событий, "
-            f"{stats.get('total_segments', 0)} сегментов; "
-            f"в активном окне ~{threshold} ходов. "
-            f"Остальное доступно через memory tools."
+            return strings.t("core.memory_access_hint_short", lang)
+        stats_block = "\n\n" + strings.t(
+            "core.memory_stats", lang,
+            total_events=total_events,
+            segments=stats.get("total_segments", 0),
+            threshold=threshold,
         )
         if stats.get("compressed_ancestors_count"):
-            stats_block += (
-                f" Сессия была скомпрессирована "
-                f"{stats['compressed_ancestors_count']} раз — "
-                f"раньшие фрагменты по-прежнему ищутся (segment='all')."
-            )
-        return MEMORY_ACCESS_HINT + stats_block
+            stats_block += strings.t("core.memory_stats_compressed", lang,
+                                     count=stats["compressed_ancestors_count"])
+        return strings.t("core.memory_access_hint", lang) + stats_block
 
     def _make_default_state(self, session_id: str, segment_id: str) -> Dict[str, Any]:
         """Default empty execution_state. Extracted so resume paths share the

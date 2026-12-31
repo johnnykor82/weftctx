@@ -18,7 +18,10 @@ from weftctx_plugin.engine import (
     register,
     search_policy_section_content,
 )
-from weftctx_plugin.weftctx.policy import SEARCH_POLICY_MAX_CHARS, SEARCH_POLICY_TEXT
+from weftctx_plugin.weftctx import strings
+from weftctx_plugin.weftctx.policy import SEARCH_POLICY_MAX_CHARS
+
+SEARCH_POLICY_TEXT = strings.t("policy.search_text", "en")
 
 SECTION_ID = "weftctx.search-policy"
 

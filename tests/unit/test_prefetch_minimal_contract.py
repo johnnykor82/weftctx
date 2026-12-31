@@ -48,7 +48,10 @@ from weftctx_plugin.weftctx.core import WeftCore  # noqa: E402
 from weftctx_plugin.weftctx.prepare_attach import (
     AttachStatus, PolicyConfig, PreparedPacket, SourceMode, TurnContext, prepare,
 )
-from weftctx_plugin.weftctx.sawtooth import PREFETCH_STALENESS_NOTE, TAIL_ONLY_FALLBACK_HINT
+from weftctx_plugin.weftctx import strings
+
+PREFETCH_STALENESS_NOTE = strings.t("sawtooth.prefetch_staleness_note", "en")
+TAIL_ONLY_FALLBACK_HINT = strings.t("sawtooth.tail_only_fallback_hint", "en")
 
 WINDOW = 20_000
 WM = {"assembly_high_watermark_tokens": 800, "assembly_low_watermark_tokens": 600,
@@ -254,7 +257,7 @@ def test_prefetch_attached_recall_carries_n_plus_1_note(cleanup, tmp_path):
     # the note itself, verbatim, exactly once
     assert joined.count(PREFETCH_STALENESS_NOTE) == 1
     # the required semantics/words are locked (task wording, not just the constant)
-    for phrase in ("предыдущей реплике", "отстаёт на 1 ход", "n+1", "используй поиск"):
+    for phrase in ("previous user message", "lags by 1 turn", "n+1", "memory search"):
         assert phrase in PREFETCH_STALENESS_NOTE, phrase
     u2_msg = next(m for m in (sent2 or [])
                   if isinstance(m, dict) and m.get("message_uid") == "u2")
@@ -286,7 +289,7 @@ def test_inline_mode_recall_has_no_staleness_note(cleanup, tmp_path):
     sent2 = _select(host, hist2, u2, admission=_admission(turn_id="t2"))
     joined = _joined(sent2 or [])
     assert PREFETCH_STALENESS_NOTE not in joined
-    assert "предыдущей реплике" not in joined
+    assert "lags by 1 turn" not in joined
     # the legacy synchronous retrieval still delivers the memory (via the P1
     # memory block and/or the turn recall -- whatever the legacy path renders;
     # nothing was removed by the minimal scheme)

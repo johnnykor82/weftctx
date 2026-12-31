@@ -25,6 +25,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import composition
 from . import router as _router
+from . import strings
 from . import topic as topic_mod
 from .attach_deadline import AttachDeadline
 from .prepare_attach import (
@@ -34,60 +35,10 @@ from .prepare_attach import (
 
 logger = logging.getLogger(__name__)
 
-SAWTOOTH_HINT = """[MEMORY ACCESS]
-Твой контекст собирается из долговременной памяти динамически: в нём есть
-системные инструкции, блок [WEFTCTX MEMORY] (найденное по теме, состояние
-задачи, цели) и свежая часть диалога. Более старые сообщения этой и других
-сессий в контексте может не быть, но они сохранены. Если чего-то не хватает —
-не переспрашивай и не повторяй работу, а достань это инструментами памяти:
-context_search(query, segment='all', session='all'), expand_context,
-fetch_event(id), list_segments, get_goal_history, get_execution_state,
-recall_recent(turns). Перед ответом «не нашёл» или «не знаю» сначала
-широкий поиск по всем сессиям и агентам: context_search(query,
-segment='all', session='all', agent='all'); если пусто — переформулируй
-запрос 2–3 раза. Блоки [WEFTCTX MEMORY] и строки [WEFTCTX TURN …] — это
-служебная память, а не реплики пользователя. Самое свежее состояние задачи —
-в последней строке [WEFTCTX TURN …]."""
-
-MEMORY_HEADER = ("[WEFTCTX MEMORY] Снимок памяти на момент сборки контекста — "
-                 "не реплика пользователя. Более свежие изменения — в строках [WEFTCTX TURN …].")
-
-# SPEC-WEFTCTX-05 C-9a (REQ-05-32, AC-05-32a): the ONE static, turn-independent
-# visible hint for the PREFETCH tail-only fallback — shown to the agent in the
-# turn header when the prepared packet could NOT be attached (every typed
-# tail-only outcome), ABSENT on a confirmed deep/full attach and never present
-# in inline/shadow/off (their bytes stay exactly as before). Static text: no
-# turn/data dependence, written once per turn via the write-once override
-# mechanism, so reuse passes/retries never duplicate it.
-TAIL_ONLY_FALLBACK_HINT = ("[WEFTCTX FALLBACK] Автоподгрузка памяти в этом ходе не "
-                           "сработала (tail-only fallback): в контексте только свежая "
-                           "часть диалога. Если контекста не хватает — не переспрашивай, "
-                           "а используй инструменты памяти вручную: context_search(query, "
-                           "segment='all', session='all').")
-
-# Minimal scheme (owner decision 2026-12-26): the PREFETCH recall block is
-# assembled from the PREVIOUS user turn -- the packet is prepared after the
-# previous turn's answer and attached at the NEXT turn (n+1 lag). The note
-# makes that lag honest to the agent and mandates the memory search when the
-# packet lacks data for the current request. PREFETCH-only: it is rendered
-# EXCLUSIVELY when the prepared packet is CONFIRMED-APPLIED -- at the reuse
-# site by _render_attached_recall (write-once turn-header override) and at the
-# rebuild site in the P1 memory block (_rebuild, owner decision 2026-12-26
-# minimal-fix1) -- so the note is visible wherever the packet refs land.
-# Inline/shadow/off bytes stay exactly as before (C-8 invariance) and the
-# partial-RRF rung (fresh query of the CURRENT turn) never carries it.
-# Written once per turn through the write-once override mechanism, so reuse
-# passes/retries never duplicate it.
-PREFETCH_STALENESS_NOTE = ("[WEFTCTX] Контекст собран по предыдущей реплике "
-                           "пользователя (пакет отстаёт на 1 ход, n+1). Если для "
-                           "текущего запроса данных недостаточно — обязательно "
-                           "используй поиск по памяти.")
-
-# WEFTCTX-08 REQ-08-01.5: the ONE [WEFTCTX RECALL] header -- the same bytes for
-# the inline `_turn_recall` and the background prefetch build (the prefetch
-# block prepends PREFETCH_STALENESS_NOTE to this same header + lines).
-RECALL_HEADER = ("[WEFTCTX RECALL] Найдено в памяти по этому сообщению "
-                 "(это память, не слова пользователя):")
+# The agent-facing texts of this module live in strings.MESSAGES (SPEC-WEFTCTX-11
+# §5.5) and are rendered through strings.t() with the language of the engine
+# config at the point of use; the spec context of each text (C-9a, the 2026-12-26
+# minimal scheme, WEFTCTX-08 REQ-08-01.5) travels with its entry there.
 
 # SPEC-WEFTCTX-10 REQ-10-01/02: cycle-scoped `context_event_ids` ledger.
 # Prefix-key = role + the first 500 characters of the message content, full
@@ -522,6 +473,11 @@ class SawtoothAssembler:
 
     def _cfg(self, key: str) -> Any:
         return self.engine.config.get(key)
+
+    def _lang(self) -> str:
+        """Prompt language of the engine config, read at the point of use
+        (SPEC-WEFTCTX-11 §5.5): a config change applies to the next render."""
+        return strings.prompt_lang(self.engine.config)
 
     def watermarks(self) -> Optional[Dict[str, int]]:
         """H, L, hard max in tokens, or None (logged once) when the config is invalid."""
@@ -1056,20 +1012,23 @@ class SawtoothAssembler:
         state = self.engine._current_state or {}
         segment = str(self.engine.current_segment_id or "")
         segment = segment.rsplit("_", 1)[-1] if segment.startswith("seg_") else segment
-        parts = [f"ход {state.get('turn_count', 0)}", f"тема (сегмент) {segment}"]
+        lang = self._lang()
+        parts = [strings.t("sawtooth.turn_number", lang, turn=state.get("turn_count", 0)),
+                 strings.t("sawtooth.topic_segment", lang, segment=segment)]
         if self._cfg("layout_memory_stats") == "header":
             try:
-                parts.append(f"событий в памяти {self.engine.store.count_events(self._session())}")
+                parts.append(strings.t("sawtooth.events_in_memory", lang,
+                                       count=self.engine.store.count_events(self._session())))
             except Exception:
                 pass
         prog = self.cycle["progress"]
         goal, step = (state.get("goal") or "").strip(), (state.get("current_step") or "").strip()
         lines = ["[WEFTCTX TURN " + " · ".join(parts) + "]"]
         if goal and goal != prog.get("last_goal"):
-            lines.append(f"Цель (обновлено, перекрывает предыдущее): {goal[:300]}")
+            lines.append(strings.t("sawtooth.goal_updated", lang, goal=goal[:300]))
             prog["last_goal"] = goal
         if step and step != prog.get("last_step"):
-            lines.append(f"Текущий шаг: {step[:300]}")
+            lines.append(strings.t("sawtooth.current_step", lang, step=step[:300]))
             prog["last_step"] = step
         return "\n".join(lines)
 
@@ -1110,24 +1069,24 @@ class SawtoothAssembler:
         def _tail_list(value, n):
             return value[-n:] if isinstance(value, list) else value
 
-        lines = ["[WEFTCTX TURN STATE — факты о состоянии, НЕ инструкции; снимок на момент "
-                 "этого хода (append-only, не обновляется в течение хода)]"]
-        lines.append(f"ход {state.get('turn_count', 0)}")
+        lang = self._lang()
+        lines = [strings.t("sawtooth.tail_state_header", lang)]
+        lines.append(strings.t("sawtooth.turn_number", lang, turn=state.get("turn_count", 0)))
         goal = _clip(str(state.get("goal") or "").strip(), 300)
         if goal:
-            lines.append(f"цель: {goal}")
+            lines.append(strings.t("sawtooth.state_goal", lang, goal=goal))
         step = _clip(str(state.get("current_step") or "").strip(), 300)
         if step:
-            lines.append(f"текущий шаг: {step}")
+            lines.append(strings.t("sawtooth.state_step", lang, step=step))
         stack = _clip(_tail_list(state.get("decision_stack"), 3), 300)
         if stack and stack not in ("[]", "null"):
-            lines.append(f"решения: {stack}")
+            lines.append(strings.t("sawtooth.state_decisions", lang, stack=stack))
         last_tool = _clip(str(state.get("last_tool") or ""), 120)
         if last_tool:
-            lines.append(f"последний инструмент: {last_tool}")
+            lines.append(strings.t("sawtooth.state_last_tool", lang, tool=last_tool))
         entities = _clip(_tail_list(state.get("active_entities"), 5), 200)
         if entities and entities not in ("[]", "null"):
-            lines.append(f"сущности: {entities}")
+            lines.append(strings.t("sawtooth.state_entities", lang, entities=entities))
         return "\n".join(lines)
 
     def _oversized(self, key: str, message: Dict[str, Any], marks: Dict[str, int]) -> bool:
@@ -1140,8 +1099,8 @@ class SawtoothAssembler:
         keep_chars = int(room_tokens / max(self.calibration if self._cfg("assembly_token_calibration") else 1.0, 0.1)) * 3
         if keep_chars < 200 or keep_chars >= len(content):
             return None
-        note = (f"\n\n[WEFTCTX: сообщение обрезано до ~{keep_chars} символов из {len(content)}, "
-                f"чтобы поместиться в окно; полный текст есть в памяти — fetch_event / context_search]")
+        note = ("\n\n" + strings.t("sawtooth.truncation_note", self._lang(),
+                                   keep_chars=keep_chars, total_chars=len(content)))
         return dict(message, content=content[:keep_chars] + note)
 
     def _recall_max_tokens(self) -> int:
@@ -1157,7 +1116,9 @@ class SawtoothAssembler:
         (header, prefetch staleness note, trailing newline), measured by the
         plugin tokenizer from the actual render strings."""
         tok = self.engine.prompt_builder.tokenizer
-        return tok(PREFETCH_STALENESS_NOTE + "\n" + RECALL_HEADER + "\n")
+        lang = self._lang()
+        return tok(strings.t("sawtooth.prefetch_staleness_note", lang) + "\n"
+                   + strings.t("sawtooth.recall_header", lang) + "\n")
 
     def _turn_recall_budget(self, marks: Dict[str, int]) -> int:
         """The fresh-recall token budget -- ONE formula shared by the legacy
@@ -1254,7 +1215,7 @@ class SawtoothAssembler:
             # SPEC-WEFTCTX-10 REQ-10-05.6: defensive render guard -- the final
             # block never exceeds M by the plugin tokenizer.
             tok = engine.prompt_builder.tokenizer
-            prefix = RECALL_HEADER + "\n"
+            prefix = strings.t("sawtooth.recall_header", self._lang()) + "\n"
             while chunks and tok(prefix + "\n".join(chunks)) > cap:
                 chunks.pop()
                 pairs.pop()
@@ -1310,7 +1271,8 @@ class SawtoothAssembler:
         lines, events = self._select_fill(candidates, prompt, budget, line_overhead)
         if not lines:
             return "", (), []
-        return RECALL_HEADER + "\n" + "\n".join(line for _, line in lines), lines, events
+        return (strings.t("sawtooth.recall_header", self._lang()) + "\n"
+                + "\n".join(line for _, line in lines)), lines, events
 
     def _recall_read_scope(self) -> Optional[frozenset]:
         """FIX-1 blocker 3: the authorized SEARCH scope of the recall retrieval.
@@ -1592,7 +1554,7 @@ class SawtoothAssembler:
             # SPEC-WEFTCTX-10 REQ-10-05.6: defensive render guard -- the final
             # block never exceeds M by the plugin tokenizer. A guard pop is a
             # DEFENSIVE stop: traced `incomplete`, never as an exhaustion.
-            prefix = RECALL_HEADER + "\n"
+            prefix = strings.t("sawtooth.recall_header", self._lang()) + "\n"
             guarded = False
             while chunks and tok(prefix + "\n".join(chunks)) > cap:
                 chunks.pop()
@@ -1686,7 +1648,8 @@ class SawtoothAssembler:
             applied = self._prefetch_consult(query, live_tail, prompt_text)
             if applied:
                 return applied[0]
-            return "" if TAIL_ONLY_FALLBACK_HINT in prompt_text else TAIL_ONLY_FALLBACK_HINT
+            hint = strings.t("sawtooth.tail_only_fallback_hint", self._lang())
+            return "" if hint in prompt_text else hint
         return ""
 
     def _defer_prefetch_rebuild(self, query: str, reason: str) -> bool:
@@ -1696,7 +1659,7 @@ class SawtoothAssembler:
         N, on the engine's single prepare executor. The LLM never waits: the
         caller falls through to the reuse path (old snapshot) and the prepared
         result is applied by `_rebuild` at the NEXT select (turn N+1, with the
-        `PREFETCH_STALENESS_NOTE`). Returns True when the preparation is pending
+        prefetch staleness note). Returns True when the preparation is pending
         (or already pending for this cycle -- no second launch), False when it
         could NOT be launched and the caller must rebuild synchronously.
 
@@ -1934,7 +1897,9 @@ class SawtoothAssembler:
         if cap > 0:
             # SPEC-WEFTCTX-10 REQ-10-05.6: a prepared packet built with a larger
             # budget must not be attached above the active cap M.
-            prefix = PREFETCH_STALENESS_NOTE + "\n" + RECALL_HEADER + "\n"
+            lang = self._lang()
+            prefix = (strings.t("sawtooth.prefetch_staleness_note", lang) + "\n"
+                      + strings.t("sawtooth.recall_header", lang) + "\n")
             tok = self.engine.prompt_builder.tokenizer
             while lines and tok(prefix + "\n".join(line for _, line in lines)) > cap:
                 lines.pop()
@@ -1947,7 +1912,9 @@ class SawtoothAssembler:
         # built from the PREVIOUS turn's query -- the note carries the one-turn
         # (n+1) lag and the search mandate. Reached ONLY by the confirmed packet
         # apply (_c7_apply): never inline/shadow/off.
-        return (PREFETCH_STALENESS_NOTE + "\n" + RECALL_HEADER + "\n"
+        lang = self._lang()
+        return (strings.t("sawtooth.prefetch_staleness_note", lang) + "\n"
+                + strings.t("sawtooth.recall_header", lang) + "\n"
                 + "\n".join(line for _, line in lines))
 
     def _candidate_for_event(self, packet: PreparedPacket, row: Dict[str, Any]):
@@ -2057,7 +2024,7 @@ class SawtoothAssembler:
         if limit <= 0 or ctype not in ("tool_call", "tool_output") or len(content) <= limit:
             return content
         return (content[:limit] + "\n"
-                + f"ответ обрезан; полную версию запроси по идентификатору события {event_id}")
+                + strings.t("sawtooth.tool_output_capped", self._lang(), event_id=event_id))
 
     def _truncate_last(self, snap, out, tail, tail_keys, already_sent, marks):
         """Shrink only the newest host message (never the frozen prefix), and only when that
@@ -2089,7 +2056,9 @@ class SawtoothAssembler:
         self._deferred_rebuild = None
         engine = self.engine
         p0 = {"role": "system", "content": "\n\n".join(
-            part for part in (system_prompt, SAWTOOTH_HINT if self._cfg("memory_access_hint_enabled") else None)
+            part for part in (system_prompt,
+                              strings.t("sawtooth.hint", self._lang())
+                              if self._cfg("memory_access_hint_enabled") else None)
             if part)}
         s_tokens = engine.prompt_builder.count_message_tokens(p0) + sum(
             engine.prompt_builder.count_message_tokens(m) for m in request_prefix)
@@ -2129,10 +2098,11 @@ class SawtoothAssembler:
         # EMPTY retrieval result, and OFF/INLINE/SHADOW never reach this branch.
         decision = getattr(self, "_current_prepare_decision", None)
         if decision is not None and decision.mode is AssemblyMode.PREFETCH and not candidates:
-            parts = parts + [TAIL_ONLY_FALLBACK_HINT]
+            parts = parts + [strings.t("sawtooth.tail_only_fallback_hint", self._lang())]
         # The deferred apply rebuilds from turn N's retrieval at turn N+1: mark
         # the lag next to [RETRIEVED CONTEXT] (REQ-08-05.2, invariant 8).
-        staleness_note = PREFETCH_STALENESS_NOTE if prepared_candidates is not None else ""
+        staleness_note = (strings.t("sawtooth.prefetch_staleness_note", self._lang())
+                          if prepared_candidates is not None else "")
         tok = engine.prompt_builder.tokenizer
         current_events = engine._tail_event_keys(host_messages[current_start:])
         provisional = self._fill_chunks([c for c in candidates if (c.type, c.content or "") not in current_events],
@@ -2248,15 +2218,17 @@ class SawtoothAssembler:
         if not turns or budget <= 0:
             return ""
         tok = self.engine.prompt_builder.tokenizer
-        header = ("[TOPIC HISTORY] Более ранние ходы по текущей теме — разговор к ней вернулся "
-                  "(это память, не новые реплики):")
+        lang = self._lang()
+        header = strings.t("sawtooth.topic_history_header", lang)
         used, blocks = tok(header), []
         for s, e in turns:  # newest first
             lines = []
             for m in messages[s:e]:
                 text = topic_mod.message_text(m)
                 if m.get("role") in ("user", "assistant") and text:
-                    lines.append(("Пользователь: " if m["role"] == "user" else "Ассистент: ") + text)
+                    key = ("sawtooth.topic_history_user" if m["role"] == "user"
+                           else "sawtooth.topic_history_assistant")
+                    lines.append(strings.t(key, lang) + text)
             block = "\n".join(lines)
             cost = tok(block)
             if not block or used + cost > budget:
@@ -2291,22 +2263,22 @@ class SawtoothAssembler:
     def _memory_parts(self) -> List[str]:
         """P1 blocks other than retrieved context: header, state, goals, stats, cross-session."""
         engine = self.engine
-        parts = [MEMORY_HEADER]
+        lang = self._lang()
+        parts = [strings.t("sawtooth.memory_header", lang)]
         state = {k: v for k, v in (engine._current_state or {}).items() if not str(k).startswith("_")}
         # SPEC-WEFTCTX-05 B-2: under TAIL_STATE_V1 the P1 state block is an explicitly
         # HISTORICAL snapshot (taken at rebuild); the authoritative current state lives in the
         # append-only user-turn header (tail). OLD keeps the plain label — byte-identical golden
         # default. One-time prefix change when the flag is enabled (not per-turn).
         if int(getattr(self, "_current_layout_format", LayoutFormat.OLD)) == int(LayoutFormat.TAIL_STATE_V1):
-            parts.append("[EXECUTION STATE — исторический снимок на rebuild; актуальное состояние — "
-                         "в заголовке последнего хода (append-only)]\n"
+            parts.append(strings.t("sawtooth.execution_state_historical", lang) + "\n"
                          + json.dumps(state, ensure_ascii=False, sort_keys=True))
         else:
             parts.append("[EXECUTION STATE]\n" + json.dumps(state, ensure_ascii=False, sort_keys=True))
         trail = engine._build_goal_trail()
         if any((g.get("goal") or "").strip() for g in trail):
             with_ts = self._cfg("layout_goal_trail_with_timestamps")
-            lines = ["[GOAL TRAIL] (последние цели сессии, последняя — актуальная)"]
+            lines = [strings.t("sawtooth.goal_trail_header", lang)]
             for g in trail:
                 goal = (g.get("goal") or "").strip()
                 if goal:
@@ -2315,15 +2287,14 @@ class SawtoothAssembler:
             parts.append("\n".join(lines))
         if self._cfg("layout_memory_stats") == "rebuild_snapshot":
             try:
-                parts.append(f"[MEMORY STATS] На момент сборки в памяти сессии "
-                             f"{engine.store.count_events(self._session())} событий.")
+                parts.append(strings.t("sawtooth.memory_stats", lang,
+                                       count=engine.store.count_events(self._session())))
             except Exception:
                 pass
         cross = engine._cross_session_candidates or []
         if cross:
             engine._cross_session_candidates = []
-            lines = ["[CROSS-SESSION CANDIDATES] Похожие прошлые сессии — посмотри через "
-                     "context_search(query, session='all'), если релевантно:"]
+            lines = [strings.t("sawtooth.cross_session_header", lang)]
             for c in cross[:5]:
                 lines.append(f"  • session={c.get('session_id') or '?'} event={c.get('event_id') or ''} :: "
                              f"{(c.get('snippet') or c.get('content') or '')[:160]}")

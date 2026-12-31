@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import pytest
 
-from weftctx import brief, mcp_server
+from weftctx import brief, mcp_server, strings
 from weftctx.config import PluginConfig
-from weftctx.core import MEMORY_ACCESS_HINT, MEMORY_ACCESS_HINT_SHORT
-from weftctx.sawtooth import SAWTOOTH_HINT
 from weftctx.tools import ContextTools
+
+MEMORY_ACCESS_HINT = strings.t("core.memory_access_hint", "en")
+MEMORY_ACCESS_HINT_SHORT = strings.t("core.memory_access_hint_short", "en")
+SAWTOOTH_HINT = strings.t("sawtooth.hint", "en")
 
 WIDE = "segment='all', session='all', agent='all'"
 BANNED = ("memory_recall", "mnemosyne")
@@ -65,18 +67,20 @@ def test_mcp_search_description_splits_the_search_scopes():
 
 
 def test_mcp_instructions_carry_the_wide_search_rule():
-    for text in (mcp_server.INSTRUCTIONS, mcp_server.OFFLINE_INSTRUCTIONS):
+    instructions = strings.t("mcp.instructions", "en")
+    offline = strings.t("mcp.offline_instructions", "en")
+    for text in (instructions, offline):
         assert WIDE in text
-        assert "не нашёл" in text
-    assert "k=10" in mcp_server.INSTRUCTIONS
-    assert "fetch_event(event_id, full=true)" in mcp_server.INSTRUCTIONS
+        assert "not found" in text
+    assert "k=10" in instructions
+    assert "fetch_event(event_id, full=true)" in instructions
     for word in BANNED:
-        assert word not in mcp_server.INSTRUCTIONS.lower()
-        assert word not in mcp_server.OFFLINE_INSTRUCTIONS.lower()
+        assert word not in instructions.lower()
+        assert word not in offline.lower()
 
 
 def test_mcp_instructions_first_line_stays_self_contained():
-    first = mcp_server.INSTRUCTIONS.splitlines()[0]
+    first = strings.t("mcp.instructions", "en").splitlines()[0]
 
     assert len(first) <= 512
     assert "context_search" in first and "memory_brief" in first
@@ -90,9 +94,9 @@ def test_startup_brief_carries_the_policy_note(tmp_path):
 
     text = brief.build(home, "claude_code", "sess-a04", "startup", "/work/proj", _config())
 
-    assert "НЕ говори «не нашёл»" in text
+    assert 'do NOT say "not found"' in text
     assert "context_search(query, segment='all', session='all', agent='all')" in text
-    assert brief.SEARCH_POLICY_NOTE in text  # verbatim, never clipped
+    assert strings.t("brief.search_policy_note", "en") in text  # verbatim, never clipped
     assert len(text) <= 4000  # the SessionStart additionalContextLimit (install.py)
     for word in BANNED:
         assert word not in text.lower()
@@ -104,8 +108,8 @@ def test_resume_and_compact_briefs_carry_the_policy_note(tmp_path):
     resume = brief.build(home, "claude_code", "sess-a04", "resume", "/work/proj", _config())
     compact = brief.build(home, "claude_code", "sess-a04", "compact", "/work/proj", _config())
 
-    assert brief.SEARCH_POLICY_NOTE in resume
-    assert brief.SEARCH_POLICY_NOTE in compact
+    assert strings.t("brief.search_policy_note", "en") in resume
+    assert strings.t("brief.search_policy_note", "en") in compact
 
 
 def test_the_policy_note_is_never_clipped(tmp_path):
@@ -114,7 +118,7 @@ def test_the_policy_note_is_never_clipped(tmp_path):
 
     text = brief.build(home, "claude_code", "sess-a04", "startup", "/work/proj", config)
 
-    assert brief.SEARCH_POLICY_NOTE in text
+    assert strings.t("brief.search_policy_note", "en") in text
     assert len(text) <= 800
 
 
@@ -131,6 +135,6 @@ def test_briefs_off_stay_off(tmp_path):
 @pytest.mark.parametrize("hint", [MEMORY_ACCESS_HINT_SHORT, MEMORY_ACCESS_HINT, SAWTOOTH_HINT])
 def test_hints_carry_the_wide_search_rule(hint):
     assert WIDE in hint
-    assert "не нашёл" in hint
+    assert "not found" in hint and "don't know" in hint
     for word in BANNED:
         assert word not in hint.lower()

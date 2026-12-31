@@ -22,11 +22,12 @@ from test_c10_producer import (
     _seed_indexed, _shutdown, _user,
 )
 from weftctx_plugin.weftctx.prepare_attach import PreparedPacket
-from weftctx_plugin.weftctx.sawtooth import (
-    PREFETCH_STALENESS_NOTE, RECALL_HEADER, TAIL_ONLY_FALLBACK_HINT,
-)
+from weftctx_plugin.weftctx import strings
 
-NOTE_TPL = "ответ обрезан; полную версию запроси по идентификатору события {}"
+PREFETCH_STALENESS_NOTE = strings.t("sawtooth.prefetch_staleness_note", "en")
+RECALL_HEADER = strings.t("sawtooth.recall_header", "en")
+TAIL_ONLY_FALLBACK_HINT = strings.t("sawtooth.tail_only_fallback_hint", "en")
+NOTE_TPL = "content truncated; request the full version by event id {}"
 # watermarks with room for a >8-candidate block inside the recall budget
 # (budget = min(max(0.05*H, 4000), (H-L)//2) = 2000 tokens here; the host
 # window is 20000 -- hard_max must stay <= window)

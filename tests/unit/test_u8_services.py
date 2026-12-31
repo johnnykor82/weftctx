@@ -23,7 +23,10 @@ from weftctx.config import PluginConfig
 from weftctx.core import WeftCore
 from weftctx.enrichment import LLMEnricher
 from weftctx.index import EmbeddingIndex
-from weftctx.mcp_server import NOTE_KEYWORD_ONLY, MemoryServer
+from weftctx import strings
+from weftctx.mcp_server import MemoryServer
+
+NOTE_KEYWORD_ONLY = strings.t("mcp.note_keyword_only", "en")
 from weftctx.router import ContextRouter
 from weftctx.store import ContextStore
 

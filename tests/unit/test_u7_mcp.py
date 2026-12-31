@@ -18,7 +18,7 @@ from typing import Any
 
 import pytest
 
-from weftctx import inbox, mcp_server
+from weftctx import inbox, mcp_server, strings
 from weftctx.config import PluginConfig
 from weftctx.core import WeftCore
 from weftctx.mcp_server import MemoryServer
@@ -32,7 +32,7 @@ SESSION = "sess-mcp"
 KEY = f"{AGENT}:{SESSION}"
 CWD = "/work/proj"
 OTHER_CWD = "/workspace-elsewhere"
-HEADER_FIRST = "Память WeftCtx подключена."
+HEADER_FIRST = "WeftCtx memory connected."
 
 
 @pytest.fixture(autouse=True)
@@ -217,7 +217,7 @@ def test_initialize_echoes_a_supported_protocol_version(make_home):
         assert result["serverInfo"]["name"] == "weftctx"
         assert isinstance(result["serverInfo"]["version"], str) and result["serverInfo"]["version"]
         assert result["capabilities"] == {"tools": {"listChanged": False}}
-        assert result["instructions"] == mcp_server.INSTRUCTIONS
+        assert result["instructions"] == strings.t("mcp.instructions", "en")
 
     unknown = {"jsonrpc": "2.0", "id": 3, "method": "initialize",
                "params": {"protocolVersion": "1999-01-01"}}
@@ -225,7 +225,7 @@ def test_initialize_echoes_a_supported_protocol_version(make_home):
 
 
 def test_instructions_are_self_contained_in_their_first_line():
-    first = mcp_server.INSTRUCTIONS.splitlines()[0]
+    first = strings.t("mcp.instructions", "en").splitlines()[0]
 
     assert len(first) <= 512
     assert "context_search" in first and "memory_brief" in first
@@ -363,7 +363,7 @@ def test_the_session_is_guessed_from_the_folder(make_home, monkeypatch):
     _call(server, "get_execution_state", {"_cwd": CWD})
     assert spy.calls[-1][2] == KEY
     texts = _texts(_call(server, "get_execution_state", {"_cwd": CWD}))
-    assert texts[1].startswith("Примечание: текущая сессия определена приблизительно")
+    assert texts[1].startswith("Note: the current session was guessed")
     assert KEY in texts[1] and CWD in texts[1]
 
     monkeypatch.setenv("CLAUDE_PROJECT_DIR", CWD)
@@ -380,8 +380,8 @@ def test_an_unknown_session_broadens_the_search(make_home):
     assert spy.calls[-1][1]["session"] == "all" and spy.calls[-1][1]["segment"] == "all"
     assert spy.calls[-1][1]["agent"] == "me"
     assert _texts(response)[1].startswith(
-        "Примечание: текущую сессию определить не удалось, поэтому показаны данные по всем "
-        "сессиям claude_code.")
+        "Note: the current session could not be determined, so data for "
+        "all claude_code sessions is shown.")
 
 
 # --------------------------------------------------------------- search scope
@@ -431,7 +431,7 @@ def test_an_unknown_session_searches_only_own_sessions(make_home):
 
     results = json.loads(_main(response))
     assert results and all(item["source"].startswith("claude_code · ") for item in results)
-    assert "Примечание: текущую сессию определить не удалось" in _texts(response)[1]
+    assert "Note: the current session could not be determined" in _texts(response)[1]
 
 
 @pytest.mark.parametrize("name", sorted(mcp_server.SESSION_TOOLS))
@@ -439,8 +439,8 @@ def test_session_scoped_tools_say_the_session_is_unknown(make_home, name):
     response = _call(make_home().server(), name, {"_cwd": OTHER_CWD})
 
     assert response["result"]["isError"] is True
-    assert _main(response) == (f"Текущая сессия не определена, поэтому {name} недоступен. "
-                               f"Используйте context_search(query, agent=\"me\").")
+    assert _main(response) == (f"The current session is not determined, so {name} is unavailable. "
+                               f"Use context_search(query, agent=\"me\").")
 
 
 # --------------------------------------------------------------- answer limit
@@ -460,9 +460,9 @@ def test_a_long_result_list_is_trimmed_with_a_note(make_home):
     results = json.loads(main)
     assert isinstance(results, list) and 0 < len(results) < 40
     assert len(main) <= mcp_server.ANSWER_MAX_CHARS
-    assert notes == [f"Ответ сокращён до {len(results)} из 40 результатов, чтобы уложиться "
-                     f"в предел ответа (~8 000 токенов). Уменьшите k или смотрите записи по "
-                     f"одной через fetch_event(event_id)."]
+    assert notes == [f"The answer was shortened to {len(results)} of 40 results to fit the "
+                     f"response limit (~8,000 tokens). Reduce k or view records one at a "
+                     f"time via fetch_event(event_id)."]
 
 
 def test_a_long_record_is_shortened_instead_of_cut(make_home):
@@ -485,8 +485,8 @@ def test_a_long_record_is_shortened_instead_of_cut(make_home):
     assert payload["content"] == "z" * len(payload["content"])
     assert len(payload["content"]) < 60000
     assert payload["_estimated_tokens"] == len(payload["content"]) // 4
-    assert notes == [f"Содержимое записи сокращено до {len(payload['content'])} из 60000 "
-                     f"символов, чтобы уложиться в предел ответа."]
+    assert notes == [f"The record's content was shortened to {len(payload['content'])} of 60000 "
+                     f"characters to fit the response limit."]
 
 
 def test_recent_turns_keep_the_newest_end_when_too_long(make_home):
@@ -508,8 +508,8 @@ def test_recent_turns_keep_the_newest_end_when_too_long(make_home):
     assert events[-1]["content"] == "read them all"
     omitted = turns[0]["omitted_events"]
     assert omitted > 0
-    assert notes[0].startswith("Ответ сокращён до последних 1 из 2 записей")
-    assert f"пропущено {omitted} событий после сообщения пользователя" in notes[0]
+    assert notes[0].startswith("The answer was shortened to the last 1 of 2 records")
+    assert f"the earliest of them omits {omitted} events after the user message" in notes[0]
 
 
 # --------------------------------------------------------------- checkpoint
@@ -533,8 +533,8 @@ def test_the_checkpoint_rides_on_the_last_block(make_home):
 
     texts = _texts(_call(server, "context_search", {"query": "parser", "_session": SESSION}))
 
-    assert texts[-1].startswith("[CHECKPOINT] Это 5-й вызов памяти подряд")
-    assert "Текущая цель: «write the parser»." in texts[-1]
+    assert texts[-1].startswith("[CHECKPOINT] This is memory call #5 in a row")
+    assert 'Current goal: "write the parser".' in texts[-1]
 
 
 def test_a_user_message_stops_the_checkpoint(make_home):
@@ -573,9 +573,9 @@ def test_the_brief_shows_the_current_session(make_home):
     main = _main(_call(server, "memory_brief", {"_session": SESSION}))
 
     assert main.startswith(HEADER_FIRST)
-    assert "Справка о текущей сессии." in main
-    assert "Цель сессии: refactor the store" in main
-    assert "Справка после сжатия контекста." not in main
+    assert "Brief on the current session." in main
+    assert "Session goal: refactor the store" in main
+    assert "Brief after context compaction." not in main
 
 
 def test_the_start_brief_lists_a_previous_session(make_home):
@@ -587,8 +587,8 @@ def test_the_start_brief_lists_a_previous_session(make_home):
     main = _main(_call(server, "memory_brief", {"kind": "start", "_session": SESSION,
                                                 "_cwd": CWD}))
 
-    assert "Прошлые сессии claude_code в этой папке:" in main
-    assert "остановились на: «older work is done»" in main
+    assert "Past sessions of claude_code in this folder:" in main
+    assert 'stopped at: "older work is done"' in main
 
 
 def test_the_brief_works_when_automatic_briefs_are_off(make_home):
@@ -599,8 +599,8 @@ def test_the_brief_works_when_automatic_briefs_are_off(make_home):
 
     main = _main(_call(server, "memory_brief", {"_session": SESSION}))
 
-    assert "Справка о текущей сессии." in main
-    assert "Цель сессии: refactor the store" in main
+    assert "Brief on the current session." in main
+    assert "Session goal: refactor the store" in main
 
 
 def test_the_brief_of_an_unknown_session_is_the_start_brief(make_home):
@@ -611,10 +611,10 @@ def test_the_brief_of_an_unknown_session_is_the_start_brief(make_home):
     response = _call(server, "memory_brief", {"kind": "current", "_cwd": OTHER_CWD})
 
     main, *notes = _texts(response)
-    assert "Справка о текущей сессии." not in main
-    assert "остановились на: «older work is done»" in main
-    assert notes == ["Примечание: текущую сессию определить не удалось, поэтому показаны "
-                     "данные по всем сессиям claude_code."]
+    assert "Brief on the current session." not in main
+    assert 'stopped at: "older work is done"' in main
+    assert notes == ["Note: the current session could not be determined, so data for "
+                     "all claude_code sessions is shown."]
 
 
 # --------------------------------------------------------------- state
@@ -792,7 +792,7 @@ def test_the_command_serves_the_protocol_and_keeps_stdout_clean(tmp_path):
     assert result.returncode == 0, result.stderr
     frames = [json.loads(line) for line in result.stdout.splitlines()]
     assert [frame["id"] for frame in frames] == [1, 2, 3]
-    assert frames[0]["result"]["instructions"] == mcp_server.INSTRUCTIONS
+    assert frames[0]["result"]["instructions"] == strings.t("mcp.instructions", "en")
     assert len(frames[1]["result"]["tools"]) == 8
     brief = frames[2]["result"]["content"][0]["text"]
     assert brief.splitlines()[0].startswith(HEADER_FIRST)

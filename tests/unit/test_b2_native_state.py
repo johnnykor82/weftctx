@@ -134,9 +134,9 @@ def test_trusted_uid_freezes_state_header_facts_not_instructions(tmp_path):
     headed = [s for s in sent if MARKER in _body(s)]
     assert headed, "no trusted-UID turn got a TURN STATE header"
     body = _body(headed[-1])
-    assert "НЕ инструкции" in body  # clearly marked facts, not instructions
+    assert "NOT instructions" in body  # clearly marked facts, not instructions
     # a LIVE state field is frozen from _current_state at render time (turn_count always present)
-    assert "ход " in body
+    assert "\nturn " in body  # the "turn N" line right under the header
     # header precedes the original user text (original stays last) within the headed message
     hdr_msg = next(m for m in headed[-1] if MARKER in _body([m]))
     content = hdr_msg["content"]

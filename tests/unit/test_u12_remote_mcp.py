@@ -14,7 +14,7 @@ import sys
 import pytest
 import yaml
 
-from weftctx import inbox, install as install_cmd, mcp_server, remote, setup as setup_cmd, transfer
+from weftctx import inbox, install as install_cmd, mcp_server, remote, setup as setup_cmd, strings, transfer
 from weftctx import config as config_module
 from weftctx.cli import _version
 from weftctx.config import PluginConfig
@@ -193,7 +193,7 @@ def test_the_laptop_relays_the_server_and_its_search_finds_the_laptops_event(
     ], server, laptop)
 
     assert [frame["id"] for frame in frames] == [1, 2, 3]
-    assert frames[0]["result"]["instructions"] == mcp_server.INSTRUCTIONS
+    assert frames[0]["result"]["instructions"] == strings.t("mcp.instructions", "en")
     assert len(frames[1]["result"]["tools"]) == 8
     result = frames[2]["result"]
     assert result["isError"] is False
@@ -204,7 +204,7 @@ def test_the_laptop_relays_the_server_and_its_search_finds_the_laptops_event(
     assert not (laptop / "db").exists()
 
 
-def test_a_child_that_fails_at_start_is_answered_with_the_russian_error(tmp_path):
+def test_a_child_that_fails_at_start_is_answered_with_the_offline_error(tmp_path):
     server, laptop = _server_home(tmp_path), _laptop_home(tmp_path)
 
     def dead_child(config, args):
@@ -221,12 +221,12 @@ def test_a_child_that_fails_at_start_is_answered_with_the_russian_error(tmp_path
     ], server, laptop, spawn=dead_child)
 
     assert [frame["id"] for frame in frames] == [1, 2, 3, 4]   # no id left hanging
-    assert "недоступна" in frames[0]["result"]["instructions"]
+    assert "is unavailable" in frames[0]["result"]["instructions"]
     assert frames[0]["result"]["serverInfo"]["name"] == "weftctx"
     assert len(frames[1]["result"]["tools"]) == 8
     for frame in frames[2:]:
         assert frame["result"]["isError"] is True
-        assert _text_of(frame) == mcp_server.TOOL_UNAVAILABLE
+        assert _text_of(frame) == strings.t("mcp.tool_unavailable", "en")
 
 
 def test_a_child_that_dies_mid_session_answers_the_waiting_request(tmp_path):
@@ -255,7 +255,7 @@ def test_a_child_that_dies_mid_session_answers_the_waiting_request(tmp_path):
     assert sorted(by_id) == [1, 2, 3]
     assert by_id[1]["result"] == {"ok": True}
     assert by_id[2]["result"]["isError"] is True
-    assert _text_of(by_id[2]) == mcp_server.TOOL_UNAVAILABLE
+    assert _text_of(by_id[2]) == strings.t("mcp.tool_unavailable", "en")
     assert len(by_id[3]["result"]["tools"]) == 8
 
 
@@ -344,8 +344,9 @@ def test_a_failed_brief_is_one_short_line_and_the_hook_exits_zero(tmp_path, monk
 
     frames = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
     assert len(frames) == 1
-    assert frames[0]["hookSpecificOutput"]["additionalContext"] == inbox.OFFLINE_BRIEF
-    assert "сохраняются и уйдут на сервер позже" in inbox.OFFLINE_BRIEF
+    assert (frames[0]["hookSpecificOutput"]["additionalContext"]
+            == strings.t("inbox.offline_brief", "en"))
+    assert "will reach the server later" in strings.t("inbox.offline_brief", "en")
     assert (laptop / "inbox" / AGENT / f"{NEW_SESSION}.jsonl").exists()
     log = (laptop / "logs" / "hooks.log").read_text(encoding="utf-8")
     assert "server brief failed" in log

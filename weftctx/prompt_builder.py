@@ -4,6 +4,7 @@ import copy
 import tiktoken
 from typing import List, Dict, Any, Optional
 
+from . import strings
 from .config import DEFAULT_CONFIG
 
 logger = logging.getLogger(__name__)
@@ -111,6 +112,7 @@ class PromptBuilder:
         memory_access_hint: Optional[str] = None,
         checkpoint_block: Optional[str] = None,
         cross_session_candidates: Optional[List[Dict[str, Any]]] = None,
+        lang: str = "en",
     ) -> List[Dict[str, Any]]:
         """
         Assembles the final message list.
@@ -316,7 +318,7 @@ class PromptBuilder:
             system_content_parts.append(system_prompt_override)
         if memory_access_hint:
             system_content_parts.append(memory_access_hint)
-        trail_block = self._format_goal_trail(goal_trail)
+        trail_block = self._format_goal_trail(goal_trail, lang)
         if trail_block:
             system_content_parts.append(trail_block)
         system_content_parts.append(f"[EXECUTION STATE]\n{state_json_str}")
@@ -329,9 +331,7 @@ class PromptBuilder:
         if cross_session_candidates:
             lines = [
                 "[CROSS-SESSION CANDIDATES]",
-                "Эти прошлые сессии похожи на текущий запрос — возможно, "
-                "они уже содержат ответ. Посмотри через context_search("
-                "query, session='all') если релевантно:",
+                strings.t("prompt_builder.cross_session_intro", lang),
             ]
             for c in cross_session_candidates[:5]:
                 sid = c.get("session_id") or "?"
@@ -396,18 +396,20 @@ class PromptBuilder:
 
         return final_messages
 
-    def _format_goal_trail(self, trail: Optional[List[Dict[str, Any]]]) -> Optional[str]:
+    def _format_goal_trail(self, trail: Optional[List[Dict[str, Any]]],
+                           lang: str = "en") -> Optional[str]:
         """Render the [GOAL TRAIL] block from the last N unique goals.
         Returns None when trail is empty so build() can skip the block."""
         if not trail:
             return None
-        lines = ["[GOAL TRAIL] (последние цели сессии)"]
+        lines = [strings.t("prompt_builder.goal_trail_header", lang)]
         for i, item in enumerate(trail):
             ts = (item.get("timestamp") or "")[:16].replace("T", " ")
             goal = (item.get("goal") or "").strip()
             if not goal:
                 continue
-            marker = "  ← текущая" if i == len(trail) - 1 else ""
+            marker = (strings.t("prompt_builder.goal_trail_current", lang)
+                      if i == len(trail) - 1 else "")
             lines.append(f"  • {ts} — {goal}{marker}")
         if len(lines) == 1:
             return None

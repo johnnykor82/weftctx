@@ -22,7 +22,9 @@ from test_dedup_context_cycle import (
 from weftctx_plugin.config import PluginConfig
 from weftctx_plugin.weftctx import router as _router
 from weftctx_plugin.weftctx.core import WeftCore
-from weftctx_plugin.weftctx.sawtooth import RECALL_HEADER
+from weftctx_plugin.weftctx import strings
+
+RECALL_HEADER = strings.t("sawtooth.recall_header", "en")
 
 WINDOW_BIG = 850_000
 MARKS_BIG = {"window": WINDOW_BIG, "high": 700_000, "low": 280_000, "hard": 800_000}

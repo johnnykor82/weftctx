@@ -16,6 +16,7 @@ Harnesses are reused (test_recall_tool_truncation for the engine-level unit
 shape, test_c6a_reuse_rebuild for the native DummyHost integration).
 """
 import json
+import re
 
 import pytest
 
@@ -144,7 +145,7 @@ def test_cap_zero_byte_identical(cleanup, tmp_path):
              _cand("tool_output", "ev_o", "O" * 1200)]
     # explicit 0 pinned: the built-in default is the production cap since 0.9.0
     out = _block(cleanup, tmp_path, cands, context_tool_output_max_chars=0)
-    assert "ответ обрезан" not in out
+    assert "content truncated" not in out
     for c in cands:
         assert f"[{c.type} id={c.event_id}] {c.content}" in out
 
@@ -158,7 +159,7 @@ def test_cap_n_caps_tool_types_only(cleanup, tmp_path):
     # several tool candidates -- each capped separately, verbatim note + event id
     assert "[tool_call id=ev_c] " + "C" * 500 + "\n" + NOTE_TPL.format("ev_c") in out
     assert "[tool_output id=ev_o] " + "O" * 500 + "\n" + NOTE_TPL.format("ev_o") in out
-    assert out.count("ответ обрезан") == 2
+    assert out.count("content truncated") == 2
     assert "C" * 501 not in out and "O" * 501 not in out
     # user/assistant stay full
     assert "U" * 1200 in out and "A" * 1200 in out
@@ -168,7 +169,7 @@ def test_cap_n_caps_tool_types_only(cleanup, tmp_path):
 def test_cap_boundary_around_n(cleanup, tmp_path, length, has_note):
     out = _block(cleanup, tmp_path, [_cand("tool_output", "ev_t", "T" * length)],
                  name=f"b{length}", context_tool_output_max_chars=500)
-    assert ("ответ обрезан" in out) is has_note
+    assert ("content truncated" in out) is has_note
     if has_note:
         assert "[tool_output id=ev_t] " + "T" * 500 + "\n" + NOTE_TPL.format("ev_t") in out
     else:
@@ -179,7 +180,7 @@ def test_cap_other_types_never_capped(cleanup, tmp_path):
     # a non-tool, non-chat type (whatever the store carries) is not capped either
     out = _block(cleanup, tmp_path, [_cand("summary", "ev_s", "S" * 1200)],
                  context_tool_output_max_chars=500)
-    assert "S" * 1200 in out and "ответ обрезан" not in out
+    assert "S" * 1200 in out and "content truncated" not in out
 
 
 def test_cap_tail_seed_untouched(cleanup, tmp_path):
@@ -243,7 +244,12 @@ def test_rebuild_retrieved_context_identical_across_modes(cleanup, tmp_path):
         if mode == "prefetch":
             # the rebuild site consulted NOTHING (the packet path is gone from it)
             assert _prefetch_traces(host.engine) == []
-        retrieved[mode] = p1["content"].split("[RETRIEVED CONTEXT]", 1)[1]
+        # A host-message event id is a random per-engine nonce (make_event_id
+        # identity), so it is normalised out of the comparison — the seeded
+        # ev_marker id stays verbatim. Without this the blocks can never be
+        # equal once the user message itself is a rendered chunk.
+        retrieved[mode] = re.sub(r"id=[0-9a-f]{64}", "id=<nonce>",
+                                 p1["content"].split("[RETRIEVED CONTEXT]", 1)[1])
     assert retrieved["shadow"] == retrieved["inline"] == retrieved["prefetch"]
 
 

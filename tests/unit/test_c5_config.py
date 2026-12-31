@@ -493,5 +493,8 @@ def test_golden_explicit_c_off_matches_baseline(baseline, tmp_path):
     the B-on case is covered by tail_on above and the independence unit tests)."""
     result = run_golden_scenario(
         tmp_path / "explicit", tail_state=False,
-        extra_values={"context_prepare_mode_text": "inline"})
+        # The baseline fixture was captured in the RU era; SPEC-WEFTCTX-11
+        # made `en` the default prompt language, so the byte-identity
+        # comparison pins the language the baseline has.
+        extra_values={"context_prepare_mode_text": "inline", "prompt_language": "ru"})
     _assert_capture_same(baseline["runs"]["tail_off"], result, "golden explicit C-off")

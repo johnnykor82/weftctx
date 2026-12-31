@@ -15,9 +15,10 @@ from weftctx_plugin.weftctx.prepare_attach import (
     PreparedPacket, SourceMode, SourceSnapshot,
 )
 from weftctx_plugin.weftctx.router import RetrievalCandidate
-from weftctx_plugin.weftctx.sawtooth import (
-    PREFETCH_STALENESS_NOTE, RECALL_HEADER,
-)
+from weftctx_plugin.weftctx import strings
+
+PREFETCH_STALENESS_NOTE = strings.t("sawtooth.prefetch_staleness_note", "en")
+RECALL_HEADER = strings.t("sawtooth.recall_header", "en")
 
 WINDOW = 500000
 MARKS = {"window": WINDOW, "high": 400000, "low": 160000, "hard": 425000}

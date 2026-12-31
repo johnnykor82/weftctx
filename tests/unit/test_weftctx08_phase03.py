@@ -20,9 +20,10 @@ from test_c6a_reuse_rebuild import (
 )
 from test_f4_topic import _host as _topic_f4_host, _turns
 from test_recall_tool_truncation import _cand
-from weftctx_plugin.weftctx.sawtooth import (
-    PREFETCH_STALENESS_NOTE, TAIL_ONLY_FALLBACK_HINT,
-)
+from weftctx_plugin.weftctx import strings
+
+PREFETCH_STALENESS_NOTE = strings.t("sawtooth.prefetch_staleness_note", "en")
+TAIL_ONLY_FALLBACK_HINT = strings.t("sawtooth.tail_only_fallback_hint", "en")
 
 @pytest.fixture
 def cleanup():
