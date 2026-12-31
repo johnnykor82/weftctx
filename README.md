@@ -270,6 +270,19 @@ assembly:
 
 **Upgrading from Hermes-Mneme (the former name):** since 0.8.1 the plugin is called **weftctx**: the directory is `~/.hermes/plugins/weftctx`, the config uses `context.engine: weftctx`, and `plugins.enabled` contains `weftctx` instead of `hermes-mneme`. Simplest path: back up `db/plugin.db` (SQLite `.backup`), then `hermes plugins install johnnykor82/weftctx --enable` (or rename the old directory and update the two config keys), restart, and check that the engine loaded. Pre-rename installs (directory `hermes-mneme`, `context.engine: hermes-mneme`) keep working — the engine still recognizes the old name — but new installs and updates go under `weftctx`. Database changes only add tables and fields; the old version keeps working with the upgraded database. **Upgrade the Hermes plugin to 0.7 before Claude Code or Codex write into the same database:** 0.6.2 can take over another agent's conversation after a restart. Pre-0.6 flat key names still work with a warning; they will be removed in a later version.
 
+### Multiple Hermes profiles
+
+Hermes profiles (`default` plus `profiles/<name>` inside one `~/.hermes` home) each install the plugin into their own directory. Compatibility verified on 30.12.2026 in a sandbox (issue #6):
+
+| situation | result |
+|---|---|
+| Two profiles with identical fresh copies of the plugin | works — upstream Hermes folds identical copies into one workspace member ([`b172af8`](https://github.com/NousResearch/hermes-agent/commit/b172af8fb4e1a526b62827bdcadf8929da1c072f), `pm/workspace.py`, `_fold_identical_copies`) |
+| `config.yaml` differs (even a single number), or one profile has its own `db/` folder (even empty) | `uv lock` fails with `Two workspace members are both named weftctx`; enable is refused |
+| Different plugin versions in the two profiles | a clear refusal; the plugin stays disabled (no mixing of environments) |
+| `config.yaml` is a symlink to one shared file for both profiles | works |
+
+**Temporary recommendation:** keep one active profile per installation until upstream excludes per-profile data (`config.yaml`, `db/`) from the build-inputs digest, or the data moves out of the plugin directory. The digest walks the plugin tree and does not exclude `config.yaml` and the `db/` directory, so any difference between the two copies breaks the lock. Two independent `HERMES_HOME` homes do not conflict — the real scenario is profiles inside one home (`default` plus `profiles/<name>`).
+
 ## Other agents
 
 The core (`weftctx/`) does not import any agent's code. A full adapter maps the agent's events to a small API (`select_context` before each model call, `on_turn_complete` after a turn, `update_from_response` with usage); a memory-only agent needs only a host module in `weftctx/hosts/` that turns its hook events into common events. See the [adapter contract](docs/WEFTCTX_HOST_ADAPTER_CONTRACT.md) (in Russian) and the minimal [dummy adapter](adapters/dummy.py); the shared test suite in `tests/conformance/` runs on every host. More: [architecture](docs/architecture.md), [memory retrieval](docs/memory-retrieval.md), [development](docs/development.md).
