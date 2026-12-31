@@ -14,6 +14,7 @@ import importlib.util
 import os
 import pathlib
 import sys
+import tempfile
 import types
 from typing import Any, Dict, Optional
 
@@ -21,6 +22,10 @@ _PLUGIN_DIR = pathlib.Path(__file__).resolve().parent.parent
 # Pre-0.6 tests describe the legacy assembly; sawtooth tests set the mode explicitly
 # (explicit config beats the environment).
 os.environ.setdefault("WEFTCTX_ASSEMBLY_MODE", "legacy")
+# SPEC-WEFTCTX-12: the data home defaults to ~/.weftctx (outside the plugin
+# tree). Keep the whole test session off the developer's live home: point
+# WEFTCTX_HOME at a private temp dir before any weftctx module is imported.
+os.environ["WEFTCTX_HOME"] = tempfile.mkdtemp(prefix="weftctx-pytest-home-")
 _PKG_NAME = "weftctx_plugin"
 
 
