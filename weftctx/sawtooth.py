@@ -2097,8 +2097,15 @@ class SawtoothAssembler:
         # retrieval (the background variant A is phase 03), so the hint marks an
         # EMPTY retrieval result, and OFF/INLINE/SHADOW never reach this branch.
         decision = getattr(self, "_current_prepare_decision", None)
+        # WEFTCTX-08 REQ-08-05 (AC-08-05, variant B): the tail-only fallback hint is
+        # computed but NOT charged into memory_estimate -- otherwise PREFETCH carries
+        # an extra ~62 tokens against INLINE and the [TOPIC HISTORY] budget diverges
+        # per mode. The hint is inserted back at the same position after the topic
+        # block, so the rendered bytes of a PREFETCH rebuild stay unchanged.
+        fallback_hint = ""
+        hint_pos = len(parts)
         if decision is not None and decision.mode is AssemblyMode.PREFETCH and not candidates:
-            parts = parts + [strings.t("sawtooth.tail_only_fallback_hint", self._lang())]
+            fallback_hint = strings.t("sawtooth.tail_only_fallback_hint", self._lang())
         # The deferred apply rebuilds from turn N's retrieval at turn N+1: mark
         # the lag next to [RETRIEVED CONTEXT] (REQ-08-05.2, invariant 8).
         staleness_note = (strings.t("sawtooth.prefetch_staleness_note", self._lang())
@@ -2136,6 +2143,9 @@ class SawtoothAssembler:
             if history:
                 parts = parts + [history]
             topic_info["history_turns"] = len(plan["history_turns"])
+        # Restore the uncharged hint at its original position: [.., hint, history].
+        if fallback_hint:
+            parts.insert(hint_pos, fallback_hint)
         seed, seed_keys = host_messages[start:], keys[start:]
         t_tokens = sum(self.tokens(k, m) for k, m in zip(tok_keys[start:], seed))
         p1, loss, p1_used = self._memory_block(parts, candidates, seed, r_budget,
