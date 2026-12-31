@@ -254,3 +254,16 @@ def test_offline_brief_reads_the_language_from_config_yaml(tmp_path):
         "WeftCtx memory on the server is unavailable")
     (home / "config.yaml").write_text("prompts: {language: ru}\n", encoding="utf-8")
     assert inbox._offline_brief(str(home)).startswith("Память WeftCtx на сервере")
+
+
+def test_hook_path_warns_on_unknown_prompt_language(tmp_path, caplog):
+    """The hook path falls back to `en` with a warning too, like the main
+    path (strings.prompt_lang / PluginConfig) — the value is not echoed."""
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "config.yaml").write_text("prompt_language: fr\n", encoding="utf-8")
+    with caplog.at_level(logging.WARNING):
+        assert inbox._offline_brief(str(home)).startswith(
+            "WeftCtx memory on the server is unavailable")
+    assert "prompt_language" in caplog.text
+    assert "fr" not in caplog.text

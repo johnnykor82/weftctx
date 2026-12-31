@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import logging
 import os
 import re
 import subprocess
@@ -34,6 +35,7 @@ REMOTE_BRIEF_TIMEOUT = 4.0
 # import yaml or the config module just to learn whether this machine keeps the
 # memory itself. Cached per process (a hook process handles one event anyway).
 _REMOTE_SETTINGS: Dict[str, Dict[str, Any]] = {}
+_log = logging.getLogger(__name__)
 
 
 def home() -> str:
@@ -242,9 +244,10 @@ def _prompt_lang(home_dir: str) -> str:
     The hook path stays stdlib-only (no yaml, no config module — the same
     rule as ``remote_settings``), so the value is scanned, not parsed: the
     ``prompts.language`` group (block or flow style) and the flat legacy name
-    are understood. Missing, unreadable or unknown → the default ``en``.
-    Environment overrides are not seen here — the hook reads config.yaml
-    directly, exactly like ``laptop_mode`` does.
+    are understood. Missing or unreadable → the default ``en``; an unknown
+    value → ``en`` plus a warning, same as the main path (``strings``/
+    ``PluginConfig``). Environment overrides are not seen here — the hook
+    reads config.yaml directly, exactly like ``laptop_mode`` does.
     """
     try:
         with open(os.path.join(home_dir, "config.yaml"), "r", encoding="utf-8") as handle:
@@ -273,6 +276,8 @@ def _prompt_lang(home_dir: str) -> str:
             continue
         if in_prompts and stripped.startswith("language:"):
             value = stripped[len("language:"):].strip().strip("\"'")
+    if value and value not in strings.LANGUAGES:
+        _log.warning("prompt_language: unknown value, using 'en'")
     return value if value in strings.LANGUAGES else strings.DEFAULT_LANG
 
 
