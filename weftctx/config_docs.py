@@ -187,6 +187,12 @@ GROUP_TITLES = {
         "этот процесс выполняет одновременно; у реранкера при этом свой "
         "машино-широкий предел (retrieval.reranker.global_max_parallel).",
     ),
+    "prompts": (
+        "Язык текстов для агента",
+        "На каким языке плагин пишет агенту: правило поиска, brief-справки, "
+        "подсказки памяти, MCP-инструкции. Влияет на поведение — меняет текст "
+        "промпта; на результаты поиска не влияет.",
+    ),
 }
 
 DESCRIPTIONS = {
@@ -1071,6 +1077,15 @@ assistant не обрезаются; tail/seed-сообщения вне [WEFTCT
     "topic.switch_min_tokens": """\
 Для early_rebuild = threshold: досрочная пересборка только если промпт
 не меньше этого числа токенов. 0 — нижняя отметка L.""",
+
+    "prompts.language": """\
+Язык agent-facing текстов плагина: правило поиска (policy), brief-справки
+сессии, подсказки [MEMORY ACCESS]/[CHECKPOINT], MCP-инструкции и служебные
+пометки в промпте. «en» (по умолчанию) — английские тексты; «ru» — прежние
+русские строки (как в v0.9.0). Влияет на поведение: меняет текст, который
+видит модель. Вывод CLI (setup/doctor/install) и русские ключевые слова
+классификации не переводятся. Неизвестное значение → «en» и предупреждение
+в журнале.""",
 }
 
 # English documentation, parallel to GROUP_TITLES / DESCRIPTIONS above.
@@ -1252,6 +1267,12 @@ GROUP_TITLES_EN = {
         "talk to it over stdio. Here you configure how many requests that "
         "process handles at once; the reranker has its own machine-wide "
         "limit (retrieval.reranker.global_max_parallel).",
+    ),
+    "prompts": (
+        "Language of the agent-facing texts",
+        "The language the plugin writes to the agent: the search policy, "
+        "session briefs, memory hints and MCP instructions. Affects behavior "
+        "— it changes the prompt text; it does not change search results.",
     ),
 }
 
@@ -2249,4 +2270,13 @@ costs one full cache write).""",
     "topic.switch_min_tokens": """\
 For early_rebuild = threshold: an early rebuild only if the prompt is at
 least this many tokens. 0 — the low watermark L.""",
+
+    "prompts.language": """\
+The language of the plugin's agent-facing texts: the search policy, session
+briefs, the [MEMORY ACCESS]/[CHECKPOINT] hints, MCP instructions and the
+service notes in the prompt. “en” (default) — English texts; “ru” — the
+previous Russian strings (as in v0.9.0). Affects behavior: it changes the
+text the model sees. CLI output (setup/doctor/install) and the Russian
+classification keywords are not translated. An unknown value → “en” and a
+warning in the log.""",
 }

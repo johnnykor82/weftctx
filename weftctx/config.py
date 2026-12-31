@@ -346,6 +346,16 @@ DEFAULT_CONFIG = {
         "context_search", "fetch_event", "expand_context",
         "list_segments", "get_goal_history",
     ],
+
+    # Prompt language for agent-facing texts (SPEC-WEFTCTX-11 §5.5).
+    # RU: Язык текстов, которые плагин пишет агенту: правило поиска (policy),
+    #     brief-справки, подсказки [MEMORY ACCESS]/[CHECKPOINT], MCP-инструкции
+    #     и служебные пометки в промпте. "en" (default) — английские тексты;
+    #     "ru" — прежние русские строки (v0.9.0). Влияет на поведение: меняет
+    #     текст промпта. Вывод CLI (setup/doctor/install) и русские ключевые
+    #     слова классификации не переводятся. Неизвестное значение → "en" +
+    #     предупреждение в журнал.
+    "prompt_language": "en",
 }
 
 # User-facing name of every registry key: config.yaml is written in groups
@@ -493,6 +503,7 @@ KEY_PATHS: Dict[str, str] = {
     "topic_history_enabled": "topic.history_enabled",
     "topic_early_rebuild": "topic.early_rebuild",
     "topic_switch_min_tokens": "topic.switch_min_tokens",
+    "prompt_language": "prompts.language",
 }
 # Internal keys: real registry keys, but deliberately absent from
 # config.yaml.example (not user-facing tuning).
@@ -513,6 +524,8 @@ CHOICES: Dict[str, tuple] = {
     # SPEC-WEFTCTX-05 C5: режим prepare. Unknown → warning, НЕ crash (gate note 1).
     # mode_text: unknown → default inline (legacy).
     "context_prepare_mode_text": ("inline", "shadow", "prefetch", "off"),
+    # SPEC-WEFTCTX-11 §5.5: язык agent-facing текстов. Unknown → "en" + warning.
+    "prompt_language": ("en", "ru"),
 }
 PATH_KEYS: Dict[str, str] = {path: key for key, path in KEY_PATHS.items()}
 # Flat names accepted in config.yaml for backward compatibility (removal: v0.7).

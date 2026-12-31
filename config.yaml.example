@@ -2559,3 +2559,36 @@ mcp:
   # По умолчанию: 10. Старое имя: mcp_max_parallel.
   # Default: 10. Legacy key name: mcp_max_parallel.
   max_parallel: 10
+
+# ============================================================================
+# Язык текстов для агента (prompts)
+# На каким языке плагин пишет агенту: правило поиска, brief-справки, подсказки
+# памяти, MCP-инструкции. Влияет на поведение — меняет текст промпта; на
+# результаты поиска не влияет.
+#
+# Language of the agent-facing texts (prompts)
+# The language the plugin writes to the agent: the search policy, session
+# briefs, memory hints and MCP instructions. Affects behavior — it changes the
+# prompt text; it does not change search results.
+# ============================================================================
+prompts:
+
+  # Язык agent-facing текстов плагина: правило поиска (policy), brief-справки
+  # сессии, подсказки [MEMORY ACCESS]/[CHECKPOINT], MCP-инструкции и служебные
+  # пометки в промпте. «en» (по умолчанию) — английские тексты; «ru» — прежние
+  # русские строки (как в v0.9.0). Влияет на поведение: меняет текст, который
+  # видит модель. Вывод CLI (setup/doctor/install) и русские ключевые слова
+  # классификации не переводятся. Неизвестное значение → «en» и предупреждение
+  # в журнале.
+  #
+  # The language of the plugin's agent-facing texts: the search policy, session
+  # briefs, the [MEMORY ACCESS]/[CHECKPOINT] hints, MCP instructions and the
+  # service notes in the prompt. “en” (default) — English texts; “ru” — the
+  # previous Russian strings (as in v0.9.0). Affects behavior: it changes the
+  # text the model sees. CLI output (setup/doctor/install) and the Russian
+  # classification keywords are not translated. An unknown value → “en” and a
+  # warning in the log.
+  #
+  # По умолчанию: "en". Старое имя: prompt_language.
+  # Default: "en". Legacy key name: prompt_language.
+  language: "en"

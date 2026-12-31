@@ -123,6 +123,28 @@ Independence and rollback: `layout.tail_state` (phase B) is independent of all C
 
 Migration/read: configs written before C5 carry no `context_prepare.*` keys and resolve to the defaults above (= legacy inline behaviour); old configs, unknown values and old hosts all fall back to the safe legacy path. Values are read from the usual `PLUGIN_DIR/config.yaml` → `~/.weftctx/config.yaml` chain with the standard `WEFTCTX_<KEY>` / `HERMES_CTX_<KEY>` environment overrides; enum/int/bool validation happens at load time (invalid → warning + default, never a crash).
 
+## Prompt language (`prompts.language`, SPEC-WEFTCTX-11 §5.5)
+
+The language of the plugin's agent-facing texts: the search-policy section,
+session briefs (SessionStart/resume/compact), the `[MEMORY ACCESS]` and
+`[CHECKPOINT]` hints, MCP `initialize` instructions, the offline/relay
+messages and the service notes inside the prompt (`[WEFTCTX TURN …]`,
+`[TOPIC HISTORY]`, truncation notes).
+
+| YAML key | Type | Default | Validation |
+|---|---|---|---|
+| `prompts.language` | str | `en` | enum `en\|ru`; missing or unknown → `en` + warning (no crash) |
+
+`en` renders the English texts; `ru` restores the Russian strings v0.9.0
+shipped. The legacy flat name `prompt_language` and the environment variable
+`WEFTCTX_PROMPT_LANGUAGE` also work. The language is read where a text is
+built, so a config change applies to the next build — but a host that freezes
+its prompt prefix per session (Hermes renders the policy section once) keeps
+the language it started with until the session ends. This key affects
+behavior: it changes the text the model sees, not the search results. Not
+translated: the CLI/doctor/setup/install output and the Russian classification
+keywords. The English translations are based on PR #10 by @wahidsaleemi.
+
 ## Hermes Main Config
 
 In `~/.hermes/config.yaml`, activate the plugin:
