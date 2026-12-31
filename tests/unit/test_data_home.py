@@ -47,13 +47,15 @@ def test_fresh_install_uses_default_home(tmp_path):
     assert C.resolve_data_home(str(plugin), str(default), {}) == str(default)
 
 
-def test_legacy_and_default_home_both_present_uses_default(tmp_path):
+def test_legacy_plugin_with_default_home_present_keeps_plugin_dir(tmp_path):
+    # REQ-12-01 p.2 (rev2 fix): legacy data in the plugin dir wins even when
+    # ~/.weftctx already exists (it is often created by CLI/hook paths).
     plugin = tmp_path / "plugin"
     plugin.mkdir()
     (plugin / "config.yaml").write_text("x: 1", encoding="utf-8")
     default = tmp_path / "home" / ".weftctx"
     default.mkdir(parents=True)
-    assert C.resolve_data_home(str(plugin), str(default), {}) == str(default)
+    assert C.resolve_data_home(str(plugin), str(default), {}) == str(plugin)
 
 
 def test_default_home_is_outside_the_plugin_tree(tmp_path, monkeypatch):
