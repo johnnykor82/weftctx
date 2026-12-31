@@ -260,7 +260,7 @@ context:
 
 **Why both steps.** `context.engine: weftctx` is what makes Hermes use WeftCtx as its context engine (memory tools, sawtooth prompt assembly). The plugin entry is what makes the general plugin manager load the plugin and register the `weftctx.search-policy` system-prompt section — the context-engine loader passes a context without that hook, so without the plugin entry the search policy never reaches the prompt. Enable only one and you get half the product: either no engine, or no policy in the prompt.
 
-Then `hermes gateway restart` and look for `WeftCtx context engine loaded` in `~/.hermes/logs/agent.log`. The Hermes plugin keeps its `config.yaml` and `db/plugin.db` in the plugin folder. Copy only the keys you change from [config.yaml.example](config.yaml.example); the cache-first mode is the default:
+Then `hermes gateway restart` and look for `WeftCtx context engine loaded` in `~/.hermes/logs/agent.log`. The Hermes plugin keeps its `config.yaml` and `db/plugin.db` in `~/.weftctx`, outside the plugin folder (an install that already has its data in the plugin folder keeps using it). Copy only the keys you change from [config.yaml.example](config.yaml.example); the cache-first mode is the default:
 
 ```yaml
 assembly:
@@ -272,16 +272,15 @@ assembly:
 
 ### Multiple Hermes profiles
 
-Hermes profiles (`default` plus `profiles/<name>` inside one `~/.hermes` home) each install the plugin into their own directory. Compatibility verified on 30.12.2026 in a sandbox (issue #6):
+Hermes profiles (`default` plus `profiles/<name>` inside one `~/.hermes` home) each install the plugin into their own directory. Since 0.9.2 the plugin keeps its data (`config.yaml`, `db/`, `trace.jsonl`) outside the plugin tree — in `~/.weftctx` — so two profiles with identical plugin copies stay byte-identical and upstream Hermes folds them into one workspace member ([`b172af8`](https://github.com/NousResearch/hermes-agent/commit/b172af8fb4e1a526b62827bdcadf8929da1c072f), `pm/workspace.py`, `_fold_identical_copies`); both profiles share one memory, by design. This fixes issue #6 (`uv lock` failed with `Two workspace members are both named weftctx` when the per-profile data made the copies differ).
 
 | situation | result |
 |---|---|
-| Two profiles with identical fresh copies of the plugin | works — upstream Hermes folds identical copies into one workspace member ([`b172af8`](https://github.com/NousResearch/hermes-agent/commit/b172af8fb4e1a526b62827bdcadf8929da1c072f), `pm/workspace.py`, `_fold_identical_copies`) |
-| `config.yaml` differs (even a single number), or one profile has its own `db/` folder (even empty) | `uv lock` fails with `Two workspace members are both named weftctx`; enable is refused |
+| Two profiles with identical fresh copies of the plugin | works — the data lives in `~/.weftctx`, the copies stay identical and fold |
 | Different plugin versions in the two profiles | a clear refusal; the plugin stays disabled (no mixing of environments) |
-| `config.yaml` is a symlink to one shared file for both profiles | works |
+| Legacy install that keeps its data in the plugin folder (`config.yaml`/`db/`) and has no `~/.weftctx` | keeps working on the old path; nothing is moved (move it by hand if you want) |
 
-**Temporary recommendation:** keep one active profile per installation until upstream excludes per-profile data (`config.yaml`, `db/`) from the build-inputs digest, or the data moves out of the plugin directory. The digest walks the plugin tree and does not exclude `config.yaml` and the `db/` directory, so any difference between the two copies breaks the lock. Two independent `HERMES_HOME` homes do not conflict — the real scenario is profiles inside one home (`default` plus `profiles/<name>`).
+Set `WEFTCTX_HOME` to keep the data anywhere else. Two independent `HERMES_HOME` homes do not conflict — the real scenario is profiles inside one home (`default` plus `profiles/<name>`).
 
 ## Other agents
 
