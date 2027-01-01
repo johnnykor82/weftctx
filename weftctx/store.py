@@ -398,8 +398,8 @@ class ContextStore:
         """The verified storage configuration this store was built from."""
         return self._prepared_schema
 
-    def _get_connection(self, load_vec: bool = False):
-        conn = sqlite3.connect(self.db_path, timeout=5.0)
+    def _get_connection(self, load_vec: bool = False, timeout: float = 5.0):
+        conn = sqlite3.connect(self.db_path, timeout=timeout)
         conn.row_factory = sqlite3.Row
         if load_vec and SQLITE_VEC_AVAILABLE:
             try:
@@ -868,68 +868,105 @@ class ContextStore:
         exists, the next admission must be the strict +1 successor
         (``ordinal_not_successor``); the predecessor must equal the uid admitted
         at ordinal-1 when that record is available (``wrong_predecessor``).
-        Returns ``(admitted, reason)``."""
-        conn = self._get_connection()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            now = datetime.datetime.now(tz=datetime.timezone.utc).isoformat()
-            meta = conn.execute(
-                "SELECT last_ordinal FROM admission_meta WHERE profile_id=? AND host_scope=? AND session_id=?",
-                (profile_id, host_scope, session_id)).fetchone()
-            rec = conn.execute(
-                "SELECT uid, predecessor_uid, turn_id, source_mode FROM admission_records "
-                "WHERE profile_id=? AND host_scope=? AND session_id=? AND ordinal=?",
-                (profile_id, host_scope, session_id, ordinal)).fetchone()
-            if rec is not None:
-                if rec["uid"] == uid:
-                    if (rec["predecessor_uid"] != predecessor_uid or rec["turn_id"] != turn_id
-                            or rec["source_mode"] != source_mode):
+        Returns ``(admitted, reason)``.
+
+        SPEC-WEFTCTX-14 (REQ-14-12): CAS-shaped -- rollback-then-retry under
+        ONE deadline, the same shape as complete_turn. BUSY at BEGIN repeats
+        the BEGIN; BUSY at commit repeats the COMMIT (not the inserts);
+        BUSY_SNAPSHOT rolls back and re-runs the whole idempotent transaction
+        -- every CAS check re-reads the durable admission_records, so a retry
+        of an admission that DID land converges to ``already_admitted`` and
+        the record is never frozen twice. LOCKED/FULL/IOERR/CORRUPT fail
+        immediately with their own reason."""
+        deadline = dbretry.OperationDeadline(
+            dbretry.INTERACTIVE_DEADLINE_SECONDS, "store-admit")
+        attempt = 0
+        while True:
+            # MINOR-1: the connection busy timeout matches BUSY_TIMEOUT_SECONDS
+            # so one attempt cannot outwait the operation deadline.
+            conn = self._get_connection(timeout=dbretry.BUSY_TIMEOUT_SECONDS)
+            try:
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                except sqlite3.Error as exc:
+                    outcome_cls = dbretry.classify_error(exc)
+                    code = dbretry.error_code(exc)
+                    if outcome_cls == dbretry.OUTCOME_BUSY:
+                        attempt += 1
+                        dbretry.wait_before_retry(deadline, attempt,
+                                                  "admit-turn:begin",
+                                                  outcome_cls, code)
+                        continue
+                    raise
+                try:
+                    now = datetime.datetime.now(tz=datetime.timezone.utc).isoformat()
+                    meta = conn.execute(
+                        "SELECT last_ordinal FROM admission_meta WHERE profile_id=? AND host_scope=? AND session_id=?",
+                        (profile_id, host_scope, session_id)).fetchone()
+                    rec = conn.execute(
+                        "SELECT uid, predecessor_uid, turn_id, source_mode FROM admission_records "
+                        "WHERE profile_id=? AND host_scope=? AND session_id=? AND ordinal=?",
+                        (profile_id, host_scope, session_id, ordinal)).fetchone()
+                    if rec is not None:
+                        if rec["uid"] == uid:
+                            if (rec["predecessor_uid"] != predecessor_uid or rec["turn_id"] != turn_id
+                                    or rec["source_mode"] != source_mode):
+                                conn.rollback()
+                                return False, "retry_metadata_mismatch"
+                            conn.rollback()
+                            return False, "already_admitted"  # idempotent retry; no re-freeze
                         conn.rollback()
-                        return False, "retry_metadata_mismatch"
-                    conn.rollback()
-                    return False, "already_admitted"      # idempotent retry; no re-freeze
-                conn.rollback()
-                return False, "ordinal_uid_conflict"
-            seen = conn.execute(
-                "SELECT ordinal FROM admission_records "
-                "WHERE profile_id=? AND host_scope=? AND session_id=? AND uid=?",
-                (profile_id, host_scope, session_id, uid)).fetchone()
-            if seen is not None:
-                conn.rollback()
-                return False, "uid_reused_different_ordinal"
-            last = meta["last_ordinal"] if meta is not None else None
-            if last is not None and ordinal != last + 1:
-                conn.rollback()
-                return False, "ordinal_not_successor"
-            prior = conn.execute(
-                "SELECT uid FROM admission_records "
-                "WHERE profile_id=? AND host_scope=? AND session_id=? AND ordinal=?",
-                (profile_id, host_scope, session_id, ordinal - 1)).fetchone()
-            if prior is not None and prior["uid"] != predecessor_uid:
-                conn.rollback()
-                return False, "wrong_predecessor"
-            conn.execute(
-                "INSERT INTO admission_records (profile_id, host_scope, session_id, ordinal, uid, "
-                "predecessor_uid, turn_id, source_mode, opportunity, outcome, bound_json, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
-                (profile_id, host_scope, session_id, ordinal, uid, predecessor_uid, turn_id,
-                 source_mode, opportunity,
-                 json.dumps(bound, ensure_ascii=False, sort_keys=True) if bound is not None else None,
-                 now))
-            conn.execute(
-                "INSERT INTO admission_meta (profile_id, host_scope, session_id, last_ordinal, "
-                "committed_ordinal, committed_uid, prepared_json, updated_at) "
-                "VALUES (?, ?, ?, ?, -1, NULL, '{}', ?) "
-                "ON CONFLICT(profile_id, host_scope, session_id) DO UPDATE SET "
-                "last_ordinal=excluded.last_ordinal, updated_at=excluded.updated_at",
-                (profile_id, host_scope, session_id, ordinal, now))
-            conn.commit()
-            return True, "admitted"
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
+                        return False, "ordinal_uid_conflict"
+                    seen = conn.execute(
+                        "SELECT ordinal FROM admission_records "
+                        "WHERE profile_id=? AND host_scope=? AND session_id=? AND uid=?",
+                        (profile_id, host_scope, session_id, uid)).fetchone()
+                    if seen is not None:
+                        conn.rollback()
+                        return False, "uid_reused_different_ordinal"
+                    last = meta["last_ordinal"] if meta is not None else None
+                    if last is not None and ordinal != last + 1:
+                        conn.rollback()
+                        return False, "ordinal_not_successor"
+                    prior = conn.execute(
+                        "SELECT uid FROM admission_records "
+                        "WHERE profile_id=? AND host_scope=? AND session_id=? AND ordinal=?",
+                        (profile_id, host_scope, session_id, ordinal - 1)).fetchone()
+                    if prior is not None and prior["uid"] != predecessor_uid:
+                        conn.rollback()
+                        return False, "wrong_predecessor"
+                    conn.execute(
+                        "INSERT INTO admission_records (profile_id, host_scope, session_id, ordinal, uid, "
+                        "predecessor_uid, turn_id, source_mode, opportunity, outcome, bound_json, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
+                        (profile_id, host_scope, session_id, ordinal, uid, predecessor_uid, turn_id,
+                         source_mode, opportunity,
+                         json.dumps(bound, ensure_ascii=False, sort_keys=True) if bound is not None else None,
+                         now))
+                    conn.execute(
+                        "INSERT INTO admission_meta (profile_id, host_scope, session_id, last_ordinal, "
+                        "committed_ordinal, committed_uid, prepared_json, updated_at) "
+                        "VALUES (?, ?, ?, ?, -1, NULL, '{}', ?) "
+                        "ON CONFLICT(profile_id, host_scope, session_id) DO UPDATE SET "
+                        "last_ordinal=excluded.last_ordinal, updated_at=excluded.updated_at",
+                        (profile_id, host_scope, session_id, ordinal, now))
+                    dbretry.commit_with_retry(conn, deadline, "admit-turn:commit")
+                    return True, "admitted"
+                except sqlite3.Error as exc:
+                    outcome_cls = dbretry.classify_error(exc)
+                    code = dbretry.error_code(exc)
+                    try:
+                        conn.rollback()
+                    except sqlite3.Error:
+                        pass
+                    if outcome_cls == dbretry.OUTCOME_BUSY_SNAPSHOT:
+                        attempt += 1
+                        dbretry.wait_before_retry(deadline, attempt,
+                                                  "admit-turn", outcome_cls, code)
+                        continue
+                    raise
+            finally:
+                conn.close()
 
     def complete_turn(self, *, profile_id: str, host_scope: str, session_id: str,
                       ordinal: int, outcome: str) -> bool:
@@ -951,7 +988,9 @@ class ContextStore:
             dbretry.INTERACTIVE_DEADLINE_SECONDS, "store-complete")
         attempt = 0
         while True:
-            conn = self._get_connection()
+            # MINOR-1: the connection busy timeout matches BUSY_TIMEOUT_SECONDS
+            # so one attempt cannot outwait the operation deadline.
+            conn = self._get_connection(timeout=dbretry.BUSY_TIMEOUT_SECONDS)
             try:
                 try:
                     conn.execute("BEGIN IMMEDIATE")

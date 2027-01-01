@@ -131,8 +131,8 @@ class EmbeddingIndex:
             self._query_local = local
         local.last_query_semantic = bool(value)
 
-    def _get_connection(self):
-        conn = sqlite3.connect(self.db_path, timeout=5.0)
+    def _get_connection(self, timeout: float = 5.0):
+        conn = sqlite3.connect(self.db_path, timeout=timeout)
         if self._vec_available:
             try:
                 conn.enable_load_extension(True)
@@ -341,8 +341,11 @@ class EmbeddingIndex:
                 except Exception as inner:
                     logger.warning(f"Failed to persist embedding for {event_id}: {inner}")
 
-        dbretry.run_transaction(self._get_connection, body, deadline,
-                                "index:batch")
+        # MINOR-1: the connection busy timeout matches BUSY_TIMEOUT_SECONDS so
+        # one attempt cannot outwait the operation deadline.
+        dbretry.run_transaction(
+            lambda: self._get_connection(timeout=dbretry.BUSY_TIMEOUT_SECONDS),
+            body, deadline, "index:batch")
         return stored
 
     def search(self, query_text: str, session_id: str, segment_id: str = None, top_k: Optional[int] = 20,

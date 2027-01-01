@@ -142,7 +142,7 @@ def test_batch_busy_commit_is_not_a_confirmation(tmp_path, monkeypatch):
     attempts = {"commit": 0}
     monkeypatch.setattr(
         indexer, "_get_connection",
-        lambda: _CommitFailProxy(real_get(), [5] * 100000, attempts))
+        lambda **kw: _CommitFailProxy(real_get(**kw), [5] * 100000, attempts))
 
     # The COMMIT stays BUSY past the budget: an explicit failure -- never a
     # positive count for rows that were rolled back (REQ-14-06).
@@ -164,8 +164,8 @@ def test_batch_busy_begin_retries_without_repeat_http(tmp_path, monkeypatch):
     real_get = indexer._get_connection
     state = {"first": True}
 
-    def flaky_get():
-        conn = real_get()
+    def flaky_get(**kw):
+        conn = real_get(**kw)
         if state["first"]:
             state["first"] = False
             return _BeginFailProxy(conn)
