@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.9.3 — 2027-01-01
+
+### Configurable embedding timeouts and enricher fallback (#11, #12)
+
+#### Added
+
+- `retrieval.embedding.query_timeout_seconds` (default `10`) and `retrieval.embedding.batch_timeout_seconds` (default `60`): the single-query (search, topic-drift) and batch embedding read timeouts are now configurable (`embedding_query_timeout_seconds` / `embedding_batch_timeout_seconds` as flat/legacy names, `WEFTCTX_*` env overrides). Invalid values fall back to the defaults. Defaults are unchanged, so a slow local embedding server no longer trips the circuit breaker on a hard-coded 10 s limit (#11).
+- `enrichment.allow_conversation_fallback` (default `true`): when `false`, a failing `enrichment.endpoint` no longer falls back to the conversation model — enrichment goes straight to the host auxiliary client (or keeps the previous state).
+- `enrichment.fallback_endpoint` / `fallback_model` / `fallback_api_key` (empty by default): an explicit enrichment fallback tried before the conversation model.
+
+#### Changed
+
+- README (EN/RU): the LLM service row now describes the actual fallback ladder and the toggle.
+
 ## 0.9.2 — 2026-12-31
 
 ### Plugin data home outside the plugin tree (#6)
