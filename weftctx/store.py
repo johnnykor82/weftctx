@@ -937,47 +937,82 @@ class ContextStore:
         transaction (record outcome + committed-head advance together). The same
         outcome repeated is idempotent (True); a conflicting outcome is denied
         (False). Only ``committed`` advances the committed head, and an old
-        completion never regresses it. False for an unknown ordinal."""
-        conn = self._get_connection()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            rec = conn.execute(
-                "SELECT outcome FROM admission_records "
-                "WHERE profile_id=? AND host_scope=? AND session_id=? AND ordinal=?",
-                (profile_id, host_scope, session_id, ordinal)).fetchone()
-            if rec is None:
-                conn.rollback()
-                return False
-            if rec["outcome"] is not None:
-                same = outcome == rec["outcome"]
-                conn.rollback()
-                return same
-            conn.execute(
-                "UPDATE admission_records SET outcome=? "
-                "WHERE profile_id=? AND host_scope=? AND session_id=? AND ordinal=?",
-                (outcome, profile_id, host_scope, session_id, ordinal))
-            if outcome == "committed":
-                meta = conn.execute(
-                    "SELECT committed_ordinal, committed_uid FROM admission_meta "
-                    "WHERE profile_id=? AND host_scope=? AND session_id=?",
-                    (profile_id, host_scope, session_id)).fetchone()
-                if meta is None or ordinal > (meta["committed_ordinal"] if meta else -1):
-                    uid = conn.execute(
-                        "SELECT uid FROM admission_records "
+        completion never regresses it. False for an unknown ordinal.
+
+        SPEC-WEFTCTX-14 (REQ-14-09/12): CAS-shaped -- rollback-then-retry
+        under ONE deadline. BUSY at BEGIN repeats the BEGIN; BUSY at commit
+        repeats the COMMIT (not the whole transaction); BUSY_SNAPSHOT rolls
+        back and re-runs the whole idempotent transaction on a fresh snapshot.
+        Every attempt re-reads the durable ``admission_records.outcome``, so a
+        retry of an outcome that DID land (commit committed, the client saw an
+        error) converges to the idempotent True -- the committed head is never
+        advanced twice. LOCKED/FULL/IOERR/CORRUPT fail immediately."""
+        deadline = dbretry.OperationDeadline(
+            dbretry.INTERACTIVE_DEADLINE_SECONDS, "store-complete")
+        attempt = 0
+        while True:
+            conn = self._get_connection()
+            try:
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                except sqlite3.Error as exc:
+                    outcome_cls = dbretry.classify_error(exc)
+                    code = dbretry.error_code(exc)
+                    if outcome_cls == dbretry.OUTCOME_BUSY:
+                        attempt += 1
+                        dbretry.wait_before_retry(deadline, attempt,
+                                                  "complete-turn:begin",
+                                                  outcome_cls, code)
+                        continue
+                    raise
+                try:
+                    rec = conn.execute(
+                        "SELECT outcome FROM admission_records "
                         "WHERE profile_id=? AND host_scope=? AND session_id=? AND ordinal=?",
-                        (profile_id, host_scope, session_id, ordinal)).fetchone()["uid"]
-                    now = datetime.datetime.now(tz=datetime.timezone.utc).isoformat()
+                        (profile_id, host_scope, session_id, ordinal)).fetchone()
+                    if rec is None:
+                        conn.rollback()
+                        return False
+                    if rec["outcome"] is not None:
+                        same = outcome == rec["outcome"]
+                        conn.rollback()
+                        return same
                     conn.execute(
-                        "UPDATE admission_meta SET committed_ordinal=?, committed_uid=?, updated_at=? "
-                        "WHERE profile_id=? AND host_scope=? AND session_id=?",
-                        (ordinal, uid, now, profile_id, host_scope, session_id))
-            conn.commit()
-            return True
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
+                        "UPDATE admission_records SET outcome=? "
+                        "WHERE profile_id=? AND host_scope=? AND session_id=? AND ordinal=?",
+                        (outcome, profile_id, host_scope, session_id, ordinal))
+                    if outcome == "committed":
+                        meta = conn.execute(
+                            "SELECT committed_ordinal, committed_uid FROM admission_meta "
+                            "WHERE profile_id=? AND host_scope=? AND session_id=?",
+                            (profile_id, host_scope, session_id)).fetchone()
+                        if meta is None or ordinal > (meta["committed_ordinal"] if meta else -1):
+                            uid = conn.execute(
+                                "SELECT uid FROM admission_records "
+                                "WHERE profile_id=? AND host_scope=? AND session_id=? AND ordinal=?",
+                                (profile_id, host_scope, session_id, ordinal)).fetchone()["uid"]
+                            now = datetime.datetime.now(tz=datetime.timezone.utc).isoformat()
+                            conn.execute(
+                                "UPDATE admission_meta SET committed_ordinal=?, committed_uid=?, updated_at=? "
+                                "WHERE profile_id=? AND host_scope=? AND session_id=?",
+                                (ordinal, uid, now, profile_id, host_scope, session_id))
+                    dbretry.commit_with_retry(conn, deadline, "complete-turn:commit")
+                    return True
+                except sqlite3.Error as exc:
+                    outcome_cls = dbretry.classify_error(exc)
+                    code = dbretry.error_code(exc)
+                    try:
+                        conn.rollback()
+                    except sqlite3.Error:
+                        pass
+                    if outcome_cls == dbretry.OUTCOME_BUSY_SNAPSHOT:
+                        attempt += 1
+                        dbretry.wait_before_retry(deadline, attempt,
+                                                  "complete-turn", outcome_cls, code)
+                        continue
+                    raise
+            finally:
+                conn.close()
 
     def mark_prepared(self, *, profile_id: str, host_scope: str, session_id: str,
                       ordinal: int, fingerprint: str,

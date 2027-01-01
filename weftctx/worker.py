@@ -443,7 +443,14 @@ class Worker:
             self._apply_line(state, agent, path, raw, host)
         self._flush(state)
         state["offset"] += sum(len(raw) + 1 for raw in complete)
-        self.store.set_inbox_progress(key, state["offset"], state["lines_done"])
+        # SPEC-WEFTCTX-14 (REQ-14-16): an idle poll (no new complete line)
+        # must not rewrite the same offset/lines_done with a fresh updated_at
+        # on every 2 s cycle -- that write is real contention on the one
+        # writer. Queue-maintenance semantics (offset, lines_done, delete on
+        # file removal) are unchanged.
+        if (state["offset"] != stored["byte_offset"]
+                or state["lines_done"] != stored["lines_done"]):
+            self.store.set_inbox_progress(key, state["offset"], state["lines_done"])
         return len(complete)
 
     # --- events ------------------------------------------------------------

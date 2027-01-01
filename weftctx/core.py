@@ -252,6 +252,14 @@ class WeftCore:
         # during ingest, consumed by the turn's outcome, cleared with the
         # trusted state. Never a text match, never another turn's event.
         self._trusted_turn_anchor_event_id: Optional[str] = None
+        # SPEC-WEFTCTX-14 (REQ-14-09): turn outcomes a DB failure could not
+        # record -- (TurnContext, query, anchor_event_id, TurnOutcome) kept
+        # for an idempotent retry keyed by the turn's admission ordinal. The
+        # terminal CAS on admission_records makes a repeat safe: the same
+        # outcome is accepted once, a conflicting outcome is refused, the
+        # committed head never advances twice.
+        self._pending_turn_outcomes: List[Tuple[prepare_attach.TurnContext, str,
+                                                Optional[str], Any]] = []
         self._prepare_job_ordinal: Optional[int] = None
         # Minimal scheme (owner decision 2026-12-26): the prepare-job runs on a
         # dedicated background executor so on_turn_complete NEVER holds the
@@ -1663,16 +1671,22 @@ class WeftCore:
         cancelled/unknown/absent ->
         terminal outcome without a job (the opportunity is consumed, the head
         never advances). An admitted turn the host never reports resolves as
-        UNKNOWN (old/missing host bool -> no advance)."""
+        UNKNOWN (old/missing host bool -> no advance).
+
+        SPEC-WEFTCTX-14 (REQ-14-09): the turn context is no longer dropped
+        BEFORE the outcome is durable. A DB failure keeps the (ordinal,
+        outcome) in `_pending_turn_outcomes` for an idempotent retry on the
+        next outcome touch -- the terminal CAS on admission_records is the
+        durable source the retry reconciles with, so the committed head is
+        never advanced twice."""
+        self._retry_pending_turn_outcomes()
         if self._trusted_turn is None or not self.session_id:
             return
         tc, query = self._trusted_turn
-        self._trusted_turn = None
         # FIX-2: the pinned id of the current turn's user event is consumed
         # HERE (on_turn_complete already cleared the active-turn tracking) and
         # carried by value into the post-commit prepare-job.
         anchor_current_event_id = self._trusted_turn_anchor_event_id
-        self._trusted_turn_anchor_event_id = None
         # The turn is resolved: the context must not survive into the next turn
         # (no global cross-turn flag; REQ-05-50).
         self._trusted_turn_context = None
@@ -1687,38 +1701,89 @@ class WeftCore:
             else:                                # cancelled
                 outcome = admission.TurnOutcome.CANCELLED
         try:
-            gate = admission.StoreBackedGate.restore(
-                self.store, profile_id=self.agent, host_scope=_C10_HOST_SCOPE,
-                session_id=self.session_id)
-            if not gate.complete(tc.admission_ordinal, outcome):
-                logger.warning(f"weftctx: turn outcome {outcome.value} refused for "
-                               f"ordinal {tc.admission_ordinal}")
-                return
-            if outcome is admission.TurnOutcome.COMMITTED:
-                # WEFTCTX-07: publish from the admission-time speculative cache
-                # when it is ready (no second retrieval); otherwise the legacy
-                # post-commit job path runs unchanged (restart / error /
-                # unfinished build -- REQ-07-02.3). FIX-1 blocker 1: this runs
-                # under the caller's lifecycle lock (on_turn_complete is
-                # serialized) -- the ready-cache path submits its HEAVY
-                # finalize to the prepare executor instead of running it here;
-                # a submit/DB64 failure is tail-only (no synchronous heavy work
-                # in the request path, no second gather).
-                cached = self._speculative_build
-                self._speculative_build = None
-                if (cached is not None
-                        and cached.ordinal == tc.admission_ordinal
-                        and cached.generation == self._prepare_generation):
-                    self._submit_cache_publish(gate, tc, cached)
-                else:
-                    self._submit_prepare_job(gate, tc, query,
-                                             anchor_current_event_id=anchor_current_event_id)
-            else:
-                # WEFTCTX-07 REQ-07-02.4: a non-committed turn DISCARDS the
-                # speculative result -- no publish, ever.
-                self._speculative_build = None
+            self._apply_turn_outcome(tc, query, outcome,
+                                     anchor_current_event_id)
         except Exception as e:
-            logger.warning(f"weftctx: turn outcome recording failed: {e}")
+            # REQ-14-09: the outcome is NOT lost -- remember it for an
+            # idempotent retry keyed by the turn's admission ordinal.
+            self._remember_pending_turn_outcome(tc, query,
+                                                anchor_current_event_id, outcome)
+            logger.warning(f"weftctx: turn outcome recording failed for ordinal "
+                           f"{tc.admission_ordinal}, retry scheduled: {e}")
+        finally:
+            self._trusted_turn = None
+            self._trusted_turn_anchor_event_id = None
+
+    def _apply_turn_outcome(self, tc: prepare_attach.TurnContext, query: str,
+                            outcome, anchor_current_event_id: Optional[str]) -> None:
+        """Record one turn's terminal outcome and run its post-commit path.
+        Raises on a DB failure; the caller (REQ-14-09) keeps the turn for an
+        idempotent retry. A refused outcome (conflict / unknown ordinal) is a
+        durable answer, not a failure: it is logged and dropped."""
+        gate = admission.StoreBackedGate.restore(
+            self.store, profile_id=self.agent, host_scope=_C10_HOST_SCOPE,
+            session_id=self.session_id)
+        if not gate.complete(tc.admission_ordinal, outcome):
+            logger.warning(f"weftctx: turn outcome {outcome.value} refused for "
+                           f"ordinal {tc.admission_ordinal}")
+            return
+        if outcome is admission.TurnOutcome.COMMITTED:
+            # WEFTCTX-07: publish from the admission-time speculative cache
+            # when it is ready (no second retrieval); otherwise the legacy
+            # post-commit job path runs unchanged (restart / error /
+            # unfinished build -- REQ-07-02.3). FIX-1 blocker 1: this runs
+            # under the caller's lifecycle lock (on_turn_complete is
+            # serialized) -- the ready-cache path submits its HEAVY
+            # finalize to the prepare executor instead of running it here;
+            # a submit/DB64 failure is tail-only (no synchronous heavy work
+            # in the request path, no second gather).
+            cached = self._speculative_build
+            self._speculative_build = None
+            if (cached is not None
+                    and cached.ordinal == tc.admission_ordinal
+                    and cached.generation == self._prepare_generation):
+                self._submit_cache_publish(gate, tc, cached)
+            else:
+                self._submit_prepare_job(gate, tc, query,
+                                         anchor_current_event_id=anchor_current_event_id)
+        else:
+            # WEFTCTX-07 REQ-07-02.4: a non-committed turn DISCARDS the
+            # speculative result -- no publish, ever.
+            self._speculative_build = None
+
+    # SPEC-WEFTCTX-14 (REQ-14-09): bound pending-outcome queue -- a DB outage
+    # longer than many turns must not grow the queue without limit; the oldest
+    # outcome is dropped with an explicit warning (the head simply does not
+    # advance for it).
+    _PENDING_TURN_OUTCOME_LIMIT = 32
+
+    def _remember_pending_turn_outcome(self, tc, query, anchor_event_id,
+                                       outcome) -> None:
+        self._pending_turn_outcomes.append((tc, query, anchor_event_id, outcome))
+        while len(self._pending_turn_outcomes) > self._PENDING_TURN_OUTCOME_LIMIT:
+            dropped = self._pending_turn_outcomes.pop(0)
+            logger.warning("weftctx: dropping pending turn outcome for ordinal "
+                           "%s (pending limit reached)", dropped[0].admission_ordinal)
+
+    def _retry_pending_turn_outcomes(self) -> None:
+        """Retry outcomes a DB failure could not record (REQ-14-09). The retry
+        is keyed by the turn's admission ordinal and reconciles with the
+        durable source inside `complete_turn`: each attempt re-reads
+        `admission_records.outcome`, so an outcome that DID land converges to
+        the idempotent True and the committed head never advances twice. An
+        outcome that still cannot be recorded stays pending for the next
+        touch."""
+        if not self._pending_turn_outcomes:
+            return
+        pending, self._pending_turn_outcomes = self._pending_turn_outcomes, []
+        for tc, query, anchor_event_id, outcome in pending:
+            try:
+                self._apply_turn_outcome(tc, query, outcome, anchor_event_id)
+            except Exception as e:
+                logger.warning(f"weftctx: pending turn outcome retry failed for "
+                               f"ordinal {tc.admission_ordinal}: {e}")
+                self._remember_pending_turn_outcome(tc, query, anchor_event_id,
+                                                    outcome)
 
     def _submit_prepare_job(self, gate, tc: prepare_attach.TurnContext, query: str,
                             anchor_current_event_id: Optional[str] = None) -> None:

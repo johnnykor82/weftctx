@@ -12,9 +12,11 @@ from typing import List, Optional, Dict, Any
 try:
     from .config import DEFAULT_CONFIG, cfg_value
     from . import health
+    from . import dbretry
 except ImportError:  # imported as a top-level module (tests/integration/test_store.py)
     from config import DEFAULT_CONFIG, cfg_value
     import health
+    import dbretry
 
 try:
     import sqlite_vec
@@ -268,18 +270,33 @@ class EmbeddingIndex:
     def add_embeddings_batch(self, records: List[tuple]) -> int:
         """Embed and persist many events in a single Jina request + one DB
         transaction. Each record is (event_id, segment_id, text, model_id,
-        token_count, type). Returns count of rows successfully stored."""
+        token_count, type). Returns count of rows successfully stored.
+
+        SPEC-WEFTCTX-14 (REQ-14-06/07): `stored` counts only rows whose
+        transaction COMMITTED -- a BUSY commit is repeated (the COMMIT alone,
+        dbretry) and never reported as stored. The embedding HTTP runs ONCE,
+        before the transaction: a DB failure repeats the persistence of the
+        ALREADY RECEIVED vectors without a second HTTP call, within one
+        budget; once the budget is gone (or the error is not retryable) it
+        RAISES -- the caller can tell a DB failure from a service rejection
+        (`last_batch_answered`) instead of seeing a false confirmation."""
         if not records:
             return 0
         texts = [r[2] for r in records]
         embeddings = self.get_embeddings_batch(texts)
-        conn = self._get_connection()
+        deadline = dbretry.OperationDeadline(
+            dbretry.BACKGROUND_DEADLINE_SECONDS, "index-batch")
         stored = 0
-        try:
+
+        def body(conn):
+            nonlocal stored
+            # Re-running the body after a BUSY_SNAPSHOT rollback is safe:
+            # every write is INSERT OR REPLACE / delete-then-insert, so the
+            # count is recomputed from scratch on each attempt.
+            stored = 0
             # Embedding HTTP happens before the transaction. Resolve the event's
             # current segment under the write lock: a compression rebind can
             # have moved it while the request was in flight.
-            conn.execute("BEGIN IMMEDIATE")
             for rec, emb in zip(records, embeddings):
                 event_id, segment_id, _text, model_id, token_count, ev_type = rec
                 current = conn.execute("SELECT segment_id FROM events WHERE id=?", (event_id,)).fetchone()
@@ -315,13 +332,17 @@ class EmbeddingIndex:
                         # Existing databases can have a different vec0 dimension.
                         # Preserve them; canonical embeddings remain searchable exactly.
                     stored += 1
+                except sqlite3.Error:
+                    # A DB failure is a DB failure (REQ-14-08): BUSY is
+                    # retried within the budget, LOCKED/FULL/IOERR/CORRUPT
+                    # fail immediately -- never skip the record as if the
+                    # embedding service had rejected it.
+                    raise
                 except Exception as inner:
                     logger.warning(f"Failed to persist embedding for {event_id}: {inner}")
-            conn.commit()
-        except Exception as e:
-            logger.error(f"Failed batch-store: {e}")
-        finally:
-            conn.close()
+
+        dbretry.run_transaction(self._get_connection, body, deadline,
+                                "index:batch")
         return stored
 
     def search(self, query_text: str, session_id: str, segment_id: str = None, top_k: Optional[int] = 20,

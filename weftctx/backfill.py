@@ -30,10 +30,11 @@ import sqlite3
 from typing import Any, Dict, List, Optional, Set
 
 try:
-    from . import compressor, health
+    from . import compressor, dbretry, health
     from .config import cfg_value
 except ImportError:  # imported as a top-level module
     import compressor
+    import dbretry
     import health
     from config import cfg_value
 
@@ -136,6 +137,12 @@ class Backfill:
         self._finished_at: Optional[float] = None
         # Texts the service rejects: retried never again in this process.
         self._skipped: Set[str] = set()
+        # SPEC-WEFTCTX-14 (REQ-14-08): set when the DATABASE failed to store a
+        # batch (transient lock / budget gone) -- a distinct signal from the
+        # service answering and rejecting a text. While it is set, the batch
+        # is neither split nor skipped: the cursor stays and the chunk is
+        # retried on a later step.
+        self._db_failed = False
         folder = os.path.dirname(os.path.abspath(self.db_path))
         self.lock_path = os.path.join(folder, LOCK_NAME)
 
@@ -190,6 +197,9 @@ class Backfill:
     # --- one window --------------------------------------------------------
 
     def _work(self, limit: int) -> int:
+        # REQ-14-08: the DB-failure signal is per step; a stale flag from a
+        # previous step must not hold this step's cursor.
+        self._db_failed = False
         if self._finished_at is not None:
             # A finished pass waits for _restart_if_stale; re-finishing here would
             # keep moving _finished_at and the hourly rescan would never come.
@@ -216,6 +226,12 @@ class Backfill:
             records.append((row["id"], row["segment_id"], text, self.model_id,
                             row["token_estimate"] or 0, row["type"]))
         stored = self._embed(records) if records else 0
+        if self._db_failed:
+            # SPEC-WEFTCTX-14 (REQ-14-08): the DATABASE failed, the service
+            # may well have answered -- the batch is NOT rejected text. Keep
+            # the cursor so the next step retries these events instead of
+            # stepping over them.
+            return stored
         if records and not self.indexer.last_batch_answered:
             # The service did not answer: keep the cursor so the next step
             # retries these events instead of stepping over them.
@@ -276,13 +292,26 @@ class Backfill:
         stored = 0
         for start in range(0, len(records), batch):
             stored += self._embed_chunk(records[start:start + batch])
+            if self._db_failed:
+                # REQ-14-08: a DB failure is not a rejected text -- stop
+                # splitting; the remaining chunks stay for the next step.
+                break
         return stored
 
     def _embed_chunk(self, chunk: List[tuple]) -> int:
         """Store one batch; isolate and skip a text the service keeps rejecting."""
         if not chunk:
             return 0
-        stored = self.indexer.add_embeddings_batch(chunk)
+        try:
+            stored = self.indexer.add_embeddings_batch(chunk)
+        except (sqlite3.Error, dbretry.DbBudgetExhausted) as exc:
+            # SPEC-WEFTCTX-14 (REQ-14-08): the DB failed -- this is NOT the
+            # service rejecting the text. Do not halve the batch, do not skip
+            # anything: the chunk stays for the next step.
+            self._db_failed = True
+            logger.warning("Backfill: DB failed to store the batch, it stays "
+                           "for the next step: %s", exc)
+            return 0
         if stored:
             return stored
         if not self.indexer.last_batch_answered:
@@ -295,7 +324,10 @@ class Backfill:
             return 0
         # One bad text fails the whole request; halve until it is alone.
         middle = len(chunk) // 2
-        return self._embed_chunk(chunk[:middle]) + self._embed_chunk(chunk[middle:])
+        first = self._embed_chunk(chunk[:middle])
+        if self._db_failed:
+            return first
+        return first + self._embed_chunk(chunk[middle:])
 
     # --- process lock ------------------------------------------------------
 
