@@ -1,4 +1,8 @@
+import dataclasses
+import os
 import sqlite3
+import threading
+import time
 import uuid
 import json
 import hashlib
@@ -6,6 +10,11 @@ import datetime
 import logging
 import re
 from typing import Optional, List, Dict, Any, Tuple, Sequence
+
+try:
+    from . import dbretry
+except ImportError:  # imported as a top-level module (scripts/benchmark_audit.py)
+    import dbretry
 
 logger = logging.getLogger(__name__)
 
@@ -38,15 +47,356 @@ def host_machine(host_meta: Any) -> str:
     return machine.strip() if isinstance(machine, str) else ""
 
 
+# --- SPEC-WEFTCTX-14 (A): schema preparation outside agent cloning ---------
+#
+# "Prepare the database" (DDL + schema-version check) runs ONCE per process
+# and schema version; "create an agent instance" (WeftCore.__deepcopy__) only
+# reuses the verified PreparedSchema -- no DDL, no COUNT(*), no vec-schema
+# access and no SQLite wait under the lifecycle lock (REQ-14-01). Different
+# processes coordinate through the init marker next to the database instead
+# of repeating DDL (REQ-14-03); a stale marker (version / dimension / file
+# identity mismatch) is never accepted as success (REQ-14-04); transient BUSY
+# is retried within the SPEC-WEFTCTX-14 C budget and only budget exhaustion
+# fails, with an explicit reason (REQ-14-05).
+
+SCHEMA_VERSION = 1
+
+_INIT_MARKER_SUFFIX = ".init.json"
+# A "preparing" marker older than this window (or from a dead pid) is taken
+# over instead of waited on forever.
+STALE_INIT_LOCK_SECONDS = 60.0
+
+_PREPARED_SCHEMAS: Dict[Tuple[str, int], "PreparedSchema"] = {}
+_PREPARED_CACHE_LOCK = threading.Lock()
+
+
+@dataclasses.dataclass(frozen=True)
+class PreparedSchema:
+    """The verified storage configuration a clone may reuse.
+
+    REQ-14-02: shared between clones -- so immutable (frozen). Connections,
+    transactions and mutable state stay per-instance; only path/config and
+    this verified initialization are shared.
+    """
+
+    db_path: str            # canonical (realpath) database path
+    embedding_dim: int
+    schema_version: int
+    vec_available: bool
+    vec_dim: Optional[int]
+    journal_mode: str
+    db_inode: int
+    db_device: int
+    prepared_at: str
+
+    def validate_for(self, db_path: str, embedding_dim: int) -> None:
+        """REQ-14-04: reuse only while the configuration still matches the
+        storage -- canonical path, dimension, schema version and file
+        identity. A swapped/missing database file or a version mismatch
+        raises: a clone must not come up on unverified storage."""
+        problems: List[str] = []
+        if os.path.realpath(db_path) != self.db_path:
+            problems.append("path")
+        if int(embedding_dim) != self.embedding_dim:
+            problems.append("embedding_dim")
+        if self.schema_version != SCHEMA_VERSION:
+            problems.append("schema_version")
+        try:
+            st = os.stat(db_path)
+        except OSError:
+            problems.append("db file missing")
+        else:
+            if (st.st_ino, st.st_dev) != (self.db_inode, self.db_device):
+                problems.append("db file identity changed")
+        if problems:
+            raise ValueError(
+                "prepared storage configuration is not valid for this "
+                "database: " + ", ".join(problems))
+
+
+def _init_marker_path(db_path: str) -> str:
+    return db_path + _INIT_MARKER_SUFFIX
+
+
+def _read_init_marker(db_path: str) -> Optional[Dict[str, Any]]:
+    try:
+        with open(_init_marker_path(db_path), "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _marker_prepared(marker: Optional[Dict[str, Any]], db_path: str,
+                     embedding_dim: int) -> bool:
+    """A marker is usable only when it says 'prepared' for THIS schema
+    version, THIS dimension and the CURRENT database file (REQ-14-03/04)."""
+    if not marker or marker.get("status") != "prepared":
+        return False
+    if marker.get("schema_version") != SCHEMA_VERSION:
+        return False
+    if marker.get("embedding_dim") != int(embedding_dim):
+        return False
+    try:
+        st = os.stat(db_path)
+    except OSError:
+        return False
+    return (marker.get("db_inode") == st.st_ino
+            and marker.get("db_device") == st.st_dev)
+
+
+def _prepared_from_marker(marker: Dict[str, Any], db_path: str,
+                          embedding_dim: int) -> PreparedSchema:
+    return PreparedSchema(
+        db_path=os.path.realpath(db_path),
+        embedding_dim=int(embedding_dim),
+        schema_version=int(marker["schema_version"]),
+        vec_available=bool(marker.get("vec_available")),
+        vec_dim=marker.get("vec_dim"),
+        journal_mode=str(marker.get("journal_mode") or ""),
+        db_inode=int(marker["db_inode"]),
+        db_device=int(marker["db_device"]),
+        prepared_at=str(marker.get("prepared_at") or ""),
+    )
+
+
+def _pid_alive(pid) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True   # PermissionError etc.: the process exists
+    return True
+
+
+def _lock_is_stale(marker: Optional[Dict[str, Any]]) -> bool:
+    """True when no live process is preparing: no/garbage marker, or a
+    'preparing' record past the stale window or from a dead pid."""
+    if not marker:
+        return True
+    if marker.get("status") != "preparing":
+        return False
+    ts = marker.get("ts")
+    if not isinstance(ts, (int, float)) or time.time() - ts > STALE_INIT_LOCK_SECONDS:
+        return True
+    pid = marker.get("pid")
+    return not (isinstance(pid, int) and _pid_alive(pid))
+
+
+def _acquire_init_lock(db_path: str, embedding_dim: int) -> bool:
+    """O_EXCL-create the marker as 'preparing'; False when it already exists
+    (another process prepares or has prepared)."""
+    record = json.dumps({"status": "preparing", "pid": os.getpid(),
+                         "ts": time.time()})
+    try:
+        fd = os.open(_init_marker_path(db_path), os.O_CREAT | os.O_EXCL
+                     | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        return False
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(record)
+    return True
+
+
+def _write_prepared_marker(db_path: str, prepared: PreparedSchema) -> None:
+    record = {
+        "status": "prepared",
+        "pid": os.getpid(),
+        "ts": time.time(),
+        "schema_version": prepared.schema_version,
+        "embedding_dim": prepared.embedding_dim,
+        "vec_available": prepared.vec_available,
+        "vec_dim": prepared.vec_dim,
+        "journal_mode": prepared.journal_mode,
+        "db_inode": prepared.db_inode,
+        "db_device": prepared.db_device,
+        "prepared_at": prepared.prepared_at,
+    }
+    path = _init_marker_path(db_path)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(record, handle)
+    os.replace(tmp, path)
+
+
+def _abandon_init_lock(db_path: str) -> None:
+    """Preparation failed: drop OUR OWN 'preparing' marker so others do not
+    wait for a dead preparation (a marker of another pid is left alone)."""
+    marker = _read_init_marker(db_path)
+    if (marker and marker.get("status") == "preparing"
+            and marker.get("pid") == os.getpid()):
+        try:
+            os.unlink(_init_marker_path(db_path))
+        except OSError:
+            pass
+
+
+def _cache_prepared(key: Tuple[str, int], prepared: PreparedSchema) -> None:
+    with _PREPARED_CACHE_LOCK:
+        _PREPARED_SCHEMAS[key] = prepared
+
+
+def _probe_vec(conn):
+    """sqlite-vec availability + vec0 dimension, probed once per process and
+    schema version (REQ-14-01): clones read these facts from the verified
+    configuration instead of touching the vec schema."""
+    if not SQLITE_VEC_AVAILABLE:
+        return False, None
+    try:
+        conn.enable_load_extension(True)
+        sqlite_vec.load(conn)
+        conn.enable_load_extension(False)
+        conn.execute("SELECT vec_version()").fetchone()
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE name='vec_items'").fetchone()
+        match = re.search(r"float\[(\d+)\]", row[0]) if row else None
+        return True, (int(match.group(1)) if match else None)
+    except Exception as exc:
+        logger.warning("sqlite-vec probe failed: %s. Vector search will use "
+                       "Python fallback.", exc)
+        return False, None
+
+
+def _apply_schema_version(conn) -> int:
+    """Schema-version handshake (REQ-14-01/04): the database carries the
+    version in ``PRAGMA user_version``; a version that cannot be confirmed
+    as exactly SCHEMA_VERSION is an error, never a silent success."""
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if version < SCHEMA_VERSION:
+        conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if version != SCHEMA_VERSION:
+        raise RuntimeError(
+            f"incompatible schema version {version} (expected {SCHEMA_VERSION})")
+    return int(version)
+
+
+def _prepare_schema(db_path: str, embedding_dim: int,
+                    deadline: "dbretry.OperationDeadline") -> PreparedSchema:
+    """Run the schema DDL and the one-time storage checks under ONE deadline
+    (REQ-14-01): the former ``ContextStore._init_db`` body plus the schema
+    version, the events COUNT(*) / WAL policy and the sqlite-vec probe.
+    BUSY/BUSY_SNAPSHOT are retried within the deadline; LOCKED/FULL/IOERR/
+    CORRUPT fail immediately with their own reason (REQ-14-13)."""
+    attempt = 0
+    while True:
+        conn = sqlite3.connect(db_path, timeout=dbretry.BUSY_TIMEOUT_SECONDS)
+        try:
+            ContextStore._run_schema_ddl(conn, embedding_dim)
+            conn.commit()
+            schema_version = _apply_schema_version(conn)
+            # WAL only for databases that never held events: switching a
+            # populated database is an explicit, backed-up operation
+            # (migrations.enable_wal).
+            if conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 0:
+                conn.execute("PRAGMA journal_mode=WAL")
+            journal_mode = str(conn.execute("PRAGMA journal_mode").fetchone()[0])
+            vec_available, vec_dim = _probe_vec(conn)
+            st = os.stat(db_path)
+            return PreparedSchema(
+                db_path=os.path.realpath(db_path),
+                embedding_dim=embedding_dim,
+                schema_version=schema_version,
+                vec_available=vec_available,
+                vec_dim=vec_dim,
+                journal_mode=journal_mode,
+                db_inode=st.st_ino,
+                db_device=st.st_dev,
+                prepared_at=datetime.datetime.now(
+                    datetime.timezone.utc).isoformat())
+        except sqlite3.Error as exc:
+            outcome = dbretry.classify_error(exc)
+            code = dbretry.error_code(exc)
+            if outcome not in dbretry.RETRYABLE_OUTCOMES:
+                logger.error(
+                    "weftctx db prepare failed: role=store-init stage=ddl "
+                    "outcome=%s code=%s waited=%.2fs",
+                    outcome, code, deadline.waited())
+                raise
+            attempt += 1
+            dbretry.wait_before_retry(deadline, attempt, "ddl", outcome, code)
+        finally:
+            conn.close()
+
+
+def ensure_schema(db_path: str, embedding_dim: int, *, role: str = "store-init",
+                  budget_seconds: Optional[float] = None) -> PreparedSchema:
+    """Prepare the database schema once per process and schema version
+    (REQ-14-01) and hand every later construction the same verified config.
+
+    Processes that find another process preparing wait with the
+    SPEC-WEFTCTX-14 C budget (REQ-14-03); transient BUSY is retried, and
+    only budget exhaustion fails -- with an explicit reason (REQ-14-05).
+    """
+    embedding_dim = int(embedding_dim)
+    key = (os.path.realpath(db_path), embedding_dim)
+    with _PREPARED_CACHE_LOCK:
+        cached = _PREPARED_SCHEMAS.get(key)
+    if cached is not None:
+        return cached
+
+    deadline = dbretry.OperationDeadline(
+        dbretry.INTERACTIVE_DEADLINE_SECONDS if budget_seconds is None
+        else budget_seconds, role)
+    attempt = 0
+    while True:
+        marker = _read_init_marker(db_path)
+        if _marker_prepared(marker, db_path, embedding_dim):
+            prepared = _prepared_from_marker(marker, db_path, embedding_dim)
+            _cache_prepared(key, prepared)
+            return prepared
+        if (marker is not None and marker.get("status") == "preparing"
+                and not _lock_is_stale(marker)):
+            # Another live process is preparing: wait with budget C, then loop.
+            attempt += 1
+            dbretry.wait_before_retry(deadline, attempt, "init-wait",
+                                      dbretry.OUTCOME_BUSY, None)
+            continue
+        # No marker, a stale preparing lock, or an outdated prepared marker:
+        # clear what is not a live lock and try to take over. (A process that
+        # creates a fresh lock between this read and the unlink only causes
+        # duplicated idempotent DDL -- the marker write stays atomic.)
+        try:
+            os.unlink(_init_marker_path(db_path))
+        except OSError:
+            pass
+        if _acquire_init_lock(db_path, embedding_dim):
+            try:
+                prepared = _prepare_schema(db_path, embedding_dim, deadline)
+                _write_prepared_marker(db_path, prepared)
+                _cache_prepared(key, prepared)
+                return prepared
+            except BaseException:
+                _abandon_init_lock(db_path)
+                raise
+        # The lock already existed (another process took it first): re-read
+        # and loop.
+        continue
+
+
 class ContextStore:
     """Manages the SQLite database for the context engine plugin."""
 
-    def __init__(self, db_path: str, embedding_dim: int = 1024):
+    def __init__(self, db_path: str, embedding_dim: int = 1024,
+                 prepared_schema: Optional[PreparedSchema] = None):
         self.db_path = db_path
         self.embedding_dim = int(embedding_dim)
         if self.embedding_dim <= 0:
             raise ValueError("embedding_dim must be positive")
-        self._init_db()
+        if prepared_schema is not None:
+            # REQ-14-04: a clone reuses only a VERIFIED configuration; a
+            # stale version, a swapped file or another dimension is an error
+            # outward (the host falls back as it always has).
+            prepared_schema.validate_for(db_path, self.embedding_dim)
+            self._prepared_schema = prepared_schema
+        else:
+            self._prepared_schema = ensure_schema(db_path, self.embedding_dim)
+
+    @property
+    def prepared_schema(self) -> Optional[PreparedSchema]:
+        """The verified storage configuration this store was built from."""
+        return self._prepared_schema
 
     def _get_connection(self, load_vec: bool = False):
         conn = sqlite3.connect(self.db_path, timeout=5.0)
@@ -60,10 +410,12 @@ class ContextStore:
                 pass
         return conn
 
-    def _init_db(self):
-        """Creates tables if they don't exist."""
+    @staticmethod
+    def _run_schema_ddl(conn, embedding_dim: int):
+        """SPEC-WEFTCTX-14 (REQ-14-01): the schema DDL -- run ONCE per
+        process and schema version by ensure_schema, never by an agent
+        clone. Creates tables if they don't exist."""
         # First, create tables that don't depend on vec0
-        conn = self._get_connection()
         cursor = conn.cursor()
 
         # Sessions table (Change 2.2)
@@ -144,7 +496,7 @@ class ContextStore:
                 conn.enable_load_extension(False)
                 cursor.execute(f"""
                 CREATE VIRTUAL TABLE IF NOT EXISTS vec_items USING vec0(
-                    embedding float[{self.embedding_dim}]
+                    embedding float[{embedding_dim}]
                 );
                 """)
             except Exception as _vec_err:
@@ -337,13 +689,9 @@ class ContextStore:
             PRIMARY KEY (profile_id, host_scope, session_id, generation_id)
         )
         """)
-
-        conn.commit()
-        # WAL only for databases that never held events: switching a populated
-        # database is an explicit, backed-up operation (migrations.enable_wal).
-        if conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 0:
-            conn.execute("PRAGMA journal_mode=WAL")
-        conn.close()
+        # The commit, the events COUNT(*) / WAL policy, the schema-version
+        # handshake and the vec probe live in _prepare_schema (one deadline,
+        # once per process and schema version).
 
     # --- Sawtooth assembly state (0.6) ---
 

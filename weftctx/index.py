@@ -60,7 +60,7 @@ JINA_MODEL = DEFAULT_CONFIG["embedding_model"]
 class EmbeddingIndex:
     """Manages embedding generation and retrieval using Jina and sqlite-vec."""
 
-    def __init__(self, db_path: str, config=None):
+    def __init__(self, db_path: str, config=None, prepared_schema=None):
         self.db_path = db_path
         self.embedding_dim = int(cfg_value(config, "embedding_dim"))
         if self.embedding_dim <= 0:
@@ -97,7 +97,18 @@ class EmbeddingIndex:
         self._lexical_lock = threading.RLock()
         self._vec_dim = None
         self._vec_available = False
-        self._init_vec_extension()
+        self._prepared_schema = None
+        if prepared_schema is not None:
+            # SPEC-WEFTCTX-14 (REQ-14-01/04): a clone takes the vec facts
+            # from the verified configuration -- no SQLite connection, no
+            # vec-schema access. An unverified/mismatched configuration is
+            # an error outward, not a silently degraded index.
+            prepared_schema.validate_for(db_path, self.embedding_dim)
+            self._prepared_schema = prepared_schema
+            self._vec_available = prepared_schema.vec_available
+            self._vec_dim = prepared_schema.vec_dim
+        else:
+            self._init_vec_extension()
 
     @property
     def last_query_semantic(self) -> bool:

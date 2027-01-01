@@ -188,7 +188,8 @@ class WeftCore:
     protect_last_n: int = 6
 
     def __init__(self, db_path: str = DEFAULT_DB_PATH, config: config_module.PluginConfig = None,
-                 agent: str = "hermes"):
+                 agent: str = "hermes",
+                 prepared_schema: Optional["store.PreparedSchema"] = None):
         super().__init__()
         self._lifecycle_lock = threading.RLock()
         self.agent = agent
@@ -203,9 +204,15 @@ class WeftCore:
             config = config_module.PluginConfig()
         self.config = config
 
-        # Initialize components
-        self.store = store.ContextStore(db_path, embedding_dim=self.config.get("embedding_dim"))
-        self.indexer = index.EmbeddingIndex(db_path, config=self.config)
+        # Initialize components. `prepared_schema` is the SPEC-WEFTCTX-14
+        # verified storage configuration: None = first engine of the process
+        # (schema prepared here, startup maintenance runs); a PreparedSchema
+        # = agent clone (no DDL, no COUNT(*), no vec-schema access, no SQLite
+        # wait under the lifecycle lock -- REQ-14-01).
+        self.store = store.ContextStore(db_path, embedding_dim=self.config.get("embedding_dim"),
+                                        prepared_schema=prepared_schema)
+        self.indexer = index.EmbeddingIndex(db_path, config=self.config,
+                                            prepared_schema=self.store.prepared_schema)
         self._pending_tool_calls = {}
         self._legacy_tool_calls = []
         self._last_tool_outputs = []
@@ -361,21 +368,26 @@ class WeftCore:
         self._enrichment_pending_segment_id: Optional[str] = None
         logger.info(f"{type(self).__name__} initialized. DB: {db_path}")
 
-        # One-shot phantom-session cleanup (A0): drop legacy `sessions` rows
-        # that have no events, no parent, and were last touched >24h ago.
-        # Catches phantoms left over by older plugin versions that did eager
-        # create_session() on FRESH/drift paths. Safe: 24h window protects
-        # any in-flight session.
-        try:
-            removed = self.store.delete_empty_sessions(min_age_seconds=86400)
-            if removed:
-                logger.info(f"Startup cleanup: removed {removed} empty phantom session rows")
-        except Exception as e:
-            logger.warning(f"Startup cleanup of empty sessions failed: {e}")
+        # Startup maintenance runs on the FIRST engine of the process only.
+        # An agent clone (prepared_schema given) must not wait on SQLite --
+        # the construction runs under the source engine's lifecycle lock
+        # (SPEC-WEFTCTX-14 REQ-14-01).
+        if prepared_schema is None:
+            # One-shot phantom-session cleanup (A0): drop legacy `sessions` rows
+            # that have no events, no parent, and were last touched >24h ago.
+            # Catches phantoms left over by older plugin versions that did eager
+            # create_session() on FRESH/drift paths. Safe: 24h window protects
+            # any in-flight session.
+            try:
+                removed = self.store.delete_empty_sessions(min_age_seconds=86400)
+                if removed:
+                    logger.info(f"Startup cleanup: removed {removed} empty phantom session rows")
+            except Exception as e:
+                logger.warning(f"Startup cleanup of empty sessions failed: {e}")
 
-        # Reindex check (Stage 4): if embedding model in DB differs from config —
-        # either re-embed everything or warn, depending on reindex_on_model_change.
-        self._check_and_reindex_embeddings()
+            # Reindex check (Stage 4): if embedding model in DB differs from config —
+            # either re-embed everything or warn, depending on reindex_on_model_change.
+            self._check_and_reindex_embeddings()
 
         # §12: say plainly, once per process, when the engine has no embedding,
         # reranker or enrichment service and therefore runs at reduced quality.
@@ -553,9 +565,20 @@ class WeftCore:
         if cached is not None:
             return cached
 
+        # SPEC-WEFTCTX-14 (REQ-14-01/04): the clone reuses the VERIFIED
+        # storage configuration -- no DDL, no COUNT(*), no vec-schema access,
+        # no SQLite wait under the lifecycle lock. Without a verified
+        # configuration the clone fails outward (the host falls back to its
+        # built-in compressor as it always has, with an explicit reason).
+        prepared = self.store.prepared_schema
+        if prepared is None:
+            raise RuntimeError(
+                "weftctx: storage configuration is not verified; refusing "
+                "to clone")
         clone = type(self)(
             db_path=self.store.db_path,
             config=config_module.PluginConfig(self.config.as_dict),
+            prepared_schema=prepared,
         )
         memo[id(self)] = clone
 
