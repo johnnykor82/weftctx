@@ -141,7 +141,7 @@ weftctx install claude-code             # or: codex
 
 ### WAL migration
 
-Since 0.9.4 the database can run in WAL mode, which keeps a long reader from blocking writers (the mechanism behind the 2027-01-01 "database is locked" incident). Switching an existing database is an operator step, done in an agreed window: stop **all** clients (gateway, MCP, worker, viewer, auto-restarts), make sure there is disk space for the backup, then run `weftctx enable-wal --backup PATH` (a file, or a directory for a timestamped backup). The command takes a verified backup first, refuses while the database is busy, and afterwards verifies `journal_mode=wal` and integrity on a new connection — exit code 0 only when every check passed. Rehearse on a copy first; do not delete `-wal`/`-shm` by hand.
+Since 0.9.4 the database can run in WAL mode, which keeps a long reader from blocking writers (the mechanism behind the 2027-01-01 "database is locked" incident). Switching an existing database is an operator step, done in an agreed window: stop **all** clients (gateway, MCP, worker, viewer, auto-restarts), make sure there is disk space for the backup, then run `weftctx enable-wal --backup PATH` (a file, or a directory for a timestamped backup). The command takes a verified backup first, refuses while the database is busy, and afterwards verifies `journal_mode=wal` and integrity on a new connection — exit code 0 only when every check passed. Rehearse on a copy first; do not delete `-wal`/`-shm` by hand. The full operator checklist for the window (SQLite versions per client, `synchronous`, `-shm`/`-wal` permissions, post-switch observation, rollback) is in [docs/wal-migration.md](docs/wal-migration.md).
 
 ## Memory tools (what the agent gets)
 
