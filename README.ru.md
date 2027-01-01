@@ -81,7 +81,7 @@ weftctx doctor                # что работает, что нет и что
 
 | Сервис | Ключи в `config.yaml` | Без него |
 |---|---|---|
-| **LLM** (обогащение состояния: цель, решения, метки тем) | `enrichment.endpoint`, `enrichment.model`, `enrichment.api_key` | пустой endpoint — используется модель самого агента-хоста (Hermes передаёт свою модель и ключ); недостижимый endpoint — остаётся прежнее состояние, ход не задерживается |
+| **LLM** (обогащение состояния: цель, решения, метки тем) | `enrichment.endpoint`, `enrichment.model`, `enrichment.api_key` | пустой endpoint — используется модель самого агента-хоста (Hermes передаёт свою модель и ключ), пока `enrichment.allow_conversation_fallback` не выключен; `enrichment.fallback_endpoint` задаёт запасной сервис, который пробуется до модели беседы; если все пути не сработали — остаётся прежнее состояние, ход не задерживается |
 | **Эмбеддинги** (поиск по смыслу) | `retrieval.embedding.endpoint`, `retrieval.embedding.model`, `retrieval.embedding.dim` | поиск опирается только на слова и свежесть; смена темы замечается хуже; после 3 ошибок подряд сервер на 60 секунд перестаётся дёргать |
 | **Реранкер** (вторая сортировка) | `retrieval.reranker.endpoint`, `retrieval.reranker.model`, `retrieval.reranker.api_key` | сохраняется исходный смысловой порядок; ничего не ломается, результаты просто грубее |
 

@@ -81,7 +81,7 @@ After the install, WeftCtx needs the addresses of its three services. `weftctx s
 
 | Service | Keys in `config.yaml` | Without it |
 |---|---|---|
-| **LLM** (state enrichment: goal, decisions, topic tags) | `enrichment.endpoint`, `enrichment.model`, `enrichment.api_key` | empty endpoint — the agent host's own model is used (Hermes passes its model and key); an unreachable endpoint — the previous state stays, the turn is not delayed |
+| **LLM** (state enrichment: goal, decisions, topic tags) | `enrichment.endpoint`, `enrichment.model`, `enrichment.api_key` | empty endpoint — the agent host's own model is used (Hermes passes its model and key), unless `enrichment.allow_conversation_fallback` is false; `enrichment.fallback_endpoint` sets a backup service tried before the conversation model; if every path fails, the previous state stays and the turn is not delayed |
 | **Embeddings** (search by meaning) | `retrieval.embedding.endpoint`, `retrieval.embedding.model`, `retrieval.embedding.dim` | search falls back to words and recency only; topic switches are noticed worse; after 3 failures in a row the server is left alone for 60 seconds |
 | **Reranker** (second-stage ranking) | `retrieval.reranker.endpoint`, `retrieval.reranker.model`, `retrieval.reranker.api_key` | the semantic order is kept as-is; nothing breaks, results are just coarser |
 
