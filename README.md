@@ -136,7 +136,12 @@ weftctx install claude-code             # or: codex
 | `weftctx install` / `uninstall <claude-code\|codex>` | connects / disconnects an agent |
 | `weftctx doctor [--no-probe]` | first line: full or LIMITED mode; then settings, database, services, vectors, queue, connected agents. `--no-probe` sends nothing to the services |
 | `weftctx reindex [--status \| --drop-old]` | computes missing vectors (after an outage or a change of embedding model); can be stopped and resumed |
+| `weftctx enable-wal --backup PATH [--db PATH]` | switches the database to WAL mode after a verified backup; refuses while any writer is running (see [WAL migration](#wal-migration)) |
 | `weftctx worker`, `mcp`, `hook`, `hook-output`, `push`, `receive` | run by the agents themselves; you do not call them |
+
+### WAL migration
+
+Since 0.9.4 the database can run in WAL mode, which keeps a long reader from blocking writers (the mechanism behind the 2027-01-01 "database is locked" incident). Switching an existing database is an operator step, done in an agreed window: stop **all** clients (gateway, MCP, worker, viewer, auto-restarts), make sure there is disk space for the backup, then run `weftctx enable-wal --backup PATH` (a file, or a directory for a timestamped backup). The command takes a verified backup first, refuses while the database is busy, and afterwards verifies `journal_mode=wal` and integrity on a new connection — exit code 0 only when every check passed. Rehearse on a copy first; do not delete `-wal`/`-shm` by hand.
 
 ## Memory tools (what the agent gets)
 

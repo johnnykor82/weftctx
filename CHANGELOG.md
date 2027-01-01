@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.9.4 — 2027-01-01
+
+### SQLite lock resilience (SPEC-WEFTCTX-14)
+
+Fixes for the 2027-01-01 incident: in `journal_mode=delete` a writer stuck in `commit()` before `EXCLUSIVE` held `PENDING` and turned new connections away — `clone_for_agent` hit `database is locked` in schema init and the agent fell back to the built-in compressor, losing memory. See `docs/verification/SPEC-WEFTCTX-14.md`.
+
+#### Added
+
+- `weftctx enable-wal --backup PATH [--db PATH]`: the operator command that switches the database to WAL mode. The backup is mandatory (a file, or a directory for a timestamped one) and verified with `PRAGMA integrity_check` before the switch; the command refuses while any writer still holds the database; afterwards it verifies `journal_mode=wal` and `integrity=ok` on a NEW connection and exits non-zero unless every check passed. Repeating it on an already-WAL database is a no-op. Switching a live database is still a separate, owner-agreed window (REQ-14-24).
+
+#### Changed
+
+- Database preparation (schema DDL, schema-version check) moved out of agent-clone creation: `clone_for_agent` no longer runs DDL or `COUNT(*)` under the lifecycle lock — a clone gets an already-verified storage configuration and opens its own connections lazily; cooperative per-process init agreement on startup, and an unverified or swapped database file is an error, never a silent success (REQ-14-01…05).
+- Every database operation now runs under one deadline covering `busy_timeout` and retries with backoff+jitter (short for interactive turns, longer for background work). `SQLITE_BUSY` on COMMIT retries the commit, not the inserts; `SQLITE_BUSY_SNAPSHOT` rolls back and retries the whole idempotent transaction; `SQLITE_LOCKED`/`FULL`/`IOERR`/`CORRUPT` fail immediately with their own reason instead of looping under a generic "locked" (REQ-14-11…15).
+- Embedding batches confirm only after a successful `commit()`: a BUSY on commit no longer returns a positive count (the false write confirmation is gone); vectors already fetched from the HTTP service are re-saved without a new request, and a transient DB failure leaves the chunk for the next backfill step instead of splitting it or counting valid text as rejected (REQ-14-06…08, 10).
+- Turn outcomes are retried idempotently by turn identity and survive a restart between the write and its confirmation; the committed generation head never advances twice (REQ-14-09).
+- The inbox worker no longer rewrites unchanged inbox progress on every 2 s poll — one recurring write removed from the contention (REQ-14-16).
+
 ## 0.9.3 — 2027-01-01
 
 ### Configurable embedding timeouts and enricher fallback (#11, #12)
