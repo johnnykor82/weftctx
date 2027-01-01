@@ -305,7 +305,14 @@ def test_prepare_job_non_blocking_next_turn_proceeds(cleanup, tmp_path):
     return tail-only without waiting for the job. After the event is released
     the packet lands and is applied on the following turn."""
     clock = Clock()
-    host = _host(tmp_path / "nonblock.db", clock)
+    # r_budget = 0 (the test-(a) shape): the rebuild site renders NO
+    # [RETRIEVED CONTEXT], so the seeded marker is NOT already in the prompt /
+    # cycle ledger when the packet publishes. Without this the turn-2 rebuild
+    # dedup-drops the marker at publish time and the attach outcome races the
+    # indexing of unrelated events (the packet sometimes carries only an
+    # assistant "answer" event, sometimes nothing at all).
+    host = _host(tmp_path / "nonblock.db", clock,
+                 assembly_retrieved_min_ratio=0, assembly_retrieved_max_ratio=0)
     cleanup(host)
     eng = host.engine
     ev = threading.Event()

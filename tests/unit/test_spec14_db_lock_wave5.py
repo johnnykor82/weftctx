@@ -11,12 +11,21 @@ stays BUSY past the interactive deadline is an explicit DbBudgetExhausted
 BUSY_TIMEOUT_SECONDS so one attempt cannot outwait the deadline.
 """
 import sqlite3
+import sys
 
 import pytest
 
 from weftctx.admission import OPPORTUNITY_FROZEN
 from weftctx.store import ContextStore
-from weftctx import dbretry
+
+# The dbretry module object the STORE actually uses. `from weftctx import
+# dbretry` can resolve to a DIFFERENT module object than store.py's own
+# reference: when the repo is checked out under a directory named `weftctx`
+# (CI), the repo root becomes the package `weftctx` itself and the test-side
+# import loads a second copy -- monkeypatching it never reaches store.py's
+# constants (the deadline stayed 10 s and the fake-BUSY list ran dry).
+# Resolve through the store module so the patch always lands on the live one.
+dbretry = sys.modules[ContextStore.__module__].dbretry
 
 SID = "c14-session"
 PROF, SCOPE = "prof-1", "gui"
