@@ -6,9 +6,13 @@ Extracts higher-level signals from recent conversation history:
 Endpoint resolution priority:
   1. Config keys (enricher_endpoint + enricher_model + enricher_api_key) →
      direct HTTP call to that OpenAI-compatible endpoint.
+  1b. Explicit fallback (enricher_fallback_endpoint + enricher_fallback_model
+     + enricher_fallback_api_key, SPEC-WEFTCTX-13 #12) — tried when the
+     fallback endpoint is set and differs from path 1.
   2. The model of the current conversation, as the host reported it through
      update_model() (Hermes: the agent's own base_url/model/api_key) — direct
      HTTP call. Follows the host when the user switches provider or model.
+     Only while enricher_allow_conversation_fallback is true.
   3. Hermes auxiliary_client.call_llm(task="enrichment") — Hermes resolves
      provider/model from config.yaml (auxiliary.enrichment.*) or auto-fallback.
 
@@ -84,18 +88,28 @@ class LLMEnricher:
         return getattr(self.config, key, default)
 
     def _resolve_endpoint(self) -> Dict[str, str]:
-        """Endpoint/model/key — config first, Hermes as fallback."""
-        endpoint = self._cfg("enricher_endpoint") or self.hermes_llm.get("base_url", "")
-        model = self._cfg("enricher_model") or self.hermes_llm.get("model", "")
-        api_key = self._cfg("enricher_api_key") or self.hermes_llm.get("api_key", "")
+        """Endpoint/model/key — config first; empty values fall back to the
+        conversation's model only while allow_conversation_fallback is true
+        (SPEC-WEFTCTX-13 #12)."""
+        endpoint = self._cfg("enricher_endpoint")
+        model = self._cfg("enricher_model")
+        api_key = self._cfg("enricher_api_key")
+        if self._cfg("enricher_allow_conversation_fallback"):
+            endpoint = endpoint or self.hermes_llm.get("base_url", "")
+            model = model or self.hermes_llm.get("model", "")
+            api_key = api_key or self.hermes_llm.get("api_key", "")
         return {"endpoint": endpoint, "model": model, "api_key": api_key}
 
     def is_ready(self) -> bool:
-        """Explicit config endpoint OR the conversation's model from the host OR the host's auxiliary client."""
+        """Explicit config endpoint OR fallback endpoint OR (while allowed)
+        the conversation's model from the host OR the host's auxiliary client."""
         cfg = self._resolve_endpoint()
         if cfg["endpoint"] and cfg["model"]:
             return True
-        if self.hermes_llm.get("base_url") and self.hermes_llm.get("model"):
+        if self._cfg("enricher_fallback_endpoint") and self._cfg("enricher_fallback_model"):
+            return True
+        if self._cfg("enricher_allow_conversation_fallback") \
+                and self.hermes_llm.get("base_url") and self.hermes_llm.get("model"):
             return True
         return self.host_llm_resolver() is not None
 
@@ -132,14 +146,29 @@ class LLMEnricher:
         cfg = self._resolve_endpoint()
         content: Optional[str] = None
 
-        # Path 1: explicit config endpoint; with no config keys, `cfg` already is the
-        # conversation's model reported by the host (see _resolve_endpoint).
+        # Path 1: explicit config endpoint; with no config keys and the
+        # conversation fallback allowed, `cfg` already is the conversation's
+        # model reported by the host (see _resolve_endpoint).
+        tried = None
         if cfg["endpoint"] and cfg["model"]:
             content = self._call_direct(cfg, messages, timeout)
+            tried = (cfg["endpoint"], cfg["model"])
 
-        # Path 2: the current conversation's model, as reported by the host.
-        tried = (cfg["endpoint"], cfg["model"]) if cfg["endpoint"] and cfg["model"] else None
-        if content is None and self.hermes_llm.get("base_url") and self.hermes_llm.get("model") \
+        # Path 1b (SPEC-WEFTCTX-13 #12): explicit fallback endpoint, tried
+        # before the conversation's model when set and different from Path 1.
+        fallback_endpoint = str(self._cfg("enricher_fallback_endpoint") or "").strip()
+        fallback_model = str(self._cfg("enricher_fallback_model") or "").strip()
+        if content is None and fallback_endpoint and fallback_model \
+                and fallback_endpoint != cfg["endpoint"]:
+            content = self._call_direct(
+                {"endpoint": fallback_endpoint, "model": fallback_model,
+                 "api_key": self._cfg("enricher_fallback_api_key") or ""},
+                messages, timeout)
+
+        # Path 2: the current conversation's model, as reported by the host —
+        # only while allow_conversation_fallback is true.
+        if content is None and self._cfg("enricher_allow_conversation_fallback") \
+                and self.hermes_llm.get("base_url") and self.hermes_llm.get("model") \
                 and isinstance(self.hermes_llm.get("api_key", ""), str) \
                 and tried != (self.hermes_llm["base_url"], self.hermes_llm["model"]):
             conversation_cfg = {

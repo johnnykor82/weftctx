@@ -10,7 +10,8 @@ from weftctx_plugin import config_docs as D
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 EXAMPLE = os.path.join(ROOT, "config.yaml.example")
-SECRETS = {"embedding_api_key", "reranker_api_key", "enricher_api_key"}
+SECRETS = {"embedding_api_key", "reranker_api_key", "enricher_api_key",
+           "enricher_fallback_api_key"}
 
 
 @pytest.fixture(scope="module")

@@ -714,6 +714,27 @@ Hermes (его вспомогательный клиент или парамет
 указывает на сервис с авторизацией, ключ нужно задать здесь или в
 config.yaml (в публичный файл ключ не вносите).""",
 
+    "enrichment.allow_conversation_fallback": """\
+Разрешать ли обогащению обращаться к модели текущей беседы (ту, что
+сообщил хост). Включено (по умолчанию) — если свой endpoint не задан или
+не сработал, запрос уйдёт на модель беседы. Выключено — модель беседы
+не вызывается вовсе: остаются явный endpoint, fallback_endpoint и
+вспомогательный клиент хоста.""",
+
+    "enrichment.fallback_endpoint": """\
+Адрес запасного OpenAI-совместимого чат-сервиса: пробуется между
+основным enrichment.endpoint и моделью беседы. Пусто (по умолчанию) —
+не используется. Действует только вместе с fallback_model и если
+отличается от enrichment.endpoint.""",
+
+    "enrichment.fallback_model": """\
+Имя модели для fallback_endpoint. Пусто (по умолчанию) — запасной
+endpoint не используется.""",
+
+    "enrichment.fallback_api_key": """\
+СЕКРЕТ — не публиковать. Ключ доступа к запасному сервису обогащения.
+Пусто (по умолчанию) — заголовок авторизации не отправляется.""",
+
     "enrichment.every_n_turns": """\
 Как часто запускать обогащение: раз в столько сообщений пользователя.
 Меньше — свежее описание, но больше
@@ -1841,6 +1862,27 @@ SECRET — do not publish. Access key for the enrichment service. Empty
 (default) — no Authorization header is sent; if the endpoint points at a
 service with auth, set the key here or in config.yaml (never put a real
 key into a published file).""",
+
+    "enrichment.allow_conversation_fallback": """\
+Whether enrichment may call the current conversation's model (the one the
+host reports). Enabled (default) — when your own endpoint is unset or
+fails, the request goes to the conversation model. Disabled — the
+conversation model is never called: only the explicit endpoint,
+fallback_endpoint and the host's auxiliary client remain.""",
+
+    "enrichment.fallback_endpoint": """\
+Address of a backup OpenAI-compatible chat service, tried between the
+main enrichment.endpoint and the conversation model. Empty (default) —
+not used. Applies only together with fallback_model and when it differs
+from enrichment.endpoint.""",
+
+    "enrichment.fallback_model": """\
+Model name for fallback_endpoint. Empty (default) — the backup endpoint
+is not used.""",
+
+    "enrichment.fallback_api_key": """\
+SECRET — do not publish. Access key for the backup enrichment service.
+Empty (default) — no Authorization header is sent.""",
 
     "enrichment.every_n_turns": """\
 How often to run enrichment: once every this many user messages. Fewer —

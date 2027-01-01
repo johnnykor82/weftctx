@@ -90,6 +90,12 @@ DEFAULT_CONFIG = {
     "enricher_endpoint": "http://127.0.0.1:4000/v1",  # пусто → берём от Hermes
     "enricher_model": "default",            # пусто → берём от Hermes
     "enricher_api_key": "",                 # пусто → берём от Hermes
+    # SPEC-WEFTCTX-13 (#12): explicit fallback endpoint tried before the
+    # conversation model, and a toggle for the conversation-model path.
+    "enricher_allow_conversation_fallback": True,  # Path 2 (модель беседы) выключается здесь
+    "enricher_fallback_endpoint": "",       # явный промежуточный endpoint; пусто → не используется
+    "enricher_fallback_model": "",          # модель для fallback_endpoint; пусто → Path 1b пропускается
+    "enricher_fallback_api_key": "",        # ключ для fallback_endpoint; пусто → без Authorization
     "enricher_every_n_turns": 5,            # вызывать каждые N turn-ов
     "enricher_every_n_tool_calls": 50,      # и каждые N вызовов инструментов (0 = не запускать)
     "enricher_on_segment_boundary": True,   # дополнительно при смене сегмента
@@ -441,6 +447,10 @@ KEY_PATHS: Dict[str, str] = {
     "enricher_endpoint": "enrichment.endpoint",
     "enricher_model": "enrichment.model",
     "enricher_api_key": "enrichment.api_key",
+    "enricher_allow_conversation_fallback": "enrichment.allow_conversation_fallback",
+    "enricher_fallback_endpoint": "enrichment.fallback_endpoint",
+    "enricher_fallback_model": "enrichment.fallback_model",
+    "enricher_fallback_api_key": "enrichment.fallback_api_key",
     "enricher_every_n_turns": "enrichment.every_n_turns",
     "enricher_every_n_tool_calls": "enrichment.every_n_tool_calls",
     "enricher_on_segment_boundary": "enrichment.on_segment_boundary",

@@ -1388,6 +1388,56 @@ enrichment:
   # Default: "". Legacy key name: enricher_api_key.
   api_key: ""
 
+  # Разрешать ли обогащению обращаться к модели текущей беседы (ту, что
+  # сообщил хост). Включено (по умолчанию) — если свой endpoint не задан или
+  # не сработал, запрос уйдёт на модель беседы. Выключено — модель беседы
+  # не вызывается вовсе: остаются явный endpoint, fallback_endpoint и
+  # вспомогательный клиент хоста.
+  #
+  # Whether enrichment may call the current conversation's model (the one the
+  # host reports). Enabled (default) — when your own endpoint is unset or
+  # fails, the request goes to the conversation model. Disabled — the
+  # conversation model is never called: only the explicit endpoint,
+  # fallback_endpoint and the host's auxiliary client remain.
+  #
+  # По умолчанию: true. Старое имя: enricher_allow_conversation_fallback.
+  # Default: true. Legacy key name: enricher_allow_conversation_fallback.
+  allow_conversation_fallback: true
+
+  # Адрес запасного OpenAI-совместимого чат-сервиса: пробуется между
+  # основным enrichment.endpoint и моделью беседы. Пусто (по умолчанию) —
+  # не используется. Действует только вместе с fallback_model и если
+  # отличается от enrichment.endpoint.
+  #
+  # Address of a backup OpenAI-compatible chat service, tried between the
+  # main enrichment.endpoint and the conversation model. Empty (default) —
+  # not used. Applies only together with fallback_model and when it differs
+  # from enrichment.endpoint.
+  #
+  # По умолчанию: "". Старое имя: enricher_fallback_endpoint.
+  # Default: "". Legacy key name: enricher_fallback_endpoint.
+  fallback_endpoint: ""
+
+  # Имя модели для fallback_endpoint. Пусто (по умолчанию) — запасной
+  # endpoint не используется.
+  #
+  # Model name for fallback_endpoint. Empty (default) — the backup endpoint
+  # is not used.
+  #
+  # По умолчанию: "". Старое имя: enricher_fallback_model.
+  # Default: "". Legacy key name: enricher_fallback_model.
+  fallback_model: ""
+
+  # СЕКРЕТ — не публиковать. Ключ доступа к запасному сервису обогащения.
+  # Пусто (по умолчанию) — заголовок авторизации не отправляется.
+  #
+  # SECRET — do not publish. Access key for the backup enrichment service.
+  # Empty (default) — no Authorization header is sent.
+  #
+  # По умолчанию: "". Старое имя: enricher_fallback_api_key.
+  # Default: "". Legacy key name: enricher_fallback_api_key.
+  fallback_api_key: ""
+
   # Как часто запускать обогащение: раз в столько сообщений пользователя.
   # Меньше — свежее описание, но больше
   # запросов. 0 не выключает: заменяется значением по умолчанию. Чтобы
