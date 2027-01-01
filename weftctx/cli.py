@@ -202,6 +202,70 @@ def _doctor(args) -> int:
     return run_doctor(data_home(), out=sys.stdout, probe=not args.no_probe)
 
 
+def _enable_wal(args) -> int:
+    # Lazy: `hook` must not import the database or the migration module.
+    import sqlite3
+    from datetime import datetime
+    from pathlib import Path
+
+    from . import migrations
+    from .inbox import home as data_home
+
+    db_path = args.db or os.path.join(data_home(), "db", "plugin.db")
+    if not os.path.exists(db_path):
+        print(f"База не найдена: {db_path}")
+        return 1
+
+    backup = Path(args.backup)
+    if backup.is_dir():
+        backup = backup / f"plugin-wal-backup-{datetime.now():%Y%m%d-%H%M%S}.db"
+
+    # The switch needs an exclusive lock; refuse early while any writer (or a
+    # long reader holding the journal) keeps the database busy.
+    try:
+        conn = sqlite3.connect(db_path, timeout=2.0)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.rollback()
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        print("База занята: остановите все клиенты (gateway, MCP, worker, viewer) и повторите.")
+        print(f"Причина: {type(exc).__name__}: {exc}")
+        return 1
+
+    try:
+        report = migrations.enable_wal(db_path, backup)
+    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+        print(f"Перевод в WAL не выполнен: {type(exc).__name__}: {exc}")
+        return 1
+
+    if not report["changed"]:
+        print("База уже в режиме WAL: менять ничего не нужно.")
+        return 0
+
+    # The operator's explicit result: verify on a NEW connection.
+    try:
+        conn = sqlite3.connect(db_path)
+        try:
+            mode = str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+            integrity = str(conn.execute("PRAGMA integrity_check").fetchone()[0])
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        print(f"Переключение выполнено, но проверка не удалась: {type(exc).__name__}: {exc}")
+        return 1
+    backup_path = Path(report["backup_path"])
+    if mode != "wal" or integrity != "ok" or not backup_path.exists():
+        print(f"Проверка после переключения не пройдена: journal_mode={mode!r}, "
+              f"integrity={integrity!r}, бэкап={'есть' if backup_path.exists() else 'НЕТ'}. "
+              f"Бэкап: {backup_path}. Не запускайте клиентов, разберитесь с состоянием базы.")
+        return 1
+    print(f"База переведена в режим WAL. Проверка: journal_mode=wal, integrity=ok.")
+    print(f"Бэкап: {backup_path}")
+    return 0
+
+
 def _install(args) -> int:
     # Lazy: only this command rewrites another program's settings.
     from . import install
@@ -271,6 +335,15 @@ def _parser(home: str) -> argparse.ArgumentParser:
     doctor.add_argument("--no-probe", action="store_true", dest="no_probe",
                         help="do not contact any service")
     doctor.set_defaults(func=_doctor)
+    enable_wal = sub.add_parser(
+        "enable-wal",
+        help="switch the database to WAL mode after a verified backup (stop all writers first)")
+    enable_wal.add_argument("--db", metavar="PATH",
+                            help="database to migrate (default: <data home>/db/plugin.db)")
+    enable_wal.add_argument("--backup", required=True, metavar="PATH",
+                            help="backup file, or a directory (a timestamped file is created "
+                                 "inside it); the file must not exist yet")
+    enable_wal.set_defaults(func=_enable_wal)
     for name, func, text in (
             ("install", _install, "connect WeftCtx to an agent (hooks and the memory server)"),
             ("uninstall", _uninstall, "remove WeftCtx from an agent's settings")):
