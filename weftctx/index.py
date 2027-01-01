@@ -30,8 +30,22 @@ logger = logging.getLogger(__name__)
 
 # Read timeouts: one query text (search, topic drift) must not hold an agent
 # for a minute when the service hangs; a batch of long texts may need it.
+# Defaults only — per-install values come from config (SPEC-WEFTCTX-13 #11).
 QUERY_READ_TIMEOUT = 10
 BATCH_READ_TIMEOUT = 60
+
+
+def _read_timeout(value, default: float) -> float:
+    """Configured read timeout; non-numeric or <=0 falls back to *default*."""
+    if isinstance(value, bool):
+        return float(default)
+    try:
+        timeout = float(value)
+    except (TypeError, ValueError):
+        return float(default)
+    if not math.isfinite(timeout) or timeout <= 0:
+        return float(default)
+    return timeout
 
 
 def _text(value) -> str:
@@ -60,6 +74,12 @@ class EmbeddingIndex:
         # `enabled: false` (or no endpoint) is the LIMITED mode of §12: events are
         # stored without vectors and retrieval runs on keywords only.
         self.embedding_enabled = bool(cfg_value(config, "embedding_enabled")) and bool(endpoint)
+        # SPEC-WEFTCTX-13 (#11): timeouts from config; the module constants
+        # above are the defaults.
+        self.query_read_timeout = _read_timeout(
+            cfg_value(config, "embedding_query_timeout_seconds"), QUERY_READ_TIMEOUT)
+        self.batch_read_timeout = _read_timeout(
+            cfg_value(config, "embedding_batch_timeout_seconds"), BATCH_READ_TIMEOUT)
         # One breaker per database, shared with the worker and the MCP servers
         # through service_health.json next to the database.
         self.health = health.for_db(db_path)
@@ -148,7 +168,7 @@ class EmbeddingIndex:
             if cached is not None:
                 self._embedding_cache.move_to_end(key)
                 return list(cached)
-            results = self.get_embeddings_batch([text], read_timeout=QUERY_READ_TIMEOUT)
+            results = self.get_embeddings_batch([text], read_timeout=self.query_read_timeout)
             embedding = results[0] if results else None
             if self._valid_embedding(embedding) and text and len(text) <= 64000:
                 self._embedding_cache[key] = tuple(embedding)
@@ -157,7 +177,7 @@ class EmbeddingIndex:
             return embedding
 
     def get_embeddings_batch(self, texts: List[str],
-                             read_timeout: float = BATCH_READ_TIMEOUT) -> List[Optional[List[float]]]:
+                             read_timeout: Optional[float] = None) -> List[Optional[List[float]]]:
         """Batch-embed via one Jina POST. Returns same-length list with None for
         empty/whitespace inputs, when embeddings are switched off (LIMITED mode)
         or while the shared breaker holds the service down. Jina's
@@ -166,7 +186,11 @@ class EmbeddingIndex:
         `last_batch_answered` says whether the service itself answered this
         request; a rejected payload (wrong count, bad dimension) still counts,
         a dead endpoint does not.
+
+        `read_timeout=None` (default) uses the configured batch timeout.
         """
+        if read_timeout is None:
+            read_timeout = self.batch_read_timeout
         n = len(texts)
         if n == 0:
             return []

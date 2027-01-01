@@ -927,7 +927,8 @@ class ContextRouter:
             return None
         try:
             embs = self.indexer.get_embeddings_batch(
-                [text], read_timeout=index.QUERY_READ_TIMEOUT)
+                [text], read_timeout=getattr(self.indexer, "query_read_timeout",
+                                             index.QUERY_READ_TIMEOUT))
         except Exception as e:
             logger.warning(f"Query embedding failed: {e}")
             return None
@@ -956,7 +957,9 @@ class ContextRouter:
             return self._unit(self._embed_one(state_text))
         try:
             embs = self.indexer.get_embeddings_batch(
-                [user_text, state_text], read_timeout=index.QUERY_READ_TIMEOUT)
+                [user_text, state_text],
+                read_timeout=getattr(self.indexer, "query_read_timeout",
+                                     index.QUERY_READ_TIMEOUT))
         except Exception as e:
             logger.warning(f"Weighted query embeddings failed: {e}")
             return None

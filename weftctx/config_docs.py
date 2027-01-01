@@ -375,9 +375,10 @@ w * (эмбеддинг якоря из ваших сообщений) + (1 - w)
     "retrieval.embedding.endpoint": """\
 Адрес сервера эмбеддингов. Можно указать просто адрес
 (http://127.0.0.1:8000) — плагин сам допишет /v1/embeddings; адрес с /v1
-на конце или с /embeddings на конце тоже понимается. Ожидание ответа —
-60 секунд (не настраивается). Если сервер подряд ошибается 3 раза, плагин
-на 60 секунд перестаёт его дёргать: новые события сохраняются без
+на конце или с /embeddings на конце тоже понимается. Ожидание ответа
+настраивается: query_timeout_seconds для одиночного запроса и
+batch_timeout_seconds для пакетного. Если сервер подряд ошибается 3 раза,
+плагин на 60 секунд перестаёт его дёргать: новые события сохраняются без
 эмбеддингов, а поиск опирается на слова и свежесть.""",
 
     "retrieval.embedding.api_key": """\
@@ -398,6 +399,19 @@ w * (эмбеддинг якоря из ваших сообщений) + (1 - w)
 в фоне индексирует новые сообщения. Больше — меньше запросов, но тяжелее
 каждый; уменьшайте, если сервер падает или ругается на большие пачки.
 0 заменяется значением по умолчанию.""",
+
+    "retrieval.embedding.query_timeout_seconds": """\
+Сколько секунд ждать ответ сервера эмбеддингов на один запрос: поиск по
+памяти и проверка смены темы. По истечении срока поиск продолжается без
+смысловой части (по словам и свежести), ход не задерживается. Ноль,
+отрицательное или нечисловое значение заменяется значением по умолчанию
+(10).""",
+
+    "retrieval.embedding.batch_timeout_seconds": """\
+Сколько секунд ждать ответ сервера эмбеддингов на пакетный запрос
+(фоновая индексация новых сообщений). Пакет длинных текстов может ждать
+дольше одиночного запроса. Ноль, отрицательное или нечисловое значение
+заменяется значением по умолчанию (60).""",
 
     "retrieval.embedding.reindex_on_model_change": """\
 Что делать при запуске, если в базе есть векторы от другой модели
@@ -1470,10 +1484,11 @@ reindex_on_model_change). Change only deliberately.""",
     "retrieval.embedding.endpoint": """\
 Address of the embedding server. A bare address (http://127.0.0.1:8000)
 works — the plugin appends /v1/embeddings itself; an address ending in
-/v1 or /embeddings is understood too. The response wait is 60 seconds
-(not configurable). If the server fails 3 times in a row, the plugin
-stops calling it for 60 seconds: new events are stored without embeddings
-and search falls back to words and recency.""",
+/v1 or /embeddings is understood too. The response wait is configurable:
+query_timeout_seconds for a single request and batch_timeout_seconds for
+a batch. If the server fails 3 times in a row, the plugin stops calling
+it for 60 seconds: new events are stored without embeddings and search
+falls back to words and recency.""",
 
     "retrieval.embedding.api_key": """\
 SECRET — do not publish. Access key for the embedding server, sent as a
@@ -1494,6 +1509,19 @@ while indexing new messages in the background. More — fewer requests but
 heavier each; lower it if the server crashes or complains about big
 batches.
 0 is replaced by the default value.""",
+
+    "retrieval.embedding.query_timeout_seconds": """\
+How many seconds to wait for the embedding server's answer to a single
+request: memory search and topic-switch checks. After the deadline search
+continues without the semantic part (words and recency only) and the turn
+is not delayed. Zero, negative or non-numeric values are replaced by the
+default (10).""",
+
+    "retrieval.embedding.batch_timeout_seconds": """\
+How many seconds to wait for the embedding server's answer to a batch
+request (background indexing of new messages). A batch of long texts may
+need longer than a single request. Zero, negative or non-numeric values
+are replaced by the default (60).""",
 
     "retrieval.embedding.reindex_on_model_change": """\
 What to do at startup if the database holds vectors from a different

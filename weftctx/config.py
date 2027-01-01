@@ -50,6 +50,10 @@ DEFAULT_CONFIG = {
     "embedding_api_key": "",
     "embedding_dim": 1024,
     "embedding_batch_size": 1,               # сколько текстов за один запрос к эмбеддинг-серверу
+    # SPEC-WEFTCTX-13 (#11): read timeouts for embedding requests; the module
+    # constants in index.py stay as the defaults.
+    "embedding_query_timeout_seconds": 10,   # таймаут одиночного запроса (поиск, дрейф темы)
+    "embedding_batch_timeout_seconds": 60,   # таймаут пакетного запроса (фоновая индексация)
 
     # Segmentation
     # RU: Сегментация сессии — детектит смену темы и режет сессию на сегменты.
@@ -383,6 +387,8 @@ KEY_PATHS: Dict[str, str] = {
     "embedding_api_key": "retrieval.embedding.api_key",
     "embedding_dim": "retrieval.embedding.dim",
     "embedding_batch_size": "retrieval.embedding.batch_size",
+    "embedding_query_timeout_seconds": "retrieval.embedding.query_timeout_seconds",
+    "embedding_batch_timeout_seconds": "retrieval.embedding.batch_timeout_seconds",
     "reindex_on_model_change": "retrieval.embedding.reindex_on_model_change",
     "router_top_k": "retrieval.router_top_k",
     "router_min_candidates": "retrieval.min_candidates",

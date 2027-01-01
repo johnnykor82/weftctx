@@ -515,17 +515,19 @@ retrieval:
 
     # Адрес сервера эмбеддингов. Можно указать просто адрес
     # (http://127.0.0.1:8000) — плагин сам допишет /v1/embeddings; адрес с /v1
-    # на конце или с /embeddings на конце тоже понимается. Ожидание ответа —
-    # 60 секунд (не настраивается). Если сервер подряд ошибается 3 раза, плагин
-    # на 60 секунд перестаёт его дёргать: новые события сохраняются без
+    # на конце или с /embeddings на конце тоже понимается. Ожидание ответа
+    # настраивается: query_timeout_seconds для одиночного запроса и
+    # batch_timeout_seconds для пакетного. Если сервер подряд ошибается 3 раза,
+    # плагин на 60 секунд перестаёт его дёргать: новые события сохраняются без
     # эмбеддингов, а поиск опирается на слова и свежесть.
     #
     # Address of the embedding server. A bare address (http://127.0.0.1:8000)
     # works — the plugin appends /v1/embeddings itself; an address ending in
-    # /v1 or /embeddings is understood too. The response wait is 60 seconds
-    # (not configurable). If the server fails 3 times in a row, the plugin
-    # stops calling it for 60 seconds: new events are stored without embeddings
-    # and search falls back to words and recency.
+    # /v1 or /embeddings is understood too. The response wait is configurable:
+    # query_timeout_seconds for a single request and batch_timeout_seconds for
+    # a batch. If the server fails 3 times in a row, the plugin stops calling
+    # it for 60 seconds: new events are stored without embeddings and search
+    # falls back to words and recency.
     #
     # По умолчанию: "http://127.0.0.1:8000". Старое имя: embedding_endpoint.
     # Default: "http://127.0.0.1:8000". Legacy key name: embedding_endpoint.
@@ -575,6 +577,36 @@ retrieval:
     # По умолчанию: 1. Старое имя: embedding_batch_size.
     # Default: 1. Legacy key name: embedding_batch_size.
     batch_size: 1
+
+    # Сколько секунд ждать ответ сервера эмбеддингов на один запрос: поиск по
+    # памяти и проверка смены темы. По истечении срока поиск продолжается без
+    # смысловой части (по словам и свежести), ход не задерживается. Ноль,
+    # отрицательное или нечисловое значение заменяется значением по умолчанию
+    # (10).
+    #
+    # How many seconds to wait for the embedding server's answer to a single
+    # request: memory search and topic-switch checks. After the deadline search
+    # continues without the semantic part (words and recency only) and the turn
+    # is not delayed. Zero, negative or non-numeric values are replaced by the
+    # default (10).
+    #
+    # По умолчанию: 10. Старое имя: embedding_query_timeout_seconds.
+    # Default: 10. Legacy key name: embedding_query_timeout_seconds.
+    query_timeout_seconds: 10
+
+    # Сколько секунд ждать ответ сервера эмбеддингов на пакетный запрос
+    # (фоновая индексация новых сообщений). Пакет длинных текстов может ждать
+    # дольше одиночного запроса. Ноль, отрицательное или нечисловое значение
+    # заменяется значением по умолчанию (60).
+    #
+    # How many seconds to wait for the embedding server's answer to a batch
+    # request (background indexing of new messages). A batch of long texts may
+    # need longer than a single request. Zero, negative or non-numeric values
+    # are replaced by the default (60).
+    #
+    # По умолчанию: 60. Старое имя: embedding_batch_timeout_seconds.
+    # Default: 60. Legacy key name: embedding_batch_timeout_seconds.
+    batch_timeout_seconds: 60
 
     # Что делать при запуске, если в базе есть векторы от другой модели
     # эмбеддингов, чем сейчас в настройках. Выключено — только предупреждение в
