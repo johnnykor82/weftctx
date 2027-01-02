@@ -32,6 +32,7 @@ All plugin settings can be set via environment variables prefixed with `WEFTCTX_
 | `HERMES_CTX_EMBEDDING_API_KEY` | API key for embedding service | `1234` | String |
 | `HERMES_CTX_EMBEDDING_DIM` | Vector dimension; must match the embedding model | `1024` | Integer |
 | `HERMES_CTX_SEGMENTATION_ENABLED` | Enable session segmenter | `true` | Boolean |
+| `HERMES_CTX_CENTROID_EXCLUDE_TOOL_EVENTS` | Exclude `tool_call`/`tool_output` events from the drift centroid (`segmentation.centroid_exclude_tool_events`) | `true` | Boolean |
 | `HERMES_CTX_DRIFT_THRESHOLD` | Normalized embedding drift threshold for topic boundaries | `0.35` | Float |
 | `HERMES_CTX_LLM_ENRICHMENT_ENABLED` | Enable LLM enrichment of state | `true` | Boolean |
 | `HERMES_CTX_DELTA_EXTRACTION_ENABLED` | Reserved setting; no delta extractor is activated | `false` | Boolean |

@@ -389,10 +389,10 @@ def test_reranker_defaults_are_production_literals(monkeypatch):
 def segmenter_factory(tmp_path):
     path = tmp_path / "segments.db"
     conn = sqlite3.connect(path)
-    conn.executescript('''CREATE TABLE events(id TEXT PRIMARY KEY, session_id TEXT, segment_id TEXT, timestamp INTEGER);
+    conn.executescript('''CREATE TABLE events(id TEXT PRIMARY KEY, session_id TEXT, segment_id TEXT, timestamp INTEGER, type TEXT DEFAULT 'user_message');
     CREATE TABLE embedding_index(event_id TEXT, embedding_model_id TEXT, embedding BLOB);''')
     for i in range(3):
-        conn.execute("INSERT INTO events VALUES(?,?,?,?)", (f"e{i}", "A", "seg_A_1", i))
+        conn.execute("INSERT INTO events(id,session_id,segment_id,timestamp) VALUES(?,?,?,?)", (f"e{i}", "A", "seg_A_1", i))
         conn.execute("INSERT INTO embedding_index VALUES(?,?,?)", (f"e{i}", "model", struct.pack("2f", 1, 0)))
     conn.commit()
     conn.close()

@@ -682,7 +682,17 @@ decay в степени «число шагов». Доля от 0 до 1: пр�
 центр плавно «едет» вместе с темой, а номер сегмента не меняется, и поиск
 по-прежнему находит всю тему целиком. Резкую смену темы порог всё равно
 поймает. Меньше значение — чувствительнее к недавнему; 0 — усреднять по
-всему сегменту.""",
+всему сегменту. Окно считается по сообщениям, участвующим в центроиде
+(см. centroid_exclude_tool_events).""",
+
+    "segmentation.centroid_exclude_tool_events": """\
+Не участвуют ли tool-события (вызовы инструментов и их выводы) в центре
+сегмента, по которому считается смена темы. Включено (рекомендуется) —
+центр отражает смысл разговора (ваши реплики и ответы ассистента), а не
+содержимое tool-выводов, и окно центроида применяется уже после этого
+фильтра. Выключено — как раньше: в центр попадают события всех типов.
+Tool-события при этом остаются в памяти и в поиске в любом случае —
+меняется только расчёт центра темы.""",
 
     # -------------------------------------------------------------- enrichment
     "enrichment.enabled": """\
@@ -1829,7 +1839,17 @@ The segment centre is computed over the last N messages, not all of
 them. Then the centre smoothly “travels” with the topic while the segment
 id stays stable, and search still finds the whole topic. A sharp topic
 switch is still caught by the threshold. A smaller value — more sensitive
-to the recent; 0 — average over the whole segment.""",
+to the recent; 0 — average over the whole segment. The window counts the
+messages that take part in the centre (see centroid_exclude_tool_events).""",
+
+    "segmentation.centroid_exclude_tool_events": """\
+Whether tool events (tool calls and their outputs) take part in the
+segment centre used for topic-change detection. Enabled (recommended) —
+the centre reflects the meaning of the conversation (your messages and
+the assistant's replies), not the content of tool outputs, and the
+centroid window applies after this filter. Disabled — as before: events
+of all types take part in the centre. Tool events stay in memory and in
+search either way — only the topic-centre computation changes.""",
 
     # -------------------------------------------------------------- enrichment
     "enrichment.enabled": """\

@@ -146,13 +146,19 @@ class SessionSegmenter:
     # Centroid + drift
     # ------------------------------------------------------------------
 
-    def _load_segment_embeddings(self, segment_id: str, window: int = 0):
+    def _load_segment_embeddings(self, segment_id: str, window: int = 0,
+                                 exclude_tool: bool = False):
         """Load the segment embeddings for the centroid.
 
         Returns ``(vectors, skipped, error)``: the vectors usable for the
         centroid, how many rows were skipped (empty/malformed blob or
         incompatible dimension) and the load-failure text or None. The counters
         come from the same pass that loads the vectors — no extra scan.
+
+        ``exclude_tool`` (SPEC-WEFTCTX-16): skip tool_call/tool_output events
+        (deny-list; any other type, including NULL/empty, participates). The
+        window LIMIT applies AFTER the filter. With ``exclude_tool=False`` the
+        SQL and result are byte-identical to 0.9.4.
         """
         if not self.session_id:
             return [], 0, None
@@ -161,7 +167,10 @@ class SessionSegmenter:
         try:
             sql = ("SELECT i.embedding FROM embedding_index i JOIN events e ON i.event_id=e.id "
                    "WHERE e.session_id=? AND e.segment_id=? AND i.embedding_model_id=? "
-                   "AND i.embedding IS NOT NULL ORDER BY e.timestamp DESC, e.id DESC")
+                   "AND i.embedding IS NOT NULL")
+            if exclude_tool:
+                sql += " AND (e.type IS NULL OR e.type NOT IN ('tool_call','tool_output'))"
+            sql += " ORDER BY e.timestamp DESC, e.id DESC"
             params = [self.session_id, segment_id, self._model_id()]
             if window > 0:
                 sql += " LIMIT ?"
@@ -195,8 +204,11 @@ class SessionSegmenter:
         recent N embeddings — segment_id stays stable, retrieval still sees
         the WHOLE topic, but drift-detection follows the active part.
 
+        SPEC-WEFTCTX-16: when ``centroid_exclude_tool_events`` is on, tool
+        events are filtered out BEFORE the window and the cold-start count.
+
         Returns None when the segment has fewer than segmentation_cold_start_min_events
-        embeddings (cold start).
+        participating embeddings (cold start).
         """
         window = self._cfg("centroid_window")
         try:
@@ -206,23 +218,30 @@ class SessionSegmenter:
         if window < 0:
             window = 0
 
+        exclude_tool = bool(self._cfg("centroid_exclude_tool_events"))
+
         if not self.session_id:
             return None
         conn, cache = self._centroid_context()
         cache.resize(self._cfg("centroid_cache_size"))
         key = (self.session_id, segment_id, self._model_id(),
                getattr(self.indexer, "embedding_dim", None))
+        # SPEC-WEFTCTX-16 REQ-16-04: the flag joins the fingerprint so flipping
+        # it at runtime cannot serve the stale centroid.
         fingerprint = (conn.execute("PRAGMA data_version").fetchone()[0],
-                       conn.total_changes, window)
+                       conn.total_changes, window, exclude_tool)
         cached = cache.get(key, fingerprint)
         if cached is not None:
             return cached
-        embeddings, skipped, load_error = self._load_segment_embeddings(segment_id, window=window)
+        embeddings, skipped, load_error = self._load_segment_embeddings(
+            segment_id, window=window, exclude_tool=exclude_tool)
         n = len(embeddings)
         total = self._segment_event_count(segment_id)
         if total >= int(self._cfg("segmentation_large_warn_events")) and key not in self._warned_segments:
             self._warned_segments.add(key)
-            self._log_large_segment(segment_id, total, window, n, skipped, load_error)
+            filtered = self._count_tool_vectors(segment_id) if exclude_tool else None
+            self._log_large_segment(segment_id, total, window, n, skipped, load_error,
+                                    filtered=filtered)
         if n < int(self._cfg("segmentation_cold_start_min_events")):
             return None
 
@@ -235,8 +254,26 @@ class SessionSegmenter:
         cache.put(key, centroid, fingerprint)
         return centroid
 
+    def _count_tool_vectors(self, segment_id: str) -> int:
+        """How many embedded tool_call/tool_output vectors the filter excluded
+        (same scope as the centroid query; COUNT only, no BLOB transfer).
+        Diagnostic path only — used for the one-time large-segment note."""
+        try:
+            conn = self.store._get_connection()
+            row = conn.execute(
+                "SELECT COUNT(*) FROM embedding_index i JOIN events e ON i.event_id=e.id "
+                "WHERE e.session_id=? AND e.segment_id=? AND i.embedding_model_id=? "
+                "AND i.embedding IS NOT NULL AND e.type IN ('tool_call','tool_output')",
+                (self.session_id, segment_id, self._model_id())
+            ).fetchone()
+            conn.close()
+            return int(row[0] or 0)
+        except Exception:
+            return 0
+
     def _log_large_segment(self, segment_id: str, total: int, window: int,
-                           n: int, skipped: int, load_error: Optional[str]) -> None:
+                           n: int, skipped: int, load_error: Optional[str],
+                           filtered: Optional[int] = None) -> None:
         """One self-diagnosing note per large segment (issue #9a).
 
         The facts come from the centroid operation that is already running —
@@ -251,6 +288,9 @@ class SessionSegmenter:
         facts = (f"Segment {self.session_id}/{segment_id}: {total} events "
                  f"(large-segment threshold {threshold}); centroid_window={window}; "
                  f"usable vectors in this window: {n}")
+        if filtered is not None:
+            # SPEC-WEFTCTX-16: with the tool filter on, show what it removed.
+            facts += f"; filtered tool vectors: {filtered}"
         if n >= cold_min:
             logger.info("%s — centroid computed, drift measured; a long segment "
                         "may be normal (slow topic evolution) or drift is not firing",

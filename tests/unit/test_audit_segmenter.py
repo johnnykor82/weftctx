@@ -11,7 +11,7 @@ from weftctx_plugin.segmenter import SessionSegmenter
 def segmenter(tmp_path):
     path = tmp_path / 'segments.db'
     conn = sqlite3.connect(path)
-    conn.executescript('''CREATE TABLE events(id TEXT PRIMARY KEY, session_id TEXT, segment_id TEXT, timestamp INTEGER);
+    conn.executescript('''CREATE TABLE events(id TEXT PRIMARY KEY, session_id TEXT, segment_id TEXT, timestamp INTEGER, type TEXT DEFAULT 'user_message');
     CREATE TABLE embedding_index(event_id TEXT, embedding_model_id TEXT, embedding BLOB);''')
     conn.close()
     store = SimpleNamespace(_get_connection=lambda: sqlite3.connect(path, check_same_thread=False))
@@ -23,7 +23,8 @@ def add(segmenter, sid, segment, count=3, vector=(1., 0.), model='model'):
     conn = segmenter.store._get_connection()
     for i in range(count):
         event_id = f'{sid}-{segment}-{model}-{i}'
-        conn.execute('INSERT OR REPLACE INTO events VALUES(?,?,?,?)', (event_id, sid, segment, i))
+        conn.execute('INSERT OR REPLACE INTO events(id,session_id,segment_id,timestamp) VALUES(?,?,?,?)',
+                     (event_id, sid, segment, i))
         conn.execute('INSERT INTO embedding_index VALUES(?,?,?)', (event_id, model, struct.pack(f'{len(vector)}f', *vector)))
     conn.commit()
     conn.close()
@@ -112,7 +113,7 @@ def test_background_embedding_arrival(segmenter):
     bind_scope(segmenter, 'A', 'seg_A_1')
     assert segmenter.get_centroid('seg_A_1') == [1., 0.]
     conn = segmenter.store._get_connection()
-    conn.execute("INSERT INTO events VALUES('later','A','seg_A_1',10)")
+    conn.execute("INSERT INTO events(id,session_id,segment_id,timestamp) VALUES('later','A','seg_A_1',10)")
     conn.commit()
     conn.close()
     assert segmenter.get_centroid('seg_A_1') == [1., 0.]
@@ -139,7 +140,7 @@ def test_centroid_excludes_other_model_and_wrong_dimension(segmenter):
     add(segmenter, 'A', 'seg_A_1')
     add(segmenter, 'A', 'seg_A_1', vector=(0., 1., 1.), model='other')
     conn = segmenter.store._get_connection()
-    conn.execute("INSERT INTO events VALUES('bad-dimension','A','seg_A_1',100)")
+    conn.execute("INSERT INTO events(id,session_id,segment_id,timestamp) VALUES('bad-dimension','A','seg_A_1',100)")
     conn.execute("INSERT INTO embedding_index VALUES('bad-dimension','model',?)", (struct.pack('3f', 0., 1., 1.),))
     conn.commit()
     conn.close()
@@ -246,7 +247,7 @@ def test_large_segment_note_is_logged_once_per_segment(segmenter, caplog):
     with caplog.at_level(logging.INFO):
         assert segmenter.get_centroid('seg_A_1') == [1., 0.]
         conn = segmenter.store._get_connection()   # fingerprint change: cache miss
-        conn.execute("INSERT INTO events VALUES('later','A','seg_A_1',10)")
+        conn.execute("INSERT INTO events(id,session_id,segment_id,timestamp) VALUES('later','A','seg_A_1',10)")
         conn.execute("INSERT INTO embedding_index VALUES('later','model',?)", (struct.pack('2f', 1., 0.),))
         conn.commit()
         conn.close()
@@ -257,6 +258,7 @@ def test_large_segment_note_is_logged_once_per_segment(segmenter, caplog):
 def add_events_only(segmenter, sid, segment, count=3):
     conn = segmenter.store._get_connection()
     for i in range(count):
-        conn.execute('INSERT INTO events VALUES(?,?,?,?)', (f'{sid}-{segment}-noemb-{i}', sid, segment, i))
+        conn.execute('INSERT INTO events(id,session_id,segment_id,timestamp) VALUES(?,?,?,?)',
+                     (f'{sid}-{segment}-noemb-{i}', sid, segment, i))
     conn.commit()
     conn.close()

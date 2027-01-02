@@ -78,6 +78,10 @@ DEFAULT_CONFIG = {
     #   Резкая смена темы всё равно ловится drift-порогом и режет сегмент.
     #   0 = по всем событиям сегмента (окна нет).
     "centroid_window": 200,
+    # SPEC-WEFTCTX-16: не усреднять tool-события (tool_call/tool_output) в
+    # центроиде дрейфа; окно centroid_window применяется после фильтра.
+    # RU: Исключить tool-события из центроида дрейфа (default true).
+    "centroid_exclude_tool_events": True,
 
     # Execution state
     # RU: Обогащение state через LLM. Когда включено — раз в N turn-ов и/или
@@ -442,6 +446,7 @@ KEY_PATHS: Dict[str, str] = {
     "drift_weights": "segmentation.weights",
     "centroid_cache_size": "segmentation.centroid_cache_size",
     "centroid_window": "segmentation.centroid_window",
+    "centroid_exclude_tool_events": "segmentation.centroid_exclude_tool_events",
     "llm_enrichment_enabled": "enrichment.enabled",
     "delta_extraction_enabled": "enrichment.delta_extraction",
     "enricher_endpoint": "enrichment.endpoint",
