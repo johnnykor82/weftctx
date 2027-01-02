@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.9.5 — 2027-01-02
+
+### Drift centroid excludes tool events (SPEC-WEFTCTX-16)
+
+#### Added
+
+- `segmentation.centroid_exclude_tool_events` (bool, default `true`): centroids used for drift detection no longer average `tool_call`/`tool_output` events. The window and cold-start counts include only participating events, the cache fingerprint includes the flag, and diagnostics reports the filtered tool vectors. Setting it to `false` keeps the 0.9.4 behaviour byte-for-byte.
+
+#### Changed
+
+- Segmentation behaviour changes by default: segments are now shorter and more precise, because tool traffic no longer pulls the drift centroid toward tool-heavy content. To roll back, set `segmentation.centroid_exclude_tool_events: false`. See `docs/verification/SPEC-WEFTCTX-16.md`.
+
 ## 0.9.4 — 2027-01-01
 
 ### SQLite lock resilience (SPEC-WEFTCTX-14)
